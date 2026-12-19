@@ -99,17 +99,15 @@ Check the license of every model and dependency before adding it and record it i
 
 ## 10. Roadmap and status
 
-Done: streaming pipeline, MediaPipe and RTMPose backends, 2D cleanup, BVH with real rotations, approximate root motion, temporal lifter (MotionBERT-Lite, VideoPose3D), `mocap compare`, GUI with preview, batch queue and diagnostics export.
+Done: streaming pipeline, MediaPipe and RTMPose backends, 2D cleanup, BVH with real rotations, approximate root motion, temporal lifter (MotionBERT-Lite, VideoPose3D), `mocap compare`, GUI with preview, batch queue and diagnostics export; camera-motion diagnostic; M4 ground/foot contact/anti-skate/joint limits; hands and fingers (`tracking.hands.enabled`, off by default): MediaPipe HandLandmarker on full-resolution body-wrist-anchored square crops, left/right from the body wrist (model handedness ignored), hold/blend/fade temporal gating, palm-plane wrist orientation, 40 finger joints (64-joint BVH when fingers are on, 24-joint wrist-twist-only mode otherwise), 2D/3D hand preview and GUI "Hands and fingers" toggle; head/face (`tracking.face.enabled`, off by default, experimental): MediaPipe FaceLandmarker on full-resolution head crops, head/neck rotation from the facial transformation matrix, 52 blendshape weights exported next to the BVH (`.face.json` / `.face.csv`), hidden/turned-away gating, GUI "Head and face (experimental)" toggle.  Finger tracking from one camera is provisional/noisy (2 real clips, no ground truth; small hands, fists, occlusions and crossings fail) and face is off until validated on more clips — see `docs/DECISIONS.md`.
 
 Next:
 - Decide the default backend from previews on several real clips (currently provisional).
-- BVH Euler continuity.
-- Camera-motion diagnostic (separate real camera movement from subject movement).
-- M4: foot contact, ground plane, anti-skate, joint limits.
-- M5: retarget maps (Mixamo, Rigify, Unity Humanoid, Unreal), glTF and FBX export.
+- Validate head/face on at least 3 real clips before enabling by default; validate finger accuracy against a marked reference.
+- M5: retarget maps (Mixamo, Rigify, Unity Humanoid, Unreal), glTF and FBX export (including blendshape morph targets once glTF exists).
 - Packaging: Windows one-folder PyInstaller build.
 
-Optional later: hands, multi-person selection, Blender add-on.
+Optional later: multi-person selection, Blender add-on (fingers import via BVH works generically; see docs/DECISIONS.md for steps).
 
 ## 11. When in doubt
 

@@ -99,6 +99,8 @@ class FitResult:
     per_joint_cm: dict | None = None  # per-joint mean |fitted - target| in cm
     cleanup: dict = field(default_factory=dict)  # bone-length outlier report
     smooth: dict = field(default_factory=dict)   # smoothing settings used
+    hand_report: dict = field(default_factory=dict)  # optional hand/finger fit report
+    head_report: dict = field(default_factory=dict)  # optional face/head fit report
 
 
 def _norm(v: np.ndarray) -> np.ndarray:

@@ -29,6 +29,15 @@ BONES = [
     ("thorax", "r_shoulder"), ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist"),
     ("r_wrist", "hand_r"),
 ]
+BASE_NAMES = {n for pair in BONES for n in pair}
+# thin finger lines: left cyan / right orange (same colours as the 2D overlay)
+HAND_COLORS = {"l": "#38d0c8", "r": "#f0a040"}
+
+
+def _finger_parent_map() -> dict[str, str]:
+    from ..skeleton.hand_model import all_finger_joints
+
+    return {name: parent for name, parent, _lm, _f, _s in all_finger_joints()}
 
 
 class SkeletonView(QWidget):
@@ -55,14 +64,34 @@ class SkeletonView(QWidget):
         self._highlight = False
         self._title = ""
         self._height = 1.8
+        self._extra_bones: list[tuple[int, int, str]] = []
 
     # ---- data -------------------------------------------------------------
     def set_skeleton(self, names: list[str], positions: np.ndarray | None,
-                     root_trail: np.ndarray | None = None) -> None:
+                     root_trail: np.ndarray | None = None,
+                     parents: list[int] | None = None) -> None:
         self._names = list(names)
         self._idx = {n: i for i, n in enumerate(self._names)}
         self._pos = None if positions is None else np.asarray(positions, dtype=float)
         self._root_trail = None if root_trail is None else np.asarray(root_trail, dtype=float)
+        # extra (finger) joints: parent name -> joint name; parents array from
+        # the BVH when given, otherwise the hand naming convention
+        self._extra_bones = []
+        pmap: dict[str, str] = {}
+        if parents is not None and len(parents) == len(self._names):
+            for i, n in enumerate(self._names):
+                p = int(parents[i])
+                if 0 <= p < len(self._names):
+                    pmap[n] = self._names[p]
+        else:
+            pmap = _finger_parent_map()
+        for i, n in enumerate(self._names):
+            if n in BASE_NAMES:
+                continue
+            par = pmap.get(n)
+            if par in self._idx:
+                side = "l" if n.startswith("l_") else ("r" if n.startswith("r_") else "")
+                self._extra_bones.append((self._idx[par], i, side))
         if self._pos is not None and len(self._pos):
             allp = self._pos.reshape(-1, 3)
             allp = allp[np.isfinite(allp).all(axis=1)]
@@ -222,10 +251,22 @@ class SkeletonView(QWidget):
         for _, ia, ib in segs:
             p.setPen(QPen(QColor("#4f9cf0"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(*screen[ia]), QPointF(*screen[ib]))
+        # finger chains: thin lines, left cyan / right orange, small joints
+        for ia, ib, side in self._extra_bones:
+            col = HAND_COLORS.get(side, "#9aa4b2")
+            p.setPen(QPen(QColor(col), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(*screen[ia]), QPointF(*screen[ib]))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#e05a5a"))
+        base_idx = {self._idx[n] for n in BASE_NAMES if n in self._idx}
         for j in range(len(screen)):
-            p.drawEllipse(QPointF(*screen[j]), 3.5, 3.5)
+            if j in base_idx:
+                p.drawEllipse(QPointF(*screen[j]), 3.5, 3.5)
+        finger_idx = [ib for _ia, ib, _s in self._extra_bones]
+        for j in finger_idx:
+            col = HAND_COLORS.get(next((s for ia, ib, s in self._extra_bones if ib == j), ""), "#9aa4b2")
+            p.setBrush(QColor(col))
+            p.drawEllipse(QPointF(*screen[j]), 1.6, 1.6)
         if getattr(self, "_compact", False):
             # compare pane: label + highlight frame border, like the old
             # compare tiles, drawn by the same painter (no image round-trip)

@@ -19,6 +19,8 @@ DEFAULTS: dict = {
     "smoothness": 3,               # 1..5 slider; maps to cleanup + rotation smoothing
     "root_motion": True,
     "ground_and_feet": True,       # M4: ground plane, foot contact, anti-skate, joint limits
+    "hands_enabled": False,        # hands + fingers tracking (tracking.hands.enabled)
+    "face_enabled": False,         # head orientation + face blendshapes (experimental)
     "fov_deg": 60.0,
     "body_height_m": 1.6,
     "output_fps": 0,               # 0 = keep the clip's fps
@@ -150,6 +152,9 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     rm["body_height_m"] = float(s["body_height_m"])
     rm["mode"] = "approx" if s["root_motion"] else "off"
     c.setdefault("m4", {})["enabled"] = bool(s["ground_and_feet"])
+    tr = c.setdefault("tracking", {})
+    tr.setdefault("hands", {})["enabled"] = bool(s["hands_enabled"])
+    tr.setdefault("face", {})["enabled"] = bool(s["face_enabled"])
     out = c.setdefault("output", {})
     out["root_motion"] = bool(s["root_motion"])
     # output.fps None means "keep the clip's fps"
@@ -175,6 +180,8 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
         "skeleton_fit.smooth.polyorder": SMOOTH_PRESETS[int(s["smoothness"])]["polyorder"],
         "root_motion.mode": "approx" if s["root_motion"] else "off",
         "m4.enabled": bool(s["ground_and_feet"]),
+        "tracking.hands.enabled": bool(s["hands_enabled"]),
+        "tracking.face.enabled": bool(s["face_enabled"]),
         "output.fps": int(s["output_fps"]) or "clip fps",
         "output.scale": s["scale"],
         "output.axis_convention": s["axis_convention"],

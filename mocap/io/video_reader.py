@@ -32,6 +32,7 @@ class Frame:
     index: int           # output frame index (constant-rate timeline)
     image: np.ndarray    # BGR, downscaled
     timestamp: float     # seconds
+    full_image: np.ndarray | None = None   # BGR full-resolution frame (only when requested)
 
 
 @dataclass
@@ -98,8 +99,8 @@ def probe(path: str | Path, max_side: int | None = 960) -> VideoInfo:
         cap.release()
 
 
-def _frames(path: str, fps: float | None, target_fps: float | None, max_side: int | None
-            ) -> Iterator[Frame]:
+def _frames(path: str, fps: float | None, target_fps: float | None, max_side: int | None,
+            keep_full: bool = False) -> Iterator[Frame]:
     cap = _open(path)
     try:
         info, src_fps = _read_info(cap, path, max_side)
@@ -111,6 +112,7 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
         raw_idx = 0
         img = None
         last_img = None
+        last_full = None
         while True:
             ok, img = cap.read()
             if not ok or img is None:
@@ -120,20 +122,22 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
             rot = info.rotation
             if rot:
                 img = cv2.rotate(img, _ROTATE[rot])
+            full = img if keep_full else None
             if (img.shape[1], img.shape[0]) != (info.out_width, info.out_height):
                 interp = cv2.INTER_AREA if img.shape[1] > info.out_width else cv2.INTER_LINEAR
                 img = cv2.resize(img, (info.out_width, info.out_height), interpolation=interp)
             last_img = img
+            last_full = full
             if resample:
                 if ts + 1e-9 < next_t:
                     continue
                 # Duplicate (or drop) to land on the constant-rate timeline.
                 while next_t <= ts + 1e-9:
-                    yield Frame(out_idx, img.copy(), next_t)
+                    yield Frame(out_idx, img.copy(), next_t, full_image=full)
                     out_idx += 1
                     next_t = out_idx / out_fps
             else:
-                yield Frame(out_idx, img, ts)
+                yield Frame(out_idx, img, ts, full_image=full)
                 out_idx += 1
         if raw_idx == 0:
             raise UnsupportedCodecError(
@@ -150,7 +154,8 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
             while out_idx < target_end:
                 tail = last_img if last_img is not None else np.zeros(
                     (info.out_height, info.out_width, 3), np.uint8)
-                yield Frame(out_idx, tail.copy(), next_t)
+                yield Frame(out_idx, tail.copy(), next_t,
+                            full_image=last_full if keep_full else None)
                 out_idx += 1
                 next_t = out_idx / out_fps
     finally:
@@ -164,9 +169,10 @@ def iter_frames(path: str | Path, *, target_fps: float | None = 30.0,
 
 
 def stream_video(path: str | Path, *, max_side: int = 960, queue_size: int = 8,
-                 target_fps: float | None = 30.0) -> BoundedQueue:
-    """Decode in a background thread into a bounded queue (max queue_size frames in flight)."""
-    return drain(_frames(str(path), None, target_fps, max_side), queue_size)
+                 target_fps: float | None = 30.0, keep_full: bool = False) -> BoundedQueue:
+    """Decode in a background thread into a bounded queue (max queue_size frames in flight).
+    `keep_full` keeps the full-resolution frame on each Frame (for hand/face crops)."""
+    return drain(_frames(str(path), None, target_fps, max_side, keep_full=keep_full), queue_size)
 
 
 class FrameReader:

@@ -36,14 +36,90 @@ _CONNECTIONS = [
     (12, 18), (18, 19), (19, 20), (20, 22),
 ]
 
+# MediaPipe 21-landmark hand wiring (wrist + palm + 5 finger chains)
+HAND_BONES = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+]
+# BGR colours (match the 3D view's L/R colours: left cyan, right orange)
+HAND_COLORS = {"l": (200, 208, 56), "r": (64, 160, 240)}
+# states worth drawing: tracked / held / blend-in (skip relaxed + faded)
+HAND_DRAW_STATES = (1, 2, 3)
+
+
+def draw_hands_frame(img: np.ndarray, hands: dict | None, index: int) -> np.ndarray:
+    """Draw tracked 21-landmark hands (thin lines) on an image copy."""
+    if not hands:
+        return img
+    out = img
+    h, w = img.shape[:2]
+    for side in ("l", "r"):
+        data = hands.get(side)
+        if not data:
+            continue
+        pts_all = data.get("pts")
+        if pts_all is None or index >= len(pts_all):
+            continue
+        st_all = data.get("state")
+        if st_all is not None and index < len(st_all) and int(st_all[index]) not in HAND_DRAW_STATES:
+            continue
+        c_all = data.get("conf")
+        if c_all is not None and index < len(c_all):
+            c = c_all[index]
+            if np.isfinite(c) and c < 0.3:
+                continue
+        pts = np.asarray(pts_all[index], dtype=float)
+        if not np.isfinite(pts).all():
+            continue
+        if out is img:
+            out = img.copy()
+        col = HAND_COLORS[side]
+        for i, j in HAND_BONES:
+            if i >= len(pts) or j >= len(pts):
+                continue
+            p1 = (int(np.clip(pts[i, 0], -10000, 10000)), int(np.clip(pts[i, 1], -10000, 10000)))
+            p2 = (int(np.clip(pts[j, 0], -10000, 10000)), int(np.clip(pts[j, 1], -10000, 10000)))
+            cv2.line(out, p1, p2, col, 1, cv2.LINE_AA)
+        for i in range(len(pts)):
+            if not np.isfinite(pts[i]).all():
+                continue
+            p = (int(round(pts[i, 0])), int(round(pts[i, 1])))
+            if not (-w * 2 <= p[0] <= w * 3 and -h * 2 <= p[1] <= h * 3):
+                continue
+            cv2.circle(out, p, 2, col, -1, cv2.LINE_AA)
+    return out
+
+
+def hands_from_npz(z) -> dict | None:
+    """Extract the hand overlay arrays stored in a .kp2d.npz (if any)."""
+    if "hand_l" not in z.files and "hand_r" not in z.files:
+        return None
+    out = {}
+    for side in ("l", "r"):
+        key = f"hand_{side}"
+        if key not in z.files:
+            continue
+        out[side] = {
+            "pts": np.asarray(z[key], dtype=float),
+            "conf": np.asarray(z[f"{key}_conf"], dtype=float) if f"{key}_conf" in z.files else None,
+            "state": np.asarray(z[f"{key}_state"]) if f"{key}_state" in z.files else None,
+        }
+    return out or None
+
 
 def draw_keypoints(image_bgr: np.ndarray, kp2d: np.ndarray | None,
-                   conf: np.ndarray | None, conf_gate: float = 0.3) -> np.ndarray:
+                   conf: np.ndarray | None, conf_gate: float = 0.3,
+                   hands: dict | None = None, frame_index: int = 0) -> np.ndarray:
     """Draw the 2D keypoints on a copy of the frame: good-confidence joints in
-    green, low-confidence joints in red/orange."""
+    green, low-confidence joints in red/orange.  Optional tracked hands
+    (thin lines, left cyan / right orange)."""
     img = image_bgr.copy()
     if kp2d is None:
-        return img
+        return draw_hands_frame(img, hands, frame_index)
     kp = np.asarray(kp2d, dtype=float).reshape(-1, 2)
     c = np.asarray(conf, dtype=float).reshape(-1) if conf is not None else np.ones(len(kp))
     h, w = img.shape[:2]
@@ -63,7 +139,7 @@ def draw_keypoints(image_bgr: np.ndarray, kp2d: np.ndarray | None,
         cv2.circle(img, p, 4, col, -1, cv2.LINE_AA)
         if not good[i]:
             cv2.circle(img, p, 6, (40, 80, 230), 1, cv2.LINE_AA)
-    return img
+    return draw_hands_frame(img, hands, frame_index)
 
 
 class PreviewData:
@@ -148,10 +224,12 @@ class PreviewData:
             self._reader = None
         return self._reader
 
-    def set_keypoints(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None) -> None:
+    def set_keypoints(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None,
+                      hands: dict | None = None) -> None:
         self.keypoints2d = None if keypoints2d is None else np.asarray(keypoints2d, dtype=float)
         self.confidence = None if confidence is None else np.asarray(confidence, dtype=float)
-        self.overlay = KeypointOverlay(self.keypoints2d, self.confidence)
+        self.hands = hands
+        self.overlay = KeypointOverlay(self.keypoints2d, self.confidence, hands=hands)
 
     def video_frame(self, t: int, with_keypoints: bool = True, t_out: int | None = None) -> np.ndarray | None:
         """Synchronous frame read (diagnostics, tests, one-off previews).
@@ -252,7 +330,7 @@ class CompareData:
         if self.kp_path:
             try:
                 z = np.load(self.kp_path)
-                self.preview.set_keypoints(z["kp"], z["conf"])
+                self.preview.set_keypoints(z["kp"], z["conf"], hands_from_npz(z))
             except Exception:  # noqa: BLE001 - the overlay is optional
                 pass
 

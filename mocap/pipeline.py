@@ -65,10 +65,12 @@ class StageTimes:
     decode_wait: float = 0.0    # consumer blocked waiting for decoded frames
     pose: float = 0.0           # inside backend.detect()
     model_load: float = 0.0     # backend construction
+    hands: float = 0.0          # hand crop detection (tracking.hands)
+    face: float = 0.0           # face crop detection (tracking.face)
 
     @property
     def other(self) -> float:
-        return max(0.0, self.total - self.decode_wait - self.pose)
+        return max(0.0, self.total - self.decode_wait - self.pose - self.hands - self.face)
 
 
 @dataclass
@@ -99,6 +101,10 @@ class RunResult:
     video: str = ""                              # source clip path
     camera_motion: dict = field(default_factory=dict)  # background flow diagnostic
     m4: dict = field(default_factory=dict)       # M4 report (ground, feet, limits)
+    hand_tracks: dict | None = None              # tracked hand arrays (2D/3D, states)
+    hand_report: dict = field(default_factory=dict)     # JSON-safe hand summary
+    face_tracks: dict | None = None              # face rotation/blendshape arrays
+    face_report: dict = field(default_factory=dict)     # JSON-safe face summary
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -123,13 +129,20 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     n_j = len(joints)
     min_conf = 0.3
     fps = target_fps if target_fps else (info.fps or 30.0)
+    tr_cfg = cfg.get("tracking") or {}
+    hands_on = bool((tr_cfg.get("hands") or {}).get("enabled", False))
+    face_on = bool((tr_cfg.get("face") or {}).get("enabled", False))
+    need_full = hands_on or face_on
 
-    def decode(backend: PoseBackend, times: StageTimes):
+    def decode(backend: PoseBackend, times: StageTimes, trackers: dict | None = None):
         kp2d, conf, pos3d, raw26, raw26c = [], [], [], [], []
+        raw_hands: list = []
+        raw_face: list = []
+        full_size = None
         had_3d = None
         frames = video_reader.stream_video(
             video, max_side=max_side, queue_size=cfg["video"].get("queue_size", 8),
-            target_fps=target_fps,
+            target_fps=target_fps, keep_full=need_full,
         )
         t0 = time.perf_counter()
         total_est = int(round(info.duration * fps)) or 1
@@ -146,6 +159,26 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                 t = time.perf_counter()
                 pose = backend.detect(frame.image, frame.timestamp)
                 times.pose += time.perf_counter() - t
+                if need_full:
+                    full = frame.full_image if frame.full_image is not None else frame.image
+                    if full_size is None:
+                        full_size = (int(full.shape[1]), int(full.shape[0]))
+                    fh, fw = frame.image.shape[:2]
+                    kp_full = np.asarray(pose.keypoints2d, dtype=np.float64) * np.array(
+                        [full.shape[1] / max(fw, 1), full.shape[0] / max(fh, 1)])
+                    if trackers and trackers.get("hands") is not None:
+                        t = time.perf_counter()
+                        raw_hands.append(trackers["hands"].detect(full, kp_full, pose.confidence,
+                                                                  frame.timestamp))
+                        times.hands += time.perf_counter() - t
+                    if trackers and trackers.get("face") is not None:
+                        t = time.perf_counter()
+                        raw_face.append(trackers["face"].detect(full, kp_full, pose.confidence,
+                                                                frame.timestamp))
+                        times.face += time.perf_counter() - t
+                elif raw_hands or raw_face:
+                    raw_hands.append({})
+                    raw_face.append(None)
                 kp2d.append(pose.keypoints2d)
                 conf.append(pose.confidence)
                 if getattr(pose, "raw_keypoints2d", None) is not None:
@@ -167,20 +200,33 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                 _stage("pose", 0.05 + 0.75 * min(1.0, len(kp2d) / total_est))
         finally:
             backend.close()
+            if trackers:
+                for trk in trackers.values():
+                    if trk is not None:
+                        trk.close()
             times.total = time.perf_counter() - t0
         raw_pack = None
         if raw26 and len(raw26) == len(kp2d):
             raw_pack = (np.stack(raw26).astype(np.float32), np.stack(raw26c).astype(np.float32))
-        return kp2d, conf, pos3d, had_3d, raw_pack
+        return kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size
 
     # Probe before starting threads: models are loaded after the guard exists.
     times = StageTimes()
     _stage("detect", 0.03)
     t_load = time.perf_counter()
     backend = make_backend(cfg) if backend_name is None else make_backend(cfg, backend_name)
+    trackers = {"hands": None, "face": None}
+    if hands_on:
+        from .tracking.hands import HandTracker
+
+        trackers["hands"] = HandTracker(cfg, threads=resolve_threads(cfg["bench"].get("threads", 4)))
+    if face_on:
+        from .tracking.face import FaceTracker
+
+        trackers["face"] = FaceTracker(cfg, threads=resolve_threads(cfg["bench"].get("threads", 4)))
     times.model_load = time.perf_counter() - t_load
     backend_is_rtmpose = backend.name == "rtmpose"
-    kp2d, conf, pos3d, had_3d, raw_pack = decode(backend, times)
+    kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size = decode(backend, times, trackers)
     n_frames = len(conf)
     if n_frames == 0:
         raise NoPersonError(f"No frames decoded from '{video}'.")
@@ -201,14 +247,17 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
             t_load = time.perf_counter()
             backend_s = make_backend(cfg_s, backend_name="rtmpose")
             times_s.model_load = time.perf_counter() - t_load
-            k2_s, c_s, p_s, h_s, raw_s = decode(backend_s, times_s)
+            k2_s, c_s, p_s, h_s, raw_s, rh_s, rf_s, fs_s = decode(backend_s, times_s, None)
             if len(c_s) and int((np.max(c_s, axis=1) >= min_conf).sum()) >= int((np.max(conf, axis=1) >= min_conf).sum()):
                 kp2d, conf, pos3d, had_3d, raw_pack = k2_s, c_s, p_s, h_s, raw_s
+                raw_hands, raw_face, full_size = rh_s, rf_s, fs_s
                 times = StageTimes(
                     total=times.total + times_s.total,
                     decode_wait=times.decode_wait + times_s.decode_wait,
                     pose=times_s.pose,
                     model_load=times.model_load + times_s.model_load,
+                    hands=0.0,
+                    face=0.0,
                 )
                 used_fallback = True
             else:
@@ -363,6 +412,78 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         if a < 0:
             pos3d[:, :, k] *= -1.0
 
+    # ---- optional hand / face tracking post-processing -------------------
+    hand_tracks = None
+    face_tracks = None
+    hand_report: dict = {}
+    face_report: dict = {}
+    idx_body = {n: i for i, n in enumerate(joints)}
+    if hands_on:
+        from .tracking.hands import postprocess_hand
+
+        body_wrist = {
+            "l": kp2d[:, idx_body["l_wrist"]].astype(np.float64),
+            "r": kp2d[:, idx_body["r_wrist"]].astype(np.float64),
+        }
+        fs = full_size or (info.width, info.height)
+        hand_tracks = postprocess_hand(raw_hands, n_frames, cfg, fps,
+                                       (info.out_width, info.out_height), fs, body_wrist)
+        hand_report = dict(hand_tracks["report"])
+        trk = trackers.get("hands")
+        if trk is not None:
+            hand_report.update({
+                "time_s": float(times.hands),
+                "calls": int(trk.calls),
+                "ms_per_crop": float(1000.0 * trk.time_s / max(trk.calls, 1)),
+                "duplicate_dropped": int(trk.duplicate_dropped),
+                "full_res": [int(fs[0]), int(fs[1])],
+            })
+        # hand length / forearm length sanity warning (both from 3D tracks)
+        hcfg = (cfg.get("tracking") or {}).get("hands") or {}
+        wr = hcfg.get("warn_hand_forearm_ratio") or [0.5, 1.0]
+        ratios = {}
+        for side in ("l", "r"):
+            det = hand_tracks[side]["detected"]
+            if det.any():
+                wr_det = hand_tracks[side]["world_rel"][det]
+                # hand length = wrist->middle MCP->PIP->DIP->TIP chain
+                hl = float(np.median(
+                    np.linalg.norm(wr_det[:, 9] - wr_det[:, 0], axis=1)
+                    + np.linalg.norm(wr_det[:, 10] - wr_det[:, 9], axis=1)
+                    + np.linalg.norm(wr_det[:, 11] - wr_det[:, 10], axis=1)
+                    + np.linalg.norm(wr_det[:, 12] - wr_det[:, 11], axis=1)))
+                wi, ei = idx_body[f"{side}_wrist"], idx_body[f"{side}_elbow"]
+                fl = float(np.median(np.linalg.norm(pos3d[:, wi] - pos3d[:, ei], axis=1)))
+                if fl > 1e-6:
+                    ratios[side] = hl / fl
+        hand_report["hand_forearm_ratio"] = ratios
+        for side, r in ratios.items():
+            if r < float(wr[0]) or r > float(wr[1]):
+                warnings.append(QualityWarning(
+                    f"Hand size looks wrong (hand/forearm ratio {r:.2f} on the {side} hand, "
+                    f"expected {wr[0]}-{wr[1]}); finger scale may be off.", category="hands"))
+        # warn when hands were requested but almost never found
+        if hand_report.get("l_det_rate", 0) < 0.1 and hand_report.get("r_det_rate", 0) < 0.1:
+            warnings.append(QualityWarning(
+                "Hands enabled but almost never detected (hands too small, blurred or hidden); "
+                "fingers fall back to the relaxed pose.", category="hands"))
+    if face_on:
+        from .tracking.face import postprocess_face
+
+        face_tracks = postprocess_face(raw_face, n_frames, cfg, fps)
+        face_report = dict(face_tracks["report"])
+        trkf = trackers.get("face")
+        if trkf is not None:
+            face_report.update({
+                "time_s": float(times.face),
+                "calls": int(trkf.calls),
+            })
+        if face_report.get("turned_away_frames", 0) > 0 or face_report.get("hidden_frames", 0) > 0:
+            warnings.append(QualityWarning(
+                f"Face hidden/aways: {face_report.get('hidden_frames', 0)} frame(s) without a face, "
+                f"{face_report.get('turned_away_frames', 0)} turned beyond the yaw/pitch limit; "
+                "head rotation / expression were held or faded on those frames.", category="face"))
+
     # Non-fatal quality report (the caller decides how loudly to show it).
     if missing:
         frac = n_det / n_frames
@@ -396,6 +517,10 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         if raw_pack is not None:
             res.raw_halpe2d, res.raw_halpe_confidence = raw_pack
     res.raw_positions3d = raw_pos3d
+    res.hand_tracks = hand_tracks
+    res.hand_report = hand_report
+    res.face_tracks = face_tracks
+    res.face_report = face_report
     return res
 
 
@@ -440,6 +565,7 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
 
     skel_cfg = cfg["skeleton"]
     skel = from_config(skel_cfg)
+    out = cfg.get("output", {})
     fit_cfg = cfg.get("skeleton_fit", {})
     cleanup_cfg = fit_cfg.get("cleanup", {})
     cleanup = cleanup_cfg if cleanup_cfg.get("enabled", bool(cleanup_cfg)) else None
@@ -527,12 +653,38 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
                         root_translation=root_path,
                         twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),
                                      float(sf_cfg.get("twist_plane_hi", 0.4))))
+    tr_cfg = cfg.get("tracking") or {}
+    face_cfg = tr_cfg.get("face") or {}
+    if result.face_tracks is not None and face_cfg.get("enabled", False):
+        from .skeleton.head_fit import apply_face
+
+        fit, head_rep = apply_face(fit, result.face_tracks, cfg, skel)
+        result.face_report = dict(result.face_report or {})
+        result.face_report["head_fit"] = head_rep
+        if face_cfg.get("export", True):
+            from .tracking.face import write_face_files
+
+            files = write_face_files(out_path, result.face_tracks, out.get("fps") or result.fps)
+            result.face_report["files"] = files
+    hand_cfg = tr_cfg.get("hands") or {}
+    if result.hand_tracks is not None and hand_cfg.get("enabled", False):
+        from .skeleton.hand_fit import apply_hands
+
+        fit, hand_rep = apply_hands(fit, result.hand_tracks, cfg, result.fps,
+                                    skel_cfg, skel)
+        result.hand_report = dict(result.hand_report or {})
+        result.hand_report["fit"] = hand_rep
     result.fit = fit
     out = cfg.get("output", {})
     if stage:
         stage("export", 0.94)
+    write_names = skel.joints
+    write_parents = skel.parents
+    if fit.hand_report.get("fingers") and fit.hand_report.get("joints"):
+        write_names = fit.hand_report["joints"]
+        write_parents = fit.hand_report["parents"]
     write_bvh(
-        str(out_path), fit.offsets, fit.euler, skel.parents, skel.joints,
+        str(out_path), fit.offsets, fit.euler, write_parents, write_names,
         fps=out.get("fps") or result.fps, root_translation=fit.root_translation,
         scale=out.get("scale", 1.0), channels=skel.channels,
         root_motion=out.get("root_motion", True),

@@ -1,6 +1,6 @@
 """One-time model setup. Downloads the models listed in mocap/config.yaml into models/.
 
-Usage: python scripts/download_models.py [--force] [--only mediapipe|rtmpose|lifter]
+Usage: python scripts/download_models.py [--force] [--only mediapipe|rtmpose|lifter|hands|face]
 Runtime never downloads anything; this is the only script that touches the network.
 
 RTMPose and YOLOX models are published as zip archives by OpenMMLab; the
@@ -83,7 +83,7 @@ def _lifter_models(cfg: dict, lf: dict, force: bool) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="re-download even if present")
-    ap.add_argument("--only", choices=["mediapipe", "rtmpose", "lifter"],
+    ap.add_argument("--only", choices=["mediapipe", "rtmpose", "lifter", "hands", "face"],
                     help="download only one backend's models")
     args = ap.parse_args()
 
@@ -92,8 +92,18 @@ def main() -> int:
     mp = cfg["pose2d"]["mediapipe"]
     rb = cfg["pose2d"].get("rtmpose", {})
     lf = cfg["pose2d"].get("lifter", {})
+    tr = cfg.get("tracking") or {}
+    hd = tr.get("hands") or {}
+    fc = tr.get("face") or {}
     if args.only in (None, "mediapipe"):
         todo.append(("mediapipe", mp["model"], mp["model_url"], False))
+    if args.only in (None, "hands") and hd.get("model"):
+        todo.append(("hand landmarker", hd["model"], hd["model_url"], False))
+        # optional RTMPose hand model (only needed for backend: rtmpose)
+        if hd.get("rtmpose_model") and hd.get("rtmpose_model_url"):
+            todo.append(("rtmpose hand", hd["rtmpose_model"], hd["rtmpose_model_url"], True))
+    if args.only in (None, "face") and fc.get("model"):
+        todo.append(("face landmarker", fc["model"], fc["model_url"], False))
     if args.only in (None, "rtmpose") and rb:
         todo.append(("rtmpose-det", rb["det_model"], rb["det_model_url"], True))
         todo.append(("rtmpose-m", rb["model"], rb["model_url"], True))

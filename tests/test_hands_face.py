@@ -1,0 +1,623 @@
+"""Tests for hands/fingers and head/face tracking + fitting + exports.
+
+Covers:
+- full-resolution square crop (border padding, coordinate mapping)
+- body-wrist anchored hand crop spec
+- left/right from the body wrist crop (model handedness ignored), duplicate
+  hand suppression, redetect-on-loss
+- temporal state machine: hold <= hold_frames, fade, blend-in, relaxed
+- 64-joint BVH export + FK round trip; body-only (24 joints) wrist twist mode
+- anatomical limit clamp helpers
+- face yaw/pitch gating, hidden hold/fade, blendshape fade, sidecar export
+- head/neck rotation override preserving neck/head positions
+- GUI 2D hand overlay and 3D finger drawing
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+
+from mocap.config import load_config
+from mocap.export.bvh import fk_from_parsed, parse_bvh
+from mocap.export.bvh import write_bvh
+from mocap.skeleton.definition import from_config
+from mocap.skeleton.fit import fit_rotations
+from mocap.skeleton.hand_fit import (
+    _clamp_flex_abduct, _clamp_hinge, _limits_for, apply_hands, extended_skeleton,
+)
+from mocap.skeleton.hand_model import (
+    all_finger_joints, default_hand_local, frame_from_forearm, hand_frame,
+    local_to_world,
+)
+from mocap.skeleton.head_fit import apply_face
+from mocap.tracking.crops import hand_crop_spec, head_crop_spec, square_crop
+from mocap.tracking.face import (
+    BLENDSHAPE_NAMES, FACE_STATE_FADED, FACE_STATE_HELD, FACE_STATE_RELAXED,
+    FACE_STATE_TRACKED, FACE_STATE_TURNED_AWAY, postprocess_face, write_face_files,
+)
+from mocap.tracking.hands import (
+    STATE_BLEND, STATE_FADED, STATE_HELD, STATE_RELAXED, STATE_TRACKED,
+    HandTracker, postprocess_hand,
+)
+
+
+# ---------------------------------------------------------------- helpers
+def _rest_targets(skel):
+    pts = {
+        "pelvis": [0, 0.95, 0], "spine": [0, 1.15, 0], "thorax": [0, 1.30, 0],
+        "neck": [0, 1.45, 0], "head": [0, 1.57, 0], "head_top": [0, 1.67, 0],
+        "l_shoulder": [0.18, 1.38, 0], "l_elbow": [0.28, 1.08, 0], "l_wrist": [0.32, 0.81, 0],
+        "r_shoulder": [-0.18, 1.38, 0], "r_elbow": [-0.28, 1.08, 0], "r_wrist": [-0.32, 0.81, 0],
+        "l_hip": [0.10, 0.90, 0], "l_knee": [0.10, 0.45, 0], "l_ankle": [0.09, 0.07, 0],
+        "l_heel": [0.09, 0.015, -0.06], "l_toe": [0.09, 0.015, 0.17],
+        "r_hip": [-0.10, 0.90, 0], "r_knee": [-0.10, 0.45, 0], "r_ankle": [-0.09, 0.07, 0],
+        "r_heel": [-0.09, 0.015, -0.06], "r_toe": [-0.09, 0.015, 0.17],
+        "hand_l": [0.33, 0.71, 0], "hand_r": [-0.33, 0.71, 0],
+    }
+    return np.array([pts[n] for n in skel.joints], dtype=float)
+
+
+def _body_fit(cfg, T=8):
+    skel = from_config(cfg["skeleton"])
+    tgt = np.stack([_rest_targets(skel) for _ in range(T)])
+    # small pelvis drift so the fit is not degenerate
+    tgt[:, :, 0] += np.linspace(0.0, 0.05, T)[:, None]
+    return fit_rotations(tgt, skel), skel
+
+
+def _rot_y(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def _rot_x(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def _camera_matrix_for_world_rotation(R_world, world_axes=(0, -1, -2)):
+    """Inverse of the pipeline axis conversion D @ R @ D for permutation 012."""
+    assert [abs(a) for a in world_axes] == [0, 1, 2]
+    D = np.diag([-1.0 if a < 0 else 1.0 for a in world_axes])
+    return D @ R_world @ D
+
+
+def _hand_records(cfg, fit, skel, T=8, twist_deg=0.0):
+    """Synthetic tracked hand stream: open hand with a small finger curl,
+    optionally rotated about the forearm axis by twist_deg (world axes)."""
+    axes = tuple(int(a) for a in cfg["skeleton"]["world_axes"])
+    idx = {n: i for i, n in enumerate(skel.joints)}
+    raw = []
+    body_wrist = {}
+    for side in ("l", "r"):
+        w_i, e_i = idx[f"{side}_wrist"], idx[f"{side}_elbow"]
+        u = fit.rest[w_i] - fit.rest[e_i]
+        u = u / np.linalg.norm(u)
+        F = frame_from_forearm(u)
+        if twist_deg:
+            th = np.radians(twist_deg)
+            K = np.array([[0, -u[2], u[1]], [u[2], 0, -u[0]], [-u[1], u[0], 0]])
+            R = np.eye(3) + np.sin(th) * K + (1 - np.cos(th)) * (K @ K)
+            F = R @ F
+        local = default_hand_local(side, 20.0)
+        world_rel = local_to_world(local, F, np.zeros(3))
+        # camera-axes version so postprocess converts back to world_rel
+        world_axes = axes
+        D = np.diag([-1.0 if a < 0 else 1.0 for a in world_axes])
+        wc = world_rel @ D.T if [abs(a) for a in world_axes] == [0, 1, 2] else world_rel
+        body_wrist[side] = np.tile(np.array([220.0 if side == "l" else 320.0, 480.0]), (T, 1))
+        # 2D points in FULL-res pixels: body wrist (output frame) * 2 + metres->px
+        scale = 150.0 / 0.085
+        pts = body_wrist[side][0] * 2.0 + (world_rel[:, :2] * scale) * np.array([1, -1])
+        rec = {"pts_full": pts, "world_cam": wc, "score": 0.92,
+               "label": "Right" if side == "l" else "Left",  # wrong on purpose
+               "hand_size": 150.0, "crop_side": 375.0, "crop_box": [0, 0, 375],
+               "redetect": False}
+        for t in range(T):
+            if len(raw) <= t:
+                raw.append({})
+            raw[t][side] = rec
+    return raw, body_wrist
+
+
+# ---------------------------------------------------------------- crops
+def test_square_crop_border_replication_and_mapping():
+    img = np.arange(100 * 200 * 3, dtype=np.uint8).reshape(100, 200, 3)
+    c = square_crop(img, cx=5, cy=5, side=40)
+    assert c.image.shape == (40, 40, 3)
+    assert c.side == 40
+    # origin may be negative (crop padded at the border); outside is replicated
+    assert (c.origin[0], c.origin[1]) == (-15.0, -15.0)
+    assert np.array_equal(c.image[0, 0], img[0, 0])
+    assert np.array_equal(c.image[15, 15], img[0, 0])
+    # crop pixel (15,15) maps to full (0,0); crop pixel (0,0) maps to the padded origin
+    p = c.to_full(np.array([[15.0, 15.0], [0.0, 0.0]]) / 40.0)
+    assert np.allclose(p[0], [0.0, 0.0])
+    assert np.allclose(p[1], [-15.0, -15.0])
+    # bottom-right corner also padded/clamped, shape is still square
+    c2 = square_crop(img, cx=195, cy=95, side=40)
+    assert c2.image.shape == (40, 40, 3)
+    assert c2.origin[0] >= 0 and c2.origin[1] >= 0
+
+
+def test_hand_and_head_crop_specs_full_res():
+    cfg = load_config()
+    skel = cfg["skeleton"]
+    names = list(skel["joints"])
+    idx = {n: i for i, n in enumerate(names)}
+    kp = np.zeros((24, 2))
+    conf = np.ones(24)
+    # body ~ 1000 px tall (head to toe), shoulder width ~ 250 px
+    kp[idx["head"]] = [500, 150]
+    kp[idx["l_shoulder"]] = [620, 300]
+    kp[idx["r_shoulder"]] = [380, 300]
+    kp[idx["l_elbow"]] = [680, 500]
+    kp[idx["l_wrist"]] = [700, 700]
+    kp[idx["r_elbow"]] = [320, 500]
+    kp[idx["r_wrist"]] = [300, 700]
+    kp[idx["l_ankle"]] = [580, 1050]
+    kp[idx["r_ankle"]] = [420, 1050]
+    spec = hand_crop_spec(kp, conf, "l", cfg["tracking"]["hands"])
+    assert spec is not None
+    fore = np.linalg.norm(kp[idx["l_wrist"]] - kp[idx["l_elbow"]])
+    expected_size = cfg["tracking"]["hands"]["hand_size_forearm_ratio"] * fore
+    assert np.isclose(spec["hand_size"], expected_size)
+    assert np.isclose(spec["crop_side"], cfg["tracking"]["hands"]["crop_scale"] * expected_size)
+    d = kp[idx["l_wrist"]] - kp[idx["l_elbow"]]
+    d = d / np.linalg.norm(d)
+    exp_c = kp[idx["l_wrist"]] + 0.35 * expected_size * d
+    assert np.allclose([spec["cx"], spec["cy"]], exp_c)
+    # low wrist confidence -> no crop
+    c2 = conf.copy()
+    c2[idx["l_wrist"]] = 0.01
+    assert hand_crop_spec(kp, c2, "l", cfg["tracking"]["hands"]) is None
+    h = head_crop_spec(kp, conf, cfg["tracking"]["face"])
+    assert h is not None and h["crop_side"] > 0
+    assert np.allclose([h["cx"], h["cy"]], kp[idx["head"]])
+
+
+# ---------------------------------------------------------------- hand assign
+class _StubHands(HandTracker):
+    def __init__(self, cfg, hits):
+        self.cfg = (cfg.get("tracking") or {}).get("hands") or {}
+        self.min_conf = float(self.cfg.get("min_confidence", 0.5))
+        self.time_s = 0.0
+        self.calls = 0
+        self.frames = 0
+        self.duplicate_dropped = 0
+        self._hits = list(hits)
+
+    def _run_crop(self, crop, timestamp):
+        self.calls += 1
+        return self._hits.pop(0) if self._hits else None
+
+
+def _hit(x0, y0, score, label):
+    pts = np.zeros((21, 2))
+    pts[:, 0] = x0 + np.linspace(0, 20, 21)
+    pts[:, 1] = y0 + np.linspace(0, 20, 21)
+    return {"pts": pts, "world": None, "score": score, "label": label}
+
+
+def test_hand_side_from_crop_not_label_and_duplicate_dropped():
+    cfg = load_config()
+    names = list(cfg["skeleton"]["joints"])
+    idx = {n: i for i, n in enumerate(names)}
+    kp = np.zeros((24, 2))
+    conf = np.ones(24)
+    kp[idx["l_elbow"]], kp[idx["l_wrist"]] = [100, 100], [100, 300]
+    kp[idx["r_elbow"]], kp[idx["r_wrist"]] = [900, 100], [900, 300]
+    img = np.zeros((1200, 1000, 3), dtype=np.uint8)
+    # both crops return landmarks whose wrists land at the SAME spot (same hand)
+    # left crop origin is x~100-... ; use full-res points by putting crop origin-aware
+    # values: just return points so that crop.to_full puts both wrists at (500, 400).
+    # Easiest: locate crop origins from the crop objects by giving a subclass probe.
+    # Here: fake the points in crop coordinates using the known crop side/center.
+    hcfg = cfg["tracking"]["hands"]
+    spec_l = hand_crop_spec(kp, conf, "l", hcfg)
+    spec_r = hand_crop_spec(kp, conf, "r", hcfg)
+    def local_pts(spec, full_x, full_y, side_off=0):
+        # square_crop centered at (cx,cy), origin = round(cx - side/2)
+        origin = (round(spec["cx"] - spec["crop_side"] / 2),
+                  round(spec["cy"] - spec["crop_side"] / 2))
+        p = np.zeros((21, 2))
+        p[:, 0] = full_x - origin[0] + side_off
+        p[:, 1] = full_y - origin[1]
+        return p
+    # Same full-res wrist -> duplicate, higher score kept on the left
+    hits = [
+        {"pts": local_pts(spec_l, 500, 400), "world": None, "score": 0.9, "label": "Right"},
+        {"pts": local_pts(spec_r, 500, 400), "world": None, "score": 0.6, "label": "Left"},
+    ]
+    tr = _StubHands(cfg, hits)
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is not None and out["r"] is None
+    assert tr.duplicate_dropped == 1
+    # label was "Right" for the left crop but it is still assigned to "l"
+    assert out["l"]["label"] == "Right"
+    # separated wrists -> both kept, labels ignored for assignment
+    hits = [
+        {"pts": local_pts(spec_l, 200, 300), "world": None, "score": 0.9, "label": "Right"},
+        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.8, "label": "Left"},
+    ]
+    tr = _StubHands(cfg, hits)
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is not None and out["r"] is not None
+    assert tr.duplicate_dropped == 0
+    # loss -> one larger retry crop; low score -> redetect too
+    hits = [
+        None,
+        {"pts": local_pts(spec_l, 200, 300), "world": None, "score": 0.9, "label": "Left"},
+        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.2, "label": "Right"},
+        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.7, "label": "Right"},
+    ]
+    tr = _StubHands(cfg, hits)
+    out = tr.detect(img, kp, conf, 0.0)
+    # l: first None -> retry hit at 1.6x crop; r: low score -> retry hit
+    assert out["l"] is not None and out["l"]["redetect"]
+    assert out["r"] is not None and out["r"]["redetect"]
+    assert out["r"]["score"] == pytest.approx(0.7)
+    assert tr.calls == 4
+
+
+# ---------------------------------------------------------------- temporal
+def test_hand_temporal_hold_fade_blend_and_labels_ignored():
+    cfg = load_config()
+    hcfg = cfg["tracking"]["hands"]
+    hold = int(hcfg["hold_frames"])
+    blend = int(hcfg["blend_frames"])
+    fade = max(int(hcfg["fade_frames"]), 1)
+    T = 2 + hold + fade + blend + 4
+    raw = [{k: None for k in ("l", "r")} for _ in range(T)]
+    body_wrist = {"l": np.tile([100.0, 200.0], (T, 1)), "r": np.tile([300.0, 200.0], (T, 1))}
+    for side in ("l", "r"):
+        pts = np.zeros((21, 2))
+        pts[:, 0] = np.linspace(0, 60, 21)
+        pts[:, 1] = np.linspace(0, -60, 21)
+        w = np.zeros((21, 3))
+        w[:, 1] = np.linspace(0, 0.17, 21)
+        rec = {"pts_full": (body_wrist[side][0] + pts) * 2, "world_cam": w, "score": 0.9,
+               "label": "Right" if side == "l" else "Left",  # wrong on purpose
+               "hand_size": 130.0, "crop_side": 325.0, "crop_box": [0, 0, 325],
+               "redetect": False}
+        raw[0][side] = rec
+        raw[1][side] = rec
+        for t in range(2, 2 + hold + fade + blend - 1):
+            raw[t][side] = None
+        for t in range(2 + hold + fade, T):
+            raw[t][side] = rec
+    tracks = postprocess_hand(raw, T, cfg, 30.0, (540, 960), (1080, 1920), body_wrist)
+    for side in ("l", "r"):
+        tr = tracks[side]
+        st = tr["state"]
+        assert st[0] == STATE_TRACKED and st[1] == STATE_TRACKED
+        # gaps 1..hold held; next fade frames are FADED
+        for g in range(1, hold + 1):
+            assert st[1 + g] == STATE_HELD
+        assert st[2 + hold] == STATE_FADED
+        assert st[1 + hold + fade] == STATE_FADED
+        # tracking returns: blend-in for blend_frames-1 frames then tracked
+        ret = 2 + hold + fade
+        assert st[ret] == STATE_BLEND
+        assert tr["weight"][ret] < 1.0
+        assert st[ret + blend - 1] == STATE_TRACKED
+        assert np.isclose(tr["weight"][ret + blend - 1], 1.0)
+        assert tr["weight"][2 + hold] < 1.0
+        # handedness label mismatch recorded but never used for assignment
+        rep = tracks["report"][side]
+        assert rep["handedness_label_mismatch"] == 2 + (T - ret)
+        assert rep["detected_frames"] == 2 + (T - ret)
+        assert rep["mean_score"] == pytest.approx(0.9)
+        # held/ faded 2D anchored at body wrist
+        assert np.allclose(tr["pts2d"][0, 0], body_wrist[side][0])
+    # all-missing hand stays relaxed with the default rest hand
+    tracks2 = postprocess_hand([{} for _ in range(10)], 10, cfg, 30.0,
+                               (540, 960), (1080, 1920), body_wrist)
+    for side in ("l", "r"):
+        assert (tracks2[side]["state"] == STATE_RELAXED).all()
+        assert np.allclose(tracks2[side]["world_rel"][0],
+                           default_hand_local(side, hcfg["relaxed_flex_deg"]))
+
+
+# ---------------------------------------------------------------- fit/BVH
+def test_extended_skeleton_and_apply_hands_fingers_bvh_roundtrip(tmp_path):
+    cfg = load_config()
+    fit, skel = _body_fit(cfg, T=10)
+    T = 10
+    raw, body_wrist = _hand_records(cfg, fit, skel, T=T)
+    tracks = postprocess_hand(raw, T, cfg, 30.0, (540, 960), (1080, 1920), body_wrist)
+    fit2, rep = apply_hands(fit, tracks, cfg, 30.0, cfg["skeleton"], skel)
+    skel_ext = extended_skeleton(cfg["skeleton"])
+    assert skel_ext.n == 64 and len(all_finger_joints()) == 40
+    assert rep["n_joints"] == 64
+    assert len(fit2.hand_report["joints"]) == 64
+    assert fit2.offsets.shape == (64, 3)
+    assert fit2.euler.shape == (T, 64, 3)
+    assert fit2.positions.shape == (T, 64, 3)
+    assert np.isfinite(fit2.euler).all()
+    # finger offsets are non-zero and body wrist positions stay anchored
+    assert np.linalg.norm(fit2.offsets[24:], axis=1).min() > 1e-4
+    idx0 = {n: i for i, n in enumerate(skel.joints)}
+    assert np.allclose(fit2.positions[:, idx0["l_wrist"]], fit.positions[:, idx0["l_wrist"]])
+    assert np.allclose(fit2.positions[:, idx0["r_wrist"]], fit.positions[:, idx0["r_wrist"]])
+    # fitted hand should be near the (consistent, open-hand) tracked landmarks
+    assert fit2.hand_report["fit_error_cm"]["l"] is not None
+    assert fit2.hand_report["fit_error_cm"]["l"] < 15.0
+    # stretch ratio of the extended target (should be ~1 for consistent bones)
+    assert 0.8 < fit2.stretch_ratio < 1.2
+    # export with the extended hierarchy and FK round trip
+    out = tmp_path / "hands.bvh"
+    write_bvh(str(out), fit2.offsets, fit2.euler, fit2.hand_report["parents"],
+              fit2.hand_report["joints"], fps=30.0, root_translation=fit2.root_translation,
+              channels=skel.channels)
+    d = parse_bvh(str(out))
+    assert len(d["names"]) == 64 and d["n_frames"] == T
+    names = fit2.hand_report["joints"]
+    perm = [names.index(n) for n in d["names"]]
+    fk = fk_from_parsed(d)
+    err = np.linalg.norm(fk - fit2.positions[:, perm, :], axis=2) * 100.0
+    assert err.mean() < 1e-3 and err.max() < 1e-2
+    # parents order: hand joints before finger joints, body order unchanged
+    assert names[:24] == list(skel.joints)
+    assert fit2.hand_report["parents"][:1] == [-1]
+
+
+def test_apply_hands_body_only_mode_keeps_24_joints_and_wrist_twist():
+    cfg = load_config()
+    cfg2 = load_config()
+    cfg2["tracking"]["hands"]["fingers"] = False
+    fit, skel = _body_fit(cfg2, T=8)
+    raw, body_wrist = _hand_records(cfg2, fit, skel, T=8, twist_deg=0.0)
+    tracks = postprocess_hand(raw, 8, cfg2, 30.0, (540, 960), (1080, 1920), body_wrist)
+    fit_no, rep = apply_hands(fit, tracks, cfg2, 30.0, cfg2["skeleton"], skel)
+    assert fit_no.euler.shape == (8, 24, 3)
+    assert not rep["fingers"]
+    idx = {n: i for i, n in enumerate(skel.joints)}
+    # wrist positions unchanged (twist is about the forearm axis)
+    for side in ("l", "r"):
+        w = idx[f"{side}_wrist"]
+        assert np.allclose(fit_no.positions[:, w], fit.positions[:, w])
+    # a 40 deg palm twist changes the wrist rotation channels
+    raw_r, bw_r = _hand_records(cfg2, fit, skel, T=8, twist_deg=40.0)
+    tracks_r = postprocess_hand(raw_r, 8, cfg2, 30.0, (540, 960), (1080, 1920), bw_r)
+    fit_r, rep_r = apply_hands(fit, tracks_r, cfg2, 30.0, cfg2["skeleton"], skel)
+    w_l = idx["l_wrist"]
+    assert not np.allclose(fit_r.euler[:, w_l], fit_no.euler[:, w_l])
+    assert rep_r["sides"]["l"]["twist_max_deg"] > 1.0
+    for side in ("l", "r"):
+        assert np.allclose(fit_r.positions[:, idx[f"{side}_wrist"]],
+                           fit.positions[:, idx[f"{side}_wrist"]])
+
+
+def test_anatomical_limit_helpers():
+    lim = load_config()["tracking"]["hands"]["limits"]
+    # non-thumb: mcp and pip nodes carry MCP limits; dip carries PIP; tip DIP
+    for seg in ("mcp", "pip"):
+        kind, l = _limits_for(seg, "index", lim)
+        assert kind == "fa" and tuple(l[0]) == tuple(lim["finger_mcp_flex"])
+        assert tuple(l[1]) == tuple(lim["finger_mcp_abduct"])
+    kind, l = _limits_for("dip", "ring", lim)
+    assert kind == "hinge" and tuple(l) == tuple(lim["finger_pip_flex"])
+    kind, l = _limits_for("tip", "pinky", lim)
+    assert kind == "hinge" and tuple(l) == tuple(lim["finger_dip_flex"])
+    # thumb: cmc/mcp nodes carry CMC limits; ip carries MCP; tip carries IP
+    kind, l = _limits_for("cmc", "thumb", lim)
+    assert kind == "fa" and tuple(l[0]) == tuple(lim["thumb_cmc_flex"])
+    kind, l = _limits_for("mcp", "thumb", lim)
+    assert kind == "fa" and tuple(l[0]) == tuple(lim["thumb_cmc_flex"])
+    kind, l = _limits_for("ip", "thumb", lim)
+    assert kind == "hinge" and tuple(l) == tuple(lim["thumb_mcp_flex"])
+    kind, l = _limits_for("tip", "thumb", lim)
+    assert kind == "hinge" and tuple(l) == tuple(lim["thumb_ip_flex"])
+    # clamps obey the configured ranges
+    R_bad = _rot_x(np.radians(-170.0))
+    Rc = _clamp_hinge(R_bad, -5.0, 80.0)
+    f = np.degrees(np.arctan2(Rc[2, 1], Rc[1, 1]))
+    assert -5.0 - 1e-6 <= f <= 80.0 + 1e-6
+    R_bad2 = _rot_x(np.radians(150.0))
+    Rc2 = _clamp_flex_abduct(R_bad2, (-20.0, 90.0), (-25.0, 25.0))
+    # decompose back through the helper's own convention (z then x)
+    f2 = np.degrees(np.arcsin(np.clip(Rc2[2, 1], -1, 1)))
+    assert -20.0 - 1e-6 <= f2 <= 90.0 + 1e-6
+
+
+# ---------------------------------------------------------------- face
+def _face_rec(matrix_cam, value=1.0):
+    bs = np.zeros(len(BLENDSHAPE_NAMES))
+    bs[BLENDSHAPE_NAMES.index("jawOpen")] = value
+    return {"matrix": np.vstack([np.hstack([matrix_cam, np.zeros((3, 1))]), [0, 0, 0, 1]]),
+            "blendshapes": bs, "blendshape_names": list(BLENDSHAPE_NAMES),
+            "pts_full": np.zeros((478, 2)), "crop_box": [0, 0, 100], "score": 1.0}
+
+
+def test_face_gating_hidden_hold_fade_and_turned_away():
+    cfg = load_config()
+    fcfg = cfg["tracking"]["face"]
+    fcfg = dict(fcfg)
+    fcfg["hold_frames"] = 2
+    fcfg["fade_frames"] = 2
+    fcfg["max_yaw_deg"] = 60.0
+    fcfg["max_pitch_deg"] = 40.0
+    cfg["tracking"]["face"] = fcfg
+    R30 = _rot_y(np.radians(30.0))
+    R80 = _rot_y(np.radians(80.0))
+    raw = [
+        _face_rec(_camera_matrix_for_world_rotation(R30)),  # 0 tracked
+        _face_rec(_camera_matrix_for_world_rotation(R30)),  # 1 tracked
+        None, None, None, None, None,                     # 2-6 hidden
+        _face_rec(_camera_matrix_for_world_rotation(R80)),  # 7 turned away
+    ]
+    out = postprocess_face(raw, len(raw), cfg, 30.0)
+    st = out["state"]
+    assert st[0] == FACE_STATE_TRACKED and st[1] == FACE_STATE_TRACKED
+    assert st[2] == FACE_STATE_HELD and st[3] == FACE_STATE_HELD
+    assert st[4] == FACE_STATE_FADED and st[5] == FACE_STATE_FADED
+    assert st[6] == FACE_STATE_RELAXED
+    assert out["weight"][2] == 1.0
+    assert 0.0 < out["weight"][4] < 1.0
+    assert np.allclose(out["weight"][5:], 0.0)
+    # blendshape held then faded to zero
+    jaw = BLENDSHAPE_NAMES.index("jawOpen")
+    assert out["blendshapes"][2, jaw] == pytest.approx(1.0)
+    assert 0.0 < out["blendshapes"][4, jaw] < 1.0
+    assert out["blendshapes"][5, jaw] == pytest.approx(0.0)
+    # turned away at 80 deg after the face relaxed: gated, and the stale head
+    # rotation is NOT resurrected (weight stays 0)
+    assert st[7] == FACE_STATE_TURNED_AWAY
+    assert out["report"]["turned_away_frames"] == 1
+    assert out["report"]["hidden_frames"] == 5
+    assert out["weight"][7] == 0.0
+    assert out["blendshapes"][7, jaw] == pytest.approx(0.0)
+    # turned away right after a valid frame: head rotation held, expression faded
+    raw_ta = [_face_rec(_camera_matrix_for_world_rotation(R30)),
+              _face_rec(_camera_matrix_for_world_rotation(R80))]
+    out_ta = postprocess_face(raw_ta, 2, cfg, 30.0)
+    assert out_ta["state"][1] == FACE_STATE_TURNED_AWAY
+    assert out_ta["weight"][1] == 1.0
+    assert 0.0 <= out_ta["blendshapes"][1, jaw] < 1.0
+    # facing away for a new sequence with no prior face -> gated, no crash
+    out2 = postprocess_face([_face_rec(_camera_matrix_for_world_rotation(R80))], 1, cfg, 30.0)
+    assert out2["state"][0] == FACE_STATE_TURNED_AWAY
+    assert out2["weight"][0] == 0.0
+    # matrix rotation is the world rotation (yaw ~30 deg where tracked)
+    assert out["yaw"][0] == pytest.approx(30.0, abs=2.0)
+    assert out["pitch"][0] == pytest.approx(0.0, abs=2.0)
+
+
+def test_face_export_files(tmp_path):
+    cfg = load_config()
+    R = _rot_y(np.radians(10.0))
+    raw = [_face_rec(_camera_matrix_for_world_rotation(R), value=0.7) for _ in range(4)]
+    out = postprocess_face(raw, 4, cfg, 25.0)
+    bvh = tmp_path / "clip.bvh"
+    files = write_face_files(bvh, out, 25.0)
+    assert len(files) == 2
+    jp = tmp_path / "clip.face.json"
+    cp = tmp_path / "clip.face.csv"
+    data = json.loads(jp.read_text(encoding="utf-8"))
+    assert data["format"] == "light_mocap_face_blendshapes_v1"
+    assert data["n_frames"] == 4 and len(data["blendshape_names"]) == 52
+    assert len(data["blendshapes"]) == 4 and len(data["blendshapes"][0]) == 52
+    assert data["blendshapes"][0][BLENDSHAPE_NAMES.index("jawOpen")] == pytest.approx(0.7)
+    lines = cp.read_text(encoding="utf-8").strip().splitlines()
+    assert lines[0].startswith("frame,time,_neutral,browDownLeft")
+    assert len(lines[0].split(",")) == 2 + 52
+    assert len(lines) == 5
+
+
+def test_apply_face_preserves_neck_head_positions_and_twists():
+    cfg = load_config()
+    fit, skel = _body_fit(cfg, T=5)
+    idx = {n: i for i, n in enumerate(skel.joints)}
+    R = _rot_x(np.radians(20.0)) @ _rot_y(np.radians(25.0))
+    face = {"rotation": np.tile(R, (5, 1, 1)), "weight": np.ones(5)}
+    fit2, rep = apply_face(fit, face, cfg, skel)
+    assert rep["rotation_override_frames"] == 5
+    assert rep["max_twist_deg"] > 1.0
+    # twist is capped by tracking.face.max_twist_deg
+    cap = float(cfg["tracking"]["face"]["max_twist_deg"])
+    assert rep["max_twist_deg"] <= cap + 1e-6
+    # an axial 180-deg ambiguity (head facing away) is clamped to the cap
+    R180 = np.eye(3)
+    R180[0, 0] = -1.0
+    R180[1, 1] = -1.0
+    face180 = {"rotation": np.tile(R180, (5, 1, 1)), "weight": np.ones(5)}
+    _f180, rep180 = apply_face(fit, face180, cfg, skel)
+    assert rep180["max_twist_deg"] <= cap + 1e-6
+    # neck and head positions are preserved (twists are about their rest bone axes)
+    for name in ("neck", "head"):
+        j = idx[name]
+        assert np.allclose(fit2.positions[:, j], fit.positions[:, j], atol=1e-5)
+    # head_top follows the face pitch/roll, so it moves for a pitched face
+    top = idx["head_top"]
+    assert np.linalg.norm(fit2.positions[:, top] - fit.positions[:, top], axis=1).max() > 1e-3
+    # head rotation actually changed
+    assert not np.allclose(fit2.euler[:, idx["head"]], fit.euler[:, idx["head"]])
+    assert not np.allclose(fit2.euler[:, idx["neck"]], fit.euler[:, idx["neck"]])
+    # weight 0 leaves the fit unchanged
+    face0 = {"rotation": np.tile(np.eye(3), (5, 1, 1)), "weight": np.zeros(5)}
+    fit0, rep0 = apply_face(fit, face0, cfg, skel)
+    assert rep0["rotation_override_frames"] == 0
+    assert np.allclose(fit0.positions, fit.positions)
+    assert np.allclose(fit0.euler, fit.euler)
+
+
+# ---------------------------------------------------------------- GUI helpers
+def test_gui_settings_map_hands_and_face():
+    from mocap.gui.settings import DEFAULTS, apply_settings, sanitize, settings_to_dict
+
+    assert DEFAULTS["hands_enabled"] is False
+    assert DEFAULTS["face_enabled"] is False
+    cfg = load_config()
+    c = apply_settings(cfg, {"hands_enabled": True, "face_enabled": True})
+    assert c["tracking"]["hands"]["enabled"] is True
+    assert c["tracking"]["face"]["enabled"] is True
+    # defaults leave both off (face is off until validated)
+    c0 = apply_settings(cfg, {})
+    assert c0["tracking"]["hands"]["enabled"] is False
+    assert c0["tracking"]["face"]["enabled"] is False
+    s = sanitize({"hands_enabled": 1, "face_enabled": 0})
+    assert s["hands_enabled"] is True and s["face_enabled"] is False
+    d = settings_to_dict({"hands_enabled": True, "face_enabled": True})
+    assert d["mapped"]["tracking.hands.enabled"] is True
+    assert d["mapped"]["tracking.face.enabled"] is True
+
+
+def test_hands_from_npz_and_quality_fill(tmp_path):
+    from mocap.gui.preview import hands_from_npz
+
+    p = tmp_path / "x.kp2d.npz"
+    pts = np.zeros((3, 21, 2), dtype=np.float32)
+    np.savez_compressed(p, kp=np.zeros((3, 24, 2)), conf=np.ones((3, 24)),
+                        hand_l=pts, hand_l_conf=np.ones(3), hand_l_state=np.ones(3, dtype=np.int8))
+    z = np.load(p)
+    h = hands_from_npz(z)
+    assert h is not None and "l" in h and "r" not in h
+    assert h["l"]["pts"].shape == (3, 21, 2)
+    # no hand arrays -> None
+    p2 = tmp_path / "y.kp2d.npz"
+    np.savez_compressed(p2, kp=np.zeros((3, 24, 2)), conf=np.ones((3, 24)))
+    assert hands_from_npz(np.load(p2)) is None
+
+
+def test_draw_hands_overlay_and_3d_fingers():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from mocap.gui.preview import HAND_COLORS, draw_hands_frame
+    from mocap.gui.skeleton3d import SkeletonView
+
+    img = np.zeros((200, 200, 3), dtype=np.uint8)
+    pts = np.zeros((21, 2))
+    pts[:, 0] = np.linspace(50, 150, 21)
+    pts[:, 1] = np.linspace(50, 150, 21)
+    hands = {"l": {"pts": pts[None], "conf": np.array([0.9]), "state": np.array([1])}}
+    out = draw_hands_frame(img, hands, 0)
+    assert out is not img
+    # left hand colour appears on the line
+    assert np.any(np.all(out.reshape(-1, 3) == np.array(HAND_COLORS["l"]), axis=1))
+    # relaxed / faded state is not drawn
+    hands_off = {"l": {"pts": pts[None], "conf": np.array([0.9]), "state": np.array([0])}}
+    out_off = draw_hands_frame(img, hands_off, 0)
+    assert out_off is img and np.all(out_off == 0)
+    # skeleton view accepts the extended 64-joint skeleton and draws fingers
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    skel_names = list(load_config()["skeleton"]["joints"])
+    names = skel_names + [n for n, *_ in all_finger_joints()]
+    pos = np.zeros((2, len(names), 3))
+    pos[:, :, 1] = 1.0
+    pos[:, :, 0] = np.linspace(-0.3, 0.3, len(names))
+    sv = SkeletonView()
+    sv.set_skeleton(names, pos, None)
+    assert len(sv._extra_bones) == 40
+    img3 = sv.render_to_image(240, 240)
+    assert img3.width() == 240 and img3.height() == 240
+    # body-only skeleton has no extra bones
+    sv.set_skeleton(skel_names, pos[:, :24], None)
+    assert sv._extra_bones == []
+    app.processEvents()

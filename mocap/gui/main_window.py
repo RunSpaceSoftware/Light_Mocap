@@ -517,6 +517,19 @@ class MainWindow(QMainWindow):
                              "(root + leg IK) and joint limits (knees, elbows, spine). "
                              "Off = export the raw fitted targets.")
         _add_row(f, "", self.w_m4)
+        self.w_hands = QCheckBox("Hands and fingers")
+        self.w_hands.setToolTip("Track both hands (MediaPipe HandLandmarker on full-resolution crops) "
+                                "and fit 3-segment fingers; adds ~60-75 finger joints to the BVH "
+                                "(64 joints total) and roughly doubles the run time. Finger tracking "
+                                "from one camera is noisy and limited by hand pixel size; relaxed "
+                                "hands are a fixed rest hand (fit), not tracked motion.")
+        _add_row(f, "", self.w_hands)
+        self.w_face = QCheckBox("Head and face (experimental)")
+        self.w_face.setToolTip("MediaPipe FaceLandmarker on a full-resolution head crop: head/neck "
+                               "rotation from the facial transformation matrix plus 52 blendshape "
+                               "weights exported as .face.json/.face.csv next to the BVH. Off until "
+                               "validated on more real clips; adds processing time per frame.")
+        _add_row(f, "", self.w_face)
         out_row = QHBoxLayout()
         out_row.setContentsMargins(0, 0, 0, 0)
         self.w_out = _ElidedLabel("(next to the video)")
@@ -664,6 +677,8 @@ class MainWindow(QMainWindow):
             ("feet", "Feet / ground", "M4: floor at Y=0 (low percentile of the lowest foot point), foot-contact frames (clearance <= contact.height_m and 3D speed <= contact.max_speed_ms), planted feet"),
             ("skate", "Anti-skate", "M4: horizontal foot speed on plant frames before -> after the anti-skate lock; target < 2 cm/s"),
             ("limits", "Joint limits", "M4: knee/elbow ranges after the clamps, damped limb flips, torso lean"),
+            ("hands", "Hands", "Hand tracking (tracking.hands): detection rate per hand from body-pose wrist assignment, mean MediaPipe confidence, and fit fidelity of the finger fit to the hand landmarks (NOT accuracy)"),
+            ("face", "Head / face", "Head/face tracking (tracking.face): detection rate, frames without a face or turned beyond the yaw/pitch limits, and head rotation twist; blendshapes are exported next to the BVH"),
         ):
             lab = QLabel("-")
             lab.setWordWrap(True)
@@ -806,6 +821,8 @@ class MainWindow(QMainWindow):
         self.w_smooth.setValue(int(s["smoothness"]))
         self.w_root.setChecked(bool(s["root_motion"]))
         self.w_m4.setChecked(bool(s.get("ground_and_feet", True)))
+        self.w_hands.setChecked(bool(s.get("hands_enabled", False)))
+        self.w_face.setChecked(bool(s.get("face_enabled", False)))
         self.w_fov.setValue(float(s["fov_deg"]))
         self.w_height.setValue(float(s["body_height_m"]))
         self.w_fps.setValue(int(s["output_fps"]))
@@ -825,6 +842,8 @@ class MainWindow(QMainWindow):
         s["smoothness"] = int(self.w_smooth.value())
         s["root_motion"] = bool(self.w_root.isChecked())
         s["ground_and_feet"] = bool(self.w_m4.isChecked())
+        s["hands_enabled"] = bool(self.w_hands.isChecked())
+        s["face_enabled"] = bool(self.w_face.isChecked())
         s["fov_deg"] = float(self.w_fov.value())
         s["body_height_m"] = float(self.w_height.value())
         s["output_fps"] = int(self.w_fps.value())
@@ -1267,13 +1286,14 @@ class MainWindow(QMainWindow):
         # 2D keypoints for the overlay: the worker saves the cleaned 2D
         # keypoints next to the BVH (<name>.kp2d.npz) so the preview does not
         # re-run the detector.
-        kp, cf = self._load_keypoints_2d(video, cfg, metrics.get("backend", ""))
-        self.preview.set_keypoints(kp, cf)
+        kp, cf, hand_ov = self._load_keypoints_2d(video, cfg, metrics.get("backend", ""))
+        self.preview.set_keypoints(kp, cf, hand_ov)
         marks = self.preview.problem_frames()
         self.timeline.set_range(self.preview.n_frames, marks)
         cf = (metrics.get("m4") or {}).get("contact_frames") or []
         self.timeline.set_contact_frames({i for i, v in enumerate(cf) if v})
-        self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root)
+        self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root,
+                                    parents=self.preview.parents)
         self._frame_index = 0
         self._last_frame_render = -1
         self.seek(0)
@@ -1291,19 +1311,20 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
-    def _load_keypoints_2d(self, video: str, cfg: dict, backend: str) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """2D keypoints overlay for the preview: detector 2D (before cleanup)
-        is not kept by the worker; redetect only if the clip is short, else
-        the overlay shows the cleaned keypoints stored beside the run."""
+    def _load_keypoints_2d(self, video: str, cfg: dict, backend: str):
+        """2D keypoints (+ hand overlay when present) for the preview: the
+        worker stores them beside the run in <name>.kp2d.npz."""
+        from .preview import hands_from_npz
+
         side = Path(self._output_bvh_path(video, {"output_folder": self.settings.get("output_folder", "")}))
         kp_path = side.with_suffix(".kp2d.npz")
         if kp_path.is_file():
             try:
                 z = np.load(kp_path)
-                return z["kp"], z["conf"]
+                return z["kp"], z["conf"], hands_from_npz(z)
             except Exception:  # noqa: BLE001
                 pass
-        return None, None
+        return None, None, None
 
     def _player_count(self) -> tuple[int, float]:
         """(n_frames, fps) of the active view: compare view or single view."""
@@ -1492,7 +1513,8 @@ class MainWindow(QMainWindow):
         if self.preview is not None and self.preview.n_frames:
             self.video_label.setPixmap(QPixmap())
             self._last_frame_render = -1
-            self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root)
+            self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root,
+                                        parents=self.preview.parents)
             self.timeline.set_range(self.preview.n_frames, self.preview.problem_frames())
             self.seek(min(self._frame_index, self.preview.n_frames - 1))
 
@@ -1866,6 +1888,35 @@ class MainWindow(QMainWindow):
             ql["feet"].setText("-")
             ql["skate"].setText("-")
             ql["limits"].setText("-")
+        hm = metrics.get("hands")
+        if hm:
+            lr, rr = hm.get("l_det_rate", 0.0), hm.get("r_det_rate", 0.0)
+            fit_h = (hm.get("fit") or {}).get("hand_fit_error_cm") or {}
+            parts = [f"L {100 * lr:.1f}% / R {100 * rr:.1f}% of frames detected"]
+            if hm.get("l_mean_score") is not None:
+                parts.append(f"mean conf L {hm['l_mean_score']:.2f} / R {(hm.get('r_mean_score') or 0):.2f}")
+            if fit_h:
+                fe = []
+                for s in ("l", "r"):
+                    if fit_h.get(s) is not None:
+                        fe.append(f"{s.upper()} {fit_h[s]:.1f} cm")
+                if fe:
+                    parts.append("landmark fit " + ", ".join(fe) + " (fidelity, not accuracy)")
+            parts.append("fingers may be noisy at small hand size")
+            ql["hands"].setText("; ".join(parts))
+        else:
+            ql["hands"].setText("off" if "hands" in metrics else "-")
+        fm = metrics.get("face")
+        if fm:
+            parts = [f"detected {100 * fm.get('detection_rate', 0):.1f}%",
+                     f"hidden {fm.get('hidden_frames', 0)} frame(s)",
+                     f"turned away {fm.get('turned_away_frames', 0)}"]
+            hf = fm.get("head_fit") or {}
+            if hf.get("rotation_override_frames"):
+                parts.append(f"head twist max {hf.get('max_twist_deg', 0):.1f} deg")
+            ql["face"].setText("; ".join(parts))
+        else:
+            ql["face"].setText("off" if "face" in metrics else "-")
         self.warn_list.clear()
         for w in metrics.get("warnings") or []:
             self.warn_list.addItem(str(w))

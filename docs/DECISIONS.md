@@ -2,6 +2,169 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 6 — Hands, fingers, head/face (Gate: 2 real clips, **provisional**)
+
+Two real clips (`samples/real/dance_street.mp4` 381 src -> 457 frames @30,
+`samples/real/dance_urban.mp4` -> 337 @30, both 1080x1920, 540x960 output),
+no ground truth, so everything here is **provisional** (2 clips < 3) and
+**fit fidelity**, not accuracy.  Scratch harness: `tmp/gate_hands_face.py`
+-> `tmp/gate/gate_summary.json`, `tmp/gate/*_hands_confidence.png`,
+`tmp/gate/*_hands_worst.png`, `tmp/gate/*_hands_spread.png`, exported BVHs
+and `.face.json/.face.csv`.
+
+### 1. Hand model choice (MediaPipe HandLandmarker vs RTMPose-m hand5 via rtmlib)
+Evaluation script `tmp/eval_hands.py` on `dance_street` (381 frames, 762
+body-wrist crops, same crops/bboxes for both, 256x256 RTMPose input,
+4 threads):
+
+| measure | MediaPipe HandLandmarker | RTMPose-m hand5 |
+|---|---|---|
+| detection rate L / R | **0.709 / 0.289** | 1.000 / 1.000 (always returns a pose) |
+| mean score (detected) | 0.978 / 0.955 | 0.524 / 0.418 (no reject; max ~0.6) |
+| ms per crop (single calls) | **6.87** | 16.4 |
+| 2D landmark jitter median / p95 (x hand size) | **0.073 / 0.252 (L), 0.148 / 0.827 (R)** | 0.143 / 2.16 (L), 0.581 / 5.64 (R) |
+| 3D world landmarks | yes (bone CV 0.19-0.29) | none (2D only, flat-hand fallback) |
+| handedness labels | 5/270 L + 11/110 R wrong -> ignored | none |
+| same-hand-both-sides frames | 0 | 17 |
+
+Chosen: **MediaPipe** (`tracking.hands.backend: mediapipe`, provisional).
+RTMPose hand stays in the code as an option (model 55 MB extracted from
+the OpenMMLab zip; download mirror was HuggingFace because download.openmmlab.com
+was ~20 KB/s).  RTMPose never gives a confidence to reject on, is 2.4x slower
+per crop and 2x noisier in 2D with no 3D landmarks.
+
+### 2. What was implemented
+- `mocap/tracking/crops.py`: square crop from the **full-resolution** frame
+  (border-replicated when it crosses the image edge), hand crop at
+  wrist + 0.35 x hand size along the forearm, side = 2.5 x hand size,
+  hand size = 0.75 x forearm px (fallback 0.11 x body height px); head crop
+  centred on the `head` joint, side 2.0 x head height (0.6 x shoulder width
+  or 0.13 x body height).
+- `mocap/tracking/hands.py`: `HandTracker` (MediaPipe VIDEO mode, one
+  landmarker per run, strictly increasing ms timestamps; score gate 0.5;
+  one 1.6x retry crop on loss; side = body wrist the crop came from, model
+  handedness recorded and ignored; both crops landing within 0.35 x hand size
+  of each other -> only the better score kept) and `postprocess_hand`:
+  hold <= 8 frames, fade to the default relaxed hand over 6, blend in over 4,
+  per-frame weight, report per hand (detection rate, states, mean/min/p05
+  score, label counts + mismatches, 2D/3D jitter).
+- `mocap/skeleton/hand_model.py`, `hand_fit.py`: wrist orientation from the
+  palm plane (twist about the forearm axis, position-preserving, unwrapped,
+  smoothed, 45 deg/frame) and 40 finger joints (`<side>_<finger>_<seg>`,
+  20 per hand; landmark k rotates the bone from landmark k-1; canonical hand
+  basis flex about lateral x / abduct about palm normal z, twist dropped,
+  anatomical limits from `tracking.hands.limits`, Savitzky-Golay in
+  quaternion space window 5, 45 deg/frame cap).  `fingers: false` = 24 joints
+  with wrist twist only.  Rest hand = median tracked palm + straight fingers
+  with median bone lengths (default open hand if < 3 detections).
+- `mocap/tracking/face.py`, `mocap/skeleton/head_fit.py`: FaceLandmarker on
+  full-res head crops, facial transformation matrix -> world rotation
+  (one axis conversion with `skeleton.world_axes`), 52 blendshapes; missing
+  face holds rotation+expression 8 frames then fades the expression 6 frames;
+  yaw > 60 / pitch > 40 deg = turned away (holds last valid head rotation for a
+  converted face, fades expression); head twist about the rest neck->head
+  axis + neck 0.5x, capped at 45 deg, `head_top` follows the face pitch/roll;
+  `<bvh stem>.face.json` + `.face.csv` sidecars.
+- Pipeline (`mocap/pipeline.py`): `RunResult.hand_tracks/hand_report/face_tracks/face_report`,
+  `StageTimes.hands/face`; full-res decode only when a tracker is on;
+  `export_bvh` applies face then hands and writes 64 joints when fingers are
+  on.  Worker saves hand overlay arrays in `.kp2d.npz`; GUI toggles "Hands
+  and fingers" / "Head and face (experimental)" (both default off), Quality
+  rows "Hands" / "Head / face", 2D overlay draws thin hand lines (L cyan,
+  R orange, tracked/held/blend only), 3D view draws finger chains from the
+  BVH hierarchy.
+
+### 3. Measured (single run per mode, i5-12400, 4 threads, MediaPipe body)
+
+| clip | mode | wall s | peak MB | pose s | hands s | face s | joints | fit cm | stretch | max rot step | BVH KB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| dance_street (457 f) | body only | 6.48 | 306 | 4.76 | - | - | 24 | 2.46 | 0.998 | 18.9 | 366 |
+| | + hands/fingers | 15.17 | 479 | 4.90 | 9.49 | - | 64 | 3.18 | 0.982 | 49.3 | 951 |
+| | + face | 18.30 | 517 | 4.92 | 9.64 | 2.67 | 64 | 3.19 | 0.982 | 49.3 | 954 (+ .face.json 222 KB, .face.csv 196 KB) |
+| dance_urban (337 f) | body only | 3.92 | 394 | 3.48 | - | - | 24 | 2.28 | 0.990 | 11.2 | 270 |
+| | + hands/fingers | 10.01 | 495 | 3.61 | 5.65 | - | 64 | 3.18 | 0.981 | 49.9 | 667 |
+| | + face | 12.09 | 524 | 3.62 | 5.52 | 1.93 | 64 | 3.19 | 0.981 | 49.9 | 669 |
+
+Hands cost ~2.2-2.5x the wall time (6.5 / 5.7 ms per MediaPipe crop, 1431 /
+936 calls incl. retries), face +2-3 s, peak RAM +175-195 MB (well under the
+4 GB rule, largest stage < 1.5 GB).  Fit error rises from ~2.4 to ~3.2 cm
+with 40 extra joints included in the mean; stretch stays ~0.98.
+
+Hand detection (`min_confidence` 0.5, 1080x1920 source):
+`dance_street`: L 72.2% (score mean 0.98, min 0.61, p05 0.93), R 45.7%
+(0.95, min 0.51, p05 0.67); tracked output (tracked+held+blend) L 96.9%,
+R 85.6%; states L tracked 288 / held 113 / blend 42 / faded 4 / relaxed 10,
+R 158 / 182 / 51 / 41 / 25; label mismatches 10 (L) and 35 (R) — label was
+ignored, side taken from the crop; duplicate-hand drops 24; hand/forearm
+ratio 0.91 / 0.92.  `dance_urban`: L 96.1% (0.95, p05 0.78), R 97.6% (0.92,
+0.62); tracked output 100% / 100%; label mismatches 18 / 46; duplicate drops 4;
+ratio 0.79 / 0.86; hand size 114-158 px.
+Fit fidelity of the finger fit to the tracked hand landmarks: 4.0 / 4.2 cm
+(`dance_street`), 4.1 / 4.2 cm (`dance_urban`) — includes the damped wrist
+twist; **not accuracy**.  3D landmark jitter (2nd difference, tracked frames)
+15.0 / 16.8 mm median, 2D jitter 0.04-0.12 x hand size median.  Max rotation
+step of any finger joint 23.0 / 24.7 deg/frame; `hand_l`/`hand_r` (palm
+frame) and the wrists hit the 45 / 49.9 deg steps when a hand is lost and
+returns and the twist re-aligns.  Exported 64-joint BVH parsed back with
+`parse_bvh` + `fk_from_parsed`: FK round-trip 0.00013 cm mean / 0.0003 cm max
+on both clips (the BVH is exact to the fit; the fit itself is the estimate).
+
+Face: `dance_street` detected 99.3% (3 frames without a face, 5 turned
+beyond limits at 43.7 deg yaw max / 43.7 pitch max), `dance_urban` 99.7%
+(1 frame, 0 turned away, yaw 55.9 max, pitch 33.2).  Head twist from the face
+reached the 45 deg cap on both clips (108 deg before the cap was added on
+`dance_urban` — an axial direction cannot distinguish a twist from twist +
+180 deg, so the cap is kept; see error 3).
+
+Previews inspected: `tmp/gate/*_hands_worst.png` (6 worst frames: lowest
+state priority, then lowest score) and `*_hands_spread.png` (6 spread
+frames), video crop with 2D landmarks vs 3D hand drawn from the BVH.
+
+### 4. Errors / limits found (honest)
+1. **Fists / occluded hands produce garbage landmarks with high confidence**:
+   on `dance_street` f2-8 the right hand's landmarks cross over themselves
+   (2D zig-zag, 3D flat/odd) yet score ~0.99 and MediaPipe still detects it;
+   the finger fit then honors the clamps and looks wrong.  The confidence
+   gate does not catch this.  A hand-shape plausibility check (finger
+   self-intersection / palm normal flip) is not implemented.
+2. **Recovering from a lost hand**: the palm-frame (hand_l/hand_r) step cap
+   is 45 deg, the wrist twist step 45 deg, and the body wrist itself moves
+   up to 49.9 deg on the recovered frames; the fingers themselves stay <= 25
+   deg/frame.  So a re-detected hand can pop back within ~2 frames.  The
+   fade/blend reduces but does not remove this.
+3. **Head twist cap needed**: the neck->head bone is nearly vertical, so the
+   axial twist about it is ambiguous by 180 deg (a face turned to the back
+   predicts a 180 deg error).  Clamped to `tracking.face.max_twist_deg` 45;
+   the head_top joint follows the face pitch/roll directly.
+4. **Hand detection on `dance_street` is unbalanced** (L 72% vs R 46%):
+   the right hand is often at the face/chest, tilted or blurred.  A 2.5x
+   crop with 1.6x retry still misses it.
+5. **Quality tab honesty**: the "Hands" row shows detection rate, mean
+   confidence and the landmark fit error, labelled fidelity not accuracy;
+   the "Head / face" row shows detection, hidden/turned-away frames and max
+   head twist.  The face blendshape values themselves were not validated
+   (no reference actor / expression ground truth here).
+
+### 5. BVH with fingers — Blender import steps
+The 64-joint BVH is a plain hierarchy BVH (24 body joints + `l_thumb_cmc` ...
+`r_pinky_tip`, ZXY channels, one row per frame).  Import: Blender >
+File > Import > Motion Capture (.bvh); in the importer set Scale 1.0 (metres;
+the default Blender scene unit is 1 m), "Rotation Mode" Euler, tick "Use
+FPS".  The armature gets one bone per joint with the exact rest offsets;
+the finger chains are children of `hand_l` / `hand_r` and animate through
+the ZXY channels.  Blender was not installed in this environment, so the
+Blender import itself is **unchecked**; the file was verified only with the
+project's own reader + FK (numbers above).  Blendshape files are sidecars —
+there is no glTF morph-target export yet.
+
+### 6. Unverified / needed
+- Accuracy of finger angles / head yaw: only fit fidelity and visual previews
+  on 2 clips; needs a 3rd+ real clip and a reference (e.g. a hand with
+  known poses) before enabling by default.
+- GUI overlay/3D finger drawing was checked offscreen (unit test + layout
+  tests) but not on a physical display.
+- Blender import unchecked (not installed).
+
 ## Step 5 — Second real clip `dance_urban.mp4`: full analysis, errors, cross-check
 
 Clip: `samples/real/dance_urban.mp4`, 281 source frames, 1080x1920 portrait,

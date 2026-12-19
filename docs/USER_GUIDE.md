@@ -65,6 +65,8 @@ them; they are also saved when the window closes. Each control maps to a
 | Smoothness slider 1..5 | `cleanup.min_cutoff`, `cleanup.beta`, `skeleton_fit.smooth.window`, `skeleton_fit.smooth.polyorder` |
 | Root motion | `root_motion.mode: approx | off`, `output.root_motion` |
 | Ground and feet | `m4.enabled` (M4: floor Y=0, foot contact, anti-skate lock, joint limits; default on) |
+| Hands and fingers | `tracking.hands.enabled`, `tracking.hands.fingers` (default off; full-res wrist crops + MediaPipe HandLandmarker + 40 finger joints; adds ~2.2-2.5x run time, ~0.2 GB RAM) |
+| Head and face (experimental) | `tracking.face.enabled` (default off; full-res head crops + MediaPipe FaceLandmarker, head/neck twist, 52 blendshapes exported as `.face.json` / `.face.csv` next to the BVH) |
 | Camera FOV (Advanced) | `root_motion.fov_deg`, `pose2d.rtmpose.fov_deg` |
 | Subject height (Advanced) | `root_motion.body_height_m`, `pose2d.rtmpose.body_height_m` |
 | Output frame rate (Advanced) | `output.fps` (0 = clip fps, written as `null`) |

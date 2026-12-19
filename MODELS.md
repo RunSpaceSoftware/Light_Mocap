@@ -2,7 +2,7 @@
 
 Every model used or planned, with source, license and usage restrictions.
 Nothing is downloaded at runtime; `scripts/download_models.py` is the only
-network step (`--only mediapipe|rtmpose|lifter` to fetch one backend).
+network step (`--only mediapipe|rtmpose|lifter|hands|face` to fetch one backend).
 
 ## In use
 
@@ -15,6 +15,9 @@ network step (`--only mediapipe|rtmpose|lifter` to fetch one backend).
 | YOLOX-tiny (human-art), ONNX 416x416 | https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip | 20.3 MB | Code Apache-2.0 (YOLOX). Person-only detector run every `det_every` frames (default 10) and on tracking loss; the box is predicted from the last keypoints in between. |
 | MotionBERT-Lite (DSTformer, H36M-17, global-lite), ONNX | Code: https://github.com/Walter0807/MotionBERT (MIT). Weights: https://huggingface.co/walterzhu/MotionBERT `checkpoint/pose3d/FT_MB_lite_MB_ft_h36m_global_lite/best_epoch.bin` (64 MB). ONNX exported by `scripts/dev/export_motionbert.py` (opset 17) -> `models/motionbert_lite_h36m.onnx` (64.3 MB) | **RESEARCH ONLY**: weights trained on Human3.6M (Human3.6M terms of use: research / non-commercial). Code MIT. Used as the default M3 lifter; GUI About box shows the warning. |
 | VideoPose3D (3-3-3-3-3, 1024 ch, causal=False, CPN 2D), ONNX | Code: https://github.com/facebookresearch/VideoPose3D (MIT). Weights: https://dl.fbaipublicfiles.com/video-pose-3d/pretrained_h36m_cpn.bin (68 MB, epoch 80). ONNX exported by `scripts/dev/export_videopose3d.py` (opset 17) -> `models/videopose3d_h36m.onnx` (67.8 MB) | **RESEARCH ONLY**: weights trained on Human3.6M. Code MIT. Optional M3 lifter (`pose2d.lifter.kind: videopose3d`); GUI About box shows the warning. |
+| MediaPipe Hand Landmarker (float16 `.task`) | https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task | 7.8 MB | MediaPipe is Apache-2.0. Hand landmarker weights are Google's; check the MediaPipe model card terms before commercial bundling. Training data not documented in detail (Google-collected + public hand datasets). Used by `tracking.hands.backend: mediapipe` (default, provisional). Outputs 21 2D + 21 world landmarks per hand; handedness label is recorded only, never used for side assignment. |
+| RTMPose-m hand5 (SimCC, AIC-COCO, 256x256), ONNX | https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip (mirror used: https://huggingface.co/Tau-J/RTMPose/resolve/main/rtmposev1/onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip); extracted to `models/rtmpose_m_hand.onnx` | 55.1 MB | Code Apache-2.0 (rtmlib / MMPose). Trained on AIC-COCO hand data; check dataset terms before commercial bundling. Optional `tracking.hands.backend: rtmpose`; evaluated against MediaPipe on `dance_street` and NOT kept as default (no confidence rejection — always returns a pose, 2.4x slower per crop, ~2x 2D jitter, no 3D landmarks; see `docs/DECISIONS.md`). |
+| MediaPipe Face Landmarker (float16 `.task`) | https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task | 3.8 MB | MediaPipe is Apache-2.0. Face landmarker weights are Google's; check the MediaPipe model card terms before commercial bundling. Training data not documented in detail. Used by `tracking.face.enabled: true` (experimental, off by default): 478 landmarks, facial transformation matrix and 52 blendshapes. |
 
 RTMPose and YOLOX are distributed as zip archives; `scripts/download_models.py`
 extracts the `.onnx` inside and writes it to `models/` under the name the
@@ -38,7 +41,8 @@ no CUDA.
 
 Download URLs are in `mocap/config.yaml` (`pose2d.mediapipe.model_url`,
 `pose2d.rtmpose.*_url`, `pose2d.lifter.model_url`,
-`pose2d.lifter.videopose3d_model_url`). The MediaPipe path maps 33 world
+`pose2d.lifter.videopose3d_model_url`, `tracking.hands.model_url`,
+`tracking.hands.rtmpose_model_url`, `tracking.face.model_url`). The MediaPipe path maps 33 world
 landmarks to the 24-joint skeleton and uses MediaPipe's world landmarks for
 3D. RTMPose maps Halpe-26 keypoints to the same skeleton
 (`skeleton.rtmpose_map`); its 3D comes from the M3 temporal lifter
@@ -58,6 +62,12 @@ as the fallback when the lifter is disabled or unavailable.
   without confirming this.
 - Avoid SMPL / SMPL-X: licenses restrict commercial use. The 24-joint humanoid
   skeleton in M5 is hand-defined for this reason.
+- **MediaPipe Hand/Face Landmarker and RTMPose hand weights** are NOT
+  research-only by themselves (Apache-2.0 code, Google/OpenMMLab weights), but
+  they are distributed without a commercial warranty and their training data
+  is only partly documented. Check the model cards before bundling; they are
+  optional (`tracking.hands.enabled`, `tracking.face.enabled`, both default
+  off).
 - The code is permissive throughout (MIT / Apache-2.0); the open question is
   the **weights** trained on research datasets. Keep this table updated per
   model.

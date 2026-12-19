@@ -56,6 +56,69 @@ pose2d:
     use_world_landmarks: true   # true: MediaPipe world landmarks are the 3D source
     min_visibility: 0.5          # below this a landmark is treated as missing
 
+# Hands, fingers and face (optional; off by default until validated on
+# several real clips).  Crops are cut from the FULL-resolution source frame
+# (the 960 px detection frame is too coarse for fingers: a hand is 60-100 px
+# wide at 1080p) and are placed from the body pose wrist/elbow.  Left/right
+# is the body wrist the crop came from, never the model's handedness label.
+tracking:
+  hands:
+    enabled: false             # GUI: "Hands and fingers"
+    fingers: true              # false = palm-plane wrist orientation only (24-joint skeleton)
+    backend: mediapipe         # mediapipe | rtmpose (see docs/DECISIONS.md for the comparison)
+    model: models/hand_landmarker.task
+    model_url: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+    rtmpose_model: models/rtmpose_m_hand.onnx
+    rtmpose_model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip
+    rtmpose_input_size: [256, 256]      # (width, height), rtmlib convention
+    min_confidence: 0.5        # per-hand score below this = not tracked
+    min_wrist_confidence: 0.3  # body wrist confidence needed to place a crop
+    crop_scale: 2.5            # crop side = crop_scale x estimated hand length (full-res px)
+    hand_size_forearm_ratio: 0.75   # hand length / forearm length (anatomy ~0.7-0.8)
+    hand_size_body_ratio: 0.11      # fallback when the forearm is unreliable: hand length / body height
+    redetect_scale: 1.6        # on loss, retry once with a crop this much larger
+    min_separation_frac: 0.35  # two crops whose detected wrists are closer than this x hand size
+                               # found the same hand: only the better one is kept
+    hold_frames: 8             # hold the last good pose for gaps up to this many frames
+    blend_frames: 4            # slerp from the held pose to the new one after a gap
+    fade_frames: 6             # fade to the relaxed pose when tracking is lost for longer
+    relaxed_flex_deg: 15       # finger flexion of the relaxed pose used when not tracked
+    # anatomical limits (degrees); flexion is positive towards the palm
+    limits:
+      finger_mcp_flex: [-20, 90]
+      finger_mcp_abduct: [-25, 25]
+      finger_pip_flex: [-5, 110]
+      finger_dip_flex: [-5, 80]
+      thumb_cmc_flex: [-30, 60]
+      thumb_cmc_abduct: [-40, 50]
+      thumb_mcp_flex: [-10, 60]
+      thumb_ip_flex: [-15, 80]
+    # finger rotations are filtered in quaternion space (never Euler)
+    smooth:
+      window: 5
+      polyorder: 2
+      max_step_deg: 45          # hard cap on the per-frame step of a finger joint
+    warn_hand_forearm_ratio: [0.5, 1.0]   # measured hand length / forearm length outside this warns
+  face:
+    enabled: false             # GUI: "Head and face (experimental)"
+    model: models/face_landmarker.task
+    model_url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+    min_confidence: 0.5        # face score below this = not tracked
+    crop_scale: 2.0            # head crop side = crop_scale x estimated head height (full-res px)
+    head_size_shoulder_ratio: 0.6   # head height / shoulder width
+    head_size_body_ratio: 0.13      # fallback: head height / body height
+    max_yaw_deg: 60            # turned further than this: expression faded, head rotation held
+    max_pitch_deg: 40
+    hold_frames: 8
+    fade_frames: 6
+    neck_blend: 0.5            # neck takes this fraction of the head's rotation from the thorax
+    max_twist_deg: 45          # cap on the face-derived head/neck twist about the neck->head axis
+    smooth:
+      window: 5
+      polyorder: 2
+      max_step_deg: 45
+    export: true               # write <name>.face.json / .face.csv next to the BVH
+
 # M2 2D cleanup (applied to every backend, before the 3D lift / fit).
 cleanup:
   enabled: true

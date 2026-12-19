@@ -71,6 +71,9 @@ def _absolutize(cfg: dict) -> dict:
     fix(p2.get("mediapipe"))
     fix(p2.get("rtmpose"))
     fix(p2.get("lifter"))
+    tr = cfg.get("tracking") or {}
+    fix(tr.get("hands"))
+    fix(tr.get("face"))
     return cfg
 
 
@@ -113,15 +116,27 @@ def _pipeline_job(req: dict) -> int:
     metrics = pipeline_metrics(res, out_bvh, backend_name or cfg["pose2d"].get("backend"), wall)
     metrics["video"] = str(video)
     # cleaned 2D keypoints for the GUI's video overlay (not part of the BVH)
-    try:
-        np.savez_compressed(Path(out_bvh).with_suffix(".kp2d.npz"),
-                            kp=res.keypoints2d.astype(np.float32),
-                            conf=res.confidence.astype(np.float32))
-    except OSError:
-        pass
+    _save_sidecar_overlay(res, out_bvh)
     _emit({"type": "log", "text": f"[worker] wrote {out_bvh} ({res.n_frames} frames)"})
     _emit({"type": "done", "metrics": metrics})
     return 0
+
+
+def _save_sidecar_overlay(res, out_bvh) -> None:
+    """Save the cleaned 2D keypoints (+ tracked hand landmarks/states when
+    hands are on) next to the BVH for the GUI preview overlay."""
+    try:
+        data = {"kp": res.keypoints2d.astype(np.float32),
+                "conf": res.confidence.astype(np.float32)}
+        tr = getattr(res, "hand_tracks", None)
+        if tr:
+            for side in ("l", "r"):
+                data[f"hand_{side}"] = np.asarray(tr[side]["pts2d"], dtype=np.float32)
+                data[f"hand_{side}_conf"] = np.asarray(tr[side]["score"], dtype=np.float32)
+                data[f"hand_{side}_state"] = np.asarray(tr[side]["state"], dtype=np.int8)
+        np.savez_compressed(Path(out_bvh).with_suffix(".kp2d.npz"), **data)
+    except OSError:
+        pass
 
 
 def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
@@ -144,8 +159,11 @@ def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
         "peak_mb": float(res.peak_mb),
         "wall_s": float(wall),
         "stage_times": {"total": st.total, "decode_wait": st.decode_wait,
-                        "pose": st.pose, "model_load": st.model_load},
+                        "pose": st.pose, "model_load": st.model_load,
+                        "hands": getattr(st, "hands", 0.0), "face": getattr(st, "face", 0.0)},
         "warnings": [str(w) for w in res.warnings],
+        "hands": dict(getattr(res, "hand_report", None) or {}) or None,
+        "face": dict(getattr(res, "face_report", None) or {}) or None,
         "lifter": dict(getattr(res, "lifter_report", None) or {}) or None,
         "root_motion": dict(res.root_motion or {}),
         "camera_motion": dict(getattr(res, "camera_motion", None) or {}),
@@ -188,12 +206,7 @@ def _compare_job(req: dict) -> int:
             _emit({"type": "error", "kind": type(exc).__name__, "message": f"{b}: {exc}"})
             return 1
         wall = time.perf_counter() - t0
-        try:
-            np.savez_compressed(bvh.with_suffix(".kp2d.npz"),
-                                kp=res.keypoints2d.astype(np.float32),
-                                conf=res.confidence.astype(np.float32))
-        except OSError:
-            pass
+        _save_sidecar_overlay(res, bvh)
         # the compare report metrics also carry the worst-frame lists the
         # compare view highlights (bone-length outliers, rotation steps)
         m = metrics_from_run(b, res, bvh, wall, cfg)

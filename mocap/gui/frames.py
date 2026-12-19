@@ -185,17 +185,20 @@ class KeypointOverlay:
     the overlay is drawn once per frame and reused while scrubbing/playing."""
 
     def __init__(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None,
-                 conf_gate: float = 0.3, cache: int = MAX_BUFFER):
+                 conf_gate: float = 0.3, cache: int = MAX_BUFFER,
+                 hands: dict | None = None):
         self.kp = keypoints2d
         self.conf = confidence
         self.conf_gate = conf_gate
+        self.hands = hands
         self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._max = max(2, min(int(cache), MAX_BUFFER))
 
     def frame(self, index: int, img: np.ndarray | None, draw: bool = True) -> np.ndarray | None:
         if img is None:
             return None
-        if not draw or self.kp is None or index >= len(self.kp):
+        has_kp = self.kp is not None and index < len(self.kp)
+        if not draw or (not has_kp and not self.hands):
             return img
         hit = self._cache.get(index)
         if hit is not None:
@@ -203,8 +206,14 @@ class KeypointOverlay:
             return hit
         from .preview import draw_keypoints
 
-        cf = self.conf[index] if self.conf is not None and index < len(self.conf) else None
-        out = draw_keypoints(img, self.kp[index], cf, self.conf_gate)
+        if has_kp:
+            cf = self.conf[index] if self.conf is not None and index < len(self.conf) else None
+            out = draw_keypoints(img, self.kp[index], cf, self.conf_gate,
+                                 hands=self.hands, frame_index=index)
+        else:
+            from .preview import draw_hands_frame
+
+            out = draw_hands_frame(img, self.hands, index)
         self._cache[index] = out
         while len(self._cache) > self._max:
             self._cache.popitem(last=False)
