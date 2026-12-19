@@ -237,6 +237,26 @@ output, bench limits). Paths inside it resolve against the project root.
   compare` numbers measured on this clip are in Development below; they are
   based on a single clip, so treat the default recommendation as provisional
   until more real clips are checked.
+- `samples/real/dance_urban.mp4` — second real clip (portrait 1080x1920,
+  25 fps, 281 source frames / 11.2 s -> 337 frames @ 30 fps).  **The camera
+  pans** (background flow: pan 33.3% of width, zoom 1.1%, roll 2.28 deg; an
+  ORB homography between first/last frame agrees: 22% of width, scale 0.89),
+  so the "Camera moving ... root motion is approximate and may be wrong"
+  warning applies and the root path on this clip is not reliable.  Both
+  backends detect the person in 337/337 frames.  MediaPipe: fit 2.28 cm,
+  stretch 0.990, max rotation step 11.2 deg, 2D jitter 0.52 raw / 0.30 after
+  cleanup, bone CV 0.070 mean / 0.309 max, M4 lock-frame foot speed 0.085/
+  0.143 -> 0.000/0.034 m/s (target NOT met on 2 of 89 lock frames, r_heel
+  plant f147-150), 1 knee clamp.  RTMPose + MotionBERT-Lite: fit 4.24 cm,
+  stretch 1.030, max rotation step 35.2 deg (r_ankle f233-235, from the
+  lifter's foot attach, not M4), bone CV 0.163/0.537, M4 lock speed 0.000/
+  0.055/0.546 m/s (target NOT met, 56 of 257 lock frames), knees clamped
+  120+40 frames, 2 flips; exported joint angles read up to 6-8 deg outside
+  the M4 limit (fit moves the clamped targets back).  MediaPipe wrist/hand
+  keypoints are noisy on this clip (f333-336, f15-20, 33-96% bone-length
+  deviation; hands near the face).  Full numbers and the error list are in
+  `docs/DECISIONS.md` Step 5; outputs under `tmp/step5/`.  With 2 real clips
+  the backend recommendation is still provisional.
 - `samples/walk_6s.mp4`, `walk_18s.mp4`, `walk_6s_rot.mov`, `demo.mp4` — old
   samples: they are a looped still image (no motion); keep them for speed /
   memory measurements only, not as motion evidence. Their static exports are
@@ -361,6 +381,27 @@ output, bench limits). Paths inside it resolve against the project root.
   avoids it (mediapipe 2 frames, max 76.9 deg; rtmpose 1 frame, 99.4 deg —
   the DP is the brute-force optimum there).  RTMPose+lifter's feet/hands
   still come from the pinhole attachments and its weights are research-only.
+- Real clip `samples/real/dance_urban.mp4` (second real clip): **the camera
+  pans** (pan 33% of width, zoom 1.1%, roll 2.3 deg; ORB homography agrees),
+  so the moving-camera warning is correct and the approximate root path is
+  contaminated by the pan (do not trust root motion on this clip).  M4
+  anti-skate misses its < 2 cm/s target on both backends here (MediaPipe
+  worst lock frame 0.034 m/s on one short r_heel plant f147-150; RTMPose
+  worst 0.546 m/s on f239, 56 of 257 lock frames > 2 cm/s) — short heel
+  plants that overlap a toe plant of the same foot conflict; proposed fix:
+  merge heel+toe into one lock per foot.  The RTMPose BVH can read 6-8 deg
+  beyond the M4 knee/elbow limits after the rotation fit (knee 176-178 deg,
+  elbow 179.5 deg) although the M4 targets were clamped; the MediaPipe BVH
+  stays inside.  RTMPose has a 35 deg/frame r_ankle rotation step at
+  f232-235 caused by the pinhole heel/toe attach on the lifter's swinging
+  foot (not M4, not smoothing; under the 59 deg cap).  MediaPipe wrist/hand
+  keypoints are noisy on this clip (raised hand near the face: 33-96%
+  bone-length deviation at f15-20 and f333-336; cleanup fills them, BVH max
+  step 11.2 deg) — do not trust hands on fast clips.  The baseline 3D
+  detection is otherwise consistent: fit 2.28 cm, 0 frames > 50 deg, feet
+  within 3 cm of the floor on 99% of frames (MediaPipe).  Timing anomaly:
+  one compare run reported a MediaPipe stream loop of 16.3 s vs a 6.8 s
+  bench for the same clip, unreproduced.
 - GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
   (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
   457 frames of dance_street, removed on exit).  It is a lossy downscaled copy

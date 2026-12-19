@@ -2,6 +2,147 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 5 — Second real clip `dance_urban.mp4`: full analysis, errors, cross-check
+
+Clip: `samples/real/dance_urban.mp4`, 281 source frames, 1080x1920 portrait,
+25 fps, H.264 + AAC, 11.2 s -> 337 frames @ 30 fps, 540x960 output.  Second
+real clip, so every backend / threshold statement is still **provisional**
+(2 real clips < 3).  No ground truth exists: all numbers are fit fidelity,
+consistency and visual checks on rendered frames, not accuracy.
+
+### Measured (`mocap compare`, both backends on the same clip)
+
+| quantity | MediaPipe | RTMPose + MotionBERT-Lite |
+|---|---|---|
+| detection | 337/337 | 337/337 |
+| camera motion (background flow) | **moving**: pan 33.3% w (180 px), zoom 1.1%, roll 2.28 deg | moving: pan 33.2% w, zoom 1.0%, roll 2.26 deg |
+| 2D jitter raw / after cleanup (% body height) | 0.520 / 0.300 | 0.856 / 0.390 |
+| 3D jitter raw / after cleanup (% extent) | 1.205 / 0.186 | 0.279 / 0.080 |
+| bone-length CV mean / max raw | 0.079 / 0.340 | 0.162 / 0.519 |
+| bone-length CV mean / max after cleanup+smooth | 0.070 / 0.309 | 0.163 / 0.537 |
+| fit error (FK round-trip, not accuracy) | 2.28 cm | 4.24 cm |
+| stretch ratio | 0.990 | 1.030 |
+| max BVH rotation step | 11.2 deg (r_wrist f334) | 35.2 deg (r_ankle f233-235) |
+| frames > 50 / 60 / 90 deg | 0 / 0 / 0 | 0 / 0 / 0 |
+| wall time / pose stage / pose FPS | 17.4 s / 3.50 s / 96.4 | 11.3 s / 7.15 s / 47.1 |
+| peak RAM | 305 MB | 323 MB |
+| 2D cleanup: low-conf / outliers / filled | 674 / 83 / 757 joint-frames | 0 / 95 / 95 |
+
+2D cleanup: MediaPipe low-confidence (674) and gap-filled (757) joint-frames on
+this clip are dominated by wrists/hands and toes (hand_l 163, hand_r 84,
+l_wrist 7 flagged; wrists dropped below the 0.3 confidence gate when the hand
+is near the face / blurred).
+
+### M4 on this clip
+
+| | MediaPipe | RTMPose + lifter |
+|---|---|---|
+| floor shift / crouch max (frames) | -0.872 m / 10.1 cm (335) | -0.916 m / 11.9 cm (251) |
+| contact point-frames (any frame) | 135 (121): r_toe 64, l_toe 64, r_heel 7, l_heel 0 | 304 (160): r_heel 94, r_toe 91, l_toe 76, l_heel 43 |
+| plants / locked / plant frames / IK calls | 15 / 99 / 89 / 96 | 28 / 161 / 257 / 282 |
+| lock-frame speed before (med/p90/max) | 0.085 / 0.128 / 0.143 m/s | 0.086 / 0.133 / 0.148 m/s |
+| lock-frame speed after (med/p90/max) | 0.000 / 0.000 / **0.034** m/s | 0.000 / 0.055 / **0.546** m/s |
+| target < 0.02 m/s met | **no** (2 of 89 lock frames: 0.028, 0.034, r_heel f147-148 of plant f147-150) | **no** (56 of 257 lock frames) |
+| all contact frames after (incl. edges) | 0.000 / 0.124 / 0.148 | 0.000 / 0.110 / 0.146 |
+| knee r/l range (clamped) | 120-170 (1) / 110-161 (0) | 135-170 (120) / 126-170 (40) |
+| elbow r/l range (clamped) | 77-140 (0) / 73-165 (0) | 13-130 (0) / 23-140 (0) |
+| flips damped / torso tilt | 0 / 19.2 deg | 2 / 12.3 deg |
+
+Exported BVH FK check (MediaPipe): lowest foot point Y p1 -4.4 cm, median
++0.3 cm, max 2.7 cm, no frame > 10 cm, none < -5 cm; knees 120-169 / 110-161,
+elbows 43-75 / 95-150 deg (inside limits); root Y mean 0.835 m, X range
+0.19 m, Z range 0.35 m (root motion + anti-skate), root horizontal step median
+0.4 cm/frame, max 1.3 cm, path 1.41 m; max joint step 4.8 cm (f334, wrist);
+body height 0.71-1.01 m (ratio 1.42: crouch + camera pan).  RTMPose BVH:
+lowest foot p1 -10.7 cm, max +13.9 cm, 66 frames > 10 cm; knees up to 176/178
+deg, elbows up to 141 resp. 179.5 deg **outside the M4 limits** (the export
+check reads lower than the final targets: the fit moves ankle/wrist back
+towards the targets — see error 2 below).
+
+### Errors / issues found (and what was done)
+
+1. **M4 anti-skate target misses on this clip** — MediaPipe max lock-frame
+   speed 0.034 m/s (one short r_heel plant, f147-150, 3-4 cm/s: the r_heel
+   lock and the r_toe lock f147-150 overlap and disagree by ~2 cm; the leg IK
+   moved the ankle, the toe lock was fine, the heel end stayed 3.4 cm/s);
+   RTMPose max 0.546 m/s (f239 l_heel, a 3-frame plant 236-243 conflicting
+   with the long l_toe plant 213-239; same root/leg-reach conflict as on
+   dance_street).  Diagnosis: short heel plants (< 4 frames) on a foot whose
+   toe is already locked are the offender; a fix is to merge heel+toe of one
+   foot into a single lock when both are in contact.  Not changed in this
+   step (unverified on a 3rd clip).
+2. **RTMPose BVH joint angles exceed the M4 limits** (knee 176/178 deg, elbow
+   179.5 deg) although the target report says clamped: the M4 clamp works on
+   the 3D target positions, then the rotation fit (median rest bone lengths,
+   twist fit) moves joints; the fit error (4.24 cm) is large enough to move a
+   bent knee by 6-8 deg.  The MediaPipe BVH stays inside limits (max 0.9 deg
+   over).  Needs a post-fit check / re-clamp after FK if the limit is to hold
+   in the file.
+3. **Camera moving: the real clip is panned** — background flow says pan 33.3%
+   of width (180 px), zoom 1.1%, roll 2.28 deg; independent ORB + RANSAC
+   homography between frame 0 and frame 280 (source frames) agrees: centre
+   moves 236 px = 21.8% of width, dy 74 px, scale ~0.89 (in the 540x960
+   output the same pan is 33% of width = 180 px).  The camera pans and the
+   subject moves toward the camera (body height in 2D 649->726 px in
+   MediaPipe, 1.29-1.32x).  So the old "Camera moving ... root motion is
+   approximate and may be wrong" warning is **correct here**, and the root
+   motion (2D hips + body scale) is contaminated by pan (root X range 0.19 m,
+   Z 0.35 m; 2D hip centre moves 82 px in X, 111 px in Y).  Do not trust the
+   root path on this clip.
+4. **RTMPose r_ankle rotation step 35 deg/frame (f232-235)** — not M4 and not
+   smoothing (identical with M4 off, root motion off, smoothing off; the
+   35.0 deg step is in the fitted rotations of the lifter's own output).
+   Cause: the lifter's right foot slides 0.40 -> 0.10 m/s while its knee
+   moves 0.15 m/s (leg swings), and the **attach of heel/toe from the pinhole
+   lift** (`lifter.py` `MISSING_FROM_H36M`: ankle + s*(lift child - lift
+   parent)) gives heel/toe offsets of 45->53 cm that grow with the 2D foot
+   scale and lie along the ground/ankle axis; the foot bone twists with the
+   swing.  Under the 59 deg cap, so nothing is clamped, but visually the
+   right foot rotates quickly (verified on frame strips 232-235 and
+   281-284: the raw 2D keypoints look plausible, the 3D lifter and the
+   pinhole-derived foot points drive it).
+5. **MediaPipe wrist/hand outliers** — f335/336/333 r_elbow/r_wrist 96%/95%/
+   73% bone-length deviation (r_wrist keypoint collapsed onto the face when
+   the arm is raised in front of the face: the right hand is at the mouth
+   in f335); f15-20 l_wrist/r_elbow 33-39% (f18: left hand near the chest,
+   the wrist keypoint jumps).  The pipeline's bone-length outlier rejection
+   and fill handle these (BVH max step 11.2 deg, no jump), but the 2D
+   wrist/hand data on this clip is noisy: hands cannot be trusted here.
+   On f246 the 2D keypoints are correct; the 9.9 deg hand_l step is a
+   real fast hand movement.
+6. **Timing anomaly in the compare report for this clip: MediaPipe stream
+   loop 16.33 s vs pose stage 3.50 s and wall 17.39 s** (bench measured
+   6.8 s wall / 5.74 s loop for the same clip and backend).  The compare
+   worker ran the two backends sequentially, so this is not contention;
+   not reproduced, not explained (a timing outlier of the 457-frame run is
+   not present; bench numbers are the reference).  Reported as unverified.
+7. **Root motion**: root Y = pelvis height above the floor (0.835 m mean)
+   with M4 on, X/Z from the approximate root estimate + anti-skate plan;
+   the camera pan makes the Z component unusable (above).
+
+### What was checked against AGENTS.md
+
+- No PyTorch/CUDA/TensorFlow in tree or runtime: `git`-less grep of imports
+  shows only onnxruntime / openvino / numpy / cv2 / PySide6 (unchanged).
+- Offline: no downloads in this step.
+- Memory: 305/323 MB peak; M4 0.018 s; no stage over 1.5 GB.
+- Fit fidelity kept separate from accuracy everywhere in this entry.
+- Thresholds unchanged (no magic numbers added); config keys m4.* match the
+  module defaults (test).
+- `samples/real/` untouched: only read `dance_urban.mp4`; outputs under
+  `tmp/step5/` (`compare_dance_urban.md/.json`, `worst_dance_urban.png/.mp4`,
+  `shots/urban_quality_1366x768.png`, `poses/*.png`, `sheet*`).
+
+### Tests
+
+Full suite re-run for this check: **161 passed in 52.5 s**.  No code
+changed in this step (analysis only); no test added.
+
+Unverified: ground-truth accuracy (none exists); whether the M4 anti-skate
+fix (merge heel+toe locks) reaches the target on this clip; the compare
+timing anomaly (6); the RTMPose ankle twist after a lifter/foot attach
+change; behaviour on a third clip.
+
 ## Step 4 — M4: ground plane, foot contact, anti-skate, joint limits (measured on i5-12400)
 
 Goal: make the exported skeleton stand on a floor (Y = 0), stay upright, keep
