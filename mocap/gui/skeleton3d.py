@@ -51,6 +51,10 @@ class SkeletonView(QWidget):
         self._radius = 1.0
         self._last_mouse = None
         self._drag_mode = None
+        self._compact = False
+        self._highlight = False
+        self._title = ""
+        self._height = 1.8
 
     # ---- data -------------------------------------------------------------
     def set_skeleton(self, names: list[str], positions: np.ndarray | None,
@@ -68,6 +72,8 @@ class SkeletonView(QWidget):
                 self._center[1] = float(np.percentile(allp[:, 1], 2))
                 ext = allp.max(axis=0) - allp.min(axis=0)
                 self._radius = max(float(np.linalg.norm(ext)) * 0.5, 0.4)
+                # vertical extent above the floor (for the fit in _project)
+                self._height = max(float(allp[:, 1].max() - self._center[1]), 0.3)
         self._frame = min(self._frame, max(len(self._pos) - 1, 0)) if self._pos is not None else 0
         self.update()
 
@@ -106,13 +112,25 @@ class SkeletonView(QWidget):
         return np.stack([x, y2, z2], axis=-1)
 
     def _project(self, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (screen x, screen y) in pixels and depth z (for sorting)."""
-        w, h = max(self.width(), 1), max(self.height(), 1)
+        """Return (screen x, screen y) in pixels and depth z (for sorting).
+
+        The floor (y = _center[1]) is placed near the bottom and the figure
+        is scaled to fit both horizontally (half-diagonal radius) and
+        vertically (floor to the highest point over the clip), with a top
+        strip reserved for the compact-mode title."""
+        w, h = (self._render_w, self._render_h) if self._render_w else (max(self.width(), 1), max(self.height(), 1))
         q = self._rot(p - self._center)
         # camera: view from +z looking towards -z; screen y = -y (y up)
-        scale = (0.48 * min(w, h)) / max(self._radius, 1e-6) * self._zoom
+        compact = getattr(self, "_compact", False)
+        top_m = 28.0 if compact else 10.0
+        bot_m = 8.0
+        avail = max(h - top_m - bot_m, 10.0)
+        height = max(getattr(self, "_height", 1.0), 0.3)
+        scale = (0.48 * min(w, h)) / max(self._radius, 1e-6)
+        scale = min(scale, avail / height) * self._zoom
+        floor_screen = h - bot_m - 0.5 * (avail - height * scale)
         sx = w * 0.5 + q[..., 0] * scale + self._pan[0]
-        sy = h * 0.55 - q[..., 1] * scale + self._pan[1]
+        sy = floor_screen - q[..., 1] * scale + self._pan[1]
         return np.stack([sx, sy], axis=-1), q[..., 2]
 
     # ---- painting ---------------------------------------------------------
@@ -123,8 +141,33 @@ class SkeletonView(QWidget):
         finally:
             p.end()
 
+    def render_to_image(self, w: int, h: int):
+        """ISO render of the current frame to a QImage (no extra widget, no
+        event loop): the frame is painted into an offscreen buffer sized
+        w x h and returned as Format_RGB888 QImage.  Used by the compare view
+        and the diagnostics sheet so per-frame rendering is one paint pass."""
+        from PySide6.QtGui import QImage
+
+        w, h = max(int(w), 1), max(int(h), 1)
+        img = QImage(w, h, QImage.Format.Format_RGB888)
+        img.fill(QColor("#1e2228"))
+        old_w, old_h = self._render_w, self._render_h
+        # the projection uses self.width()/self.height(); paint into the image
+        # with the requested size by faking the geometry via _render_size
+        self._render_w, self._render_h = w, h
+        qp = QPainter(img)
+        try:
+            self._paint(qp)
+        finally:
+            qp.end()
+            self._render_w, self._render_h = old_w, old_h
+        return img
+
+    _render_w: int = 0
+    _render_h: int = 0
+
     def _paint(self, p: QPainter) -> None:
-        w, h = self.width(), self.height()
+        w, h = (self._render_w, self._render_h) if self._render_w else (self.width(), self.height())
         p.fillRect(0, 0, w, h, QColor("#1e2228"))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         # floor grid at the floor level (y = center y), 3 m x 3 m, 0.5 m cells;
@@ -183,10 +226,22 @@ class SkeletonView(QWidget):
         p.setBrush(QColor("#e05a5a"))
         for j in range(len(screen)):
             p.drawEllipse(QPointF(*screen[j]), 3.5, 3.5)
-        if not getattr(self, "_compact", False):
+        if getattr(self, "_compact", False):
+            # compare pane: label + highlight frame border, like the old
+            # compare tiles, drawn by the same painter (no image round-trip)
+            title = getattr(self, "_title", "")
+            if title:
+                p.setPen(QColor("#f0a020") if getattr(self, "_highlight", False) else QColor("#e8edf3"))
+                p.drawText(10, 22, title)
+        else:
             p.setPen(QColor("#9aa4b2"))
             p.drawText(12, 22, f"frame {self._frame}  yaw {self._yaw:.0f}  pitch {self._pitch:.0f}  "
                                f"zoom {self._zoom:.1f}")
+        if getattr(self, "_highlight", False):
+            pen = QPen(QColor("#f0a020"), 4)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(2, 2, max(w - 4, 1), max(h - 4, 1))
 
     # ---- interaction ------------------------------------------------------
     def mousePressEvent(self, event):  # noqa: N802

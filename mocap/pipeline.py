@@ -96,6 +96,9 @@ class RunResult:
     lifter_report: dict = field(default_factory=dict)  # M3: lifter kind/provider/windows/time
     raw_halpe2d: np.ndarray | None = None       # native Halpe-26 2D before cleanup (lifter input)
     raw_halpe_confidence: np.ndarray | None = None
+    video: str = ""                              # source clip path
+    camera_motion: dict = field(default_factory=dict)  # background flow diagnostic
+    m4: dict = field(default_factory=dict)       # M4 report (ground, feet, limits)
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -383,6 +386,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     if need_lift and res_lifter is not None:
         res.backend = "rtmpose+" + str(res_lifter.get("lifter", ""))
         res.lifter_report = res_lifter
+    res.video = str(video)
     res.cleanup_stats = stats_2d
     res.raw_keypoints2d = raw_kp2d
     res.raw_confidence = raw_conf
@@ -472,11 +476,53 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     elif rm_mode not in ("approx", "off"):
         raise ValueError(f"unknown root_motion.mode '{rm_mode}' (approx | off)")
 
+    # camera-motion diagnostic: background optical flow -> is the camera
+    # static or moving?  Resolves the body-size-drift warning (subject motion
+    # vs camera zoom) and is stored in result.camera_motion / the metrics.
+    cm_cfg = cfg.get("camera_motion") or {}
+    if cm_cfg.get("enabled", True) and getattr(result, "video", ""):
+        if stage:
+            stage("fit", 0.86)
+        from .camera_motion import apply_camera_warnings, estimate_camera_motion
+
+        cm = estimate_camera_motion(result.video, cfg, result.keypoints2d, result.confidence,
+                                    (result.width, result.height))
+        result.camera_motion = cm
+        if cm.get("available"):
+            apply_camera_warnings(result, cm)
+
+    # M4: foot contact, ground plane, anti-skate and joint limits on the
+    # root-relative targets.  The adjusted targets are fitted; the root path
+    # gets the M4 root correction (floor Y = 0 and the anti-skate root plan).
+    positions_for_fit = result.positions3d
+    m4_cfg = cfg.get("m4") or {}
+    if m4_cfg.get("enabled", True):
+        if stage:
+            stage("fit", 0.865)
+        from .m4 import apply_m4
+
+        p_m4, m4_rep = apply_m4(result.positions3d, cfg, skel, result.fps)
+        result.m4 = m4_rep
+        if m4_rep.get("enabled"):
+            root_off = p_m4[:, 0].copy()       # M4 root shift (floor + anti-skate plan)
+            positions_for_fit = p_m4 - root_off[:, None, :]
+            root_path = root_off if root_path is None else root_path + root_off
+            u = m4_rep.get("upright", {})
+            warn_deg = float(m4_cfg.get("limits", {}).get("spine", {}).get("upright_warn_deg", 45.0))
+            if float(u.get("max_tilt_deg", 0.0)) > warn_deg:
+                result.warnings.append(QualityWarning(
+                    f"Torso lean up to {u['max_tilt_deg']:.0f} deg in the clip "
+                    f"(> {warn_deg:.0f} deg): the subject is bent or the depth estimate is off; "
+                    f"the upright step limited the lean to m4.limits.spine.max_tilt_deg.",
+                    category="upright"))
+    else:
+        result.m4 = {"enabled": False}
+
     # positions3d is already in world axes (run_pipeline converts once)
     if stage:
         stage("fit", 0.87)
     sf_cfg = cfg.get("skeleton_fit", {}) or {}
-    fit = fit_rotations(result.positions3d, skel, world_axes=(0, 1, 2),
+    fit = fit_rotations(positions_for_fit, skel, world_axes=(0, 1, 2),
                         fps=result.fps, cleanup=cleanup, smooth=smooth,
                         root_translation=root_path,
                         twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),

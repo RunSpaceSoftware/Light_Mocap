@@ -23,9 +23,23 @@ ORT CPU, benchmarked once and cached), and silent fallback to the old
 pinhole lift if a model or provider is unavailable. The lifter weights are
 trained on Human3.6M and are **RESEARCH ONLY** — the GUI About box and
 `mocap/licenses.py` show this warning.
-Not yet: foot-contact / ground-plane constraints (M4 — lifter feet/hands come
-from the 2D pinhole lift), full M5 IK constraints, rigs, export to glTF/FBX.
-See `docs/DECISIONS.md`, `MODELS.md`, `samples/` status below.
+Step 3 camera-motion diagnostic is in: sparse Lucas-Kanade optical flow on
+background points outside the person box reports per-frame camera pan, zoom
+and roll (`mocap/camera_motion.py`, `camera_motion.*` in `config.yaml`),
+shown in the GUI Quality tab as "Camera" and as a `mocap compare` row; when
+the background is static the old "Camera may be moving" warning is replaced
+by "Camera static ... the body-size change is the subject's own motion".
+Step 4 M4 is in (`mocap/m4.py`, `m4.*` in `config.yaml`, GUI "Ground and
+feet" checkbox, contact frames as green ticks on the timeline): ground plane
+from the lowest foot points (floor Y=0), foot-contact detection, anti-skate
+lock of planted feet (root path + two-bone leg IK; lock-frame foot speed
+0.10-0.15 -> 0.000 m/s on the real clip with MediaPipe), joint limits
+(knees 15-170, elbows 10-165, spine/torso upright 55 deg) and limb-flip
+damping.  On the RTMPose+lifter targets of the same clip the anti-skate
+target is NOT fully met (worst lock frame 0.242 m/s, conflict of two locked
+feet at full leg extension) — see known limits.  Not yet: M5 IK constraints,
+rigs, retargets, export to glTF/FBX.  See `docs/DECISIONS.md`, `MODELS.md`,
+`samples/` status below.
 
 ## Install
 
@@ -57,18 +71,28 @@ mocap run walking.mp4 -o walking.bvh     # or: python -m mocap.cli run walking.m
 mocap bench walking.mp4                  # per-stage timing + peak RAM
 mocap preview walking.mp4 -o preview.mp4 # video | fitted skeleton, side by side
 mocap compare walking.mp4 -o compare_report.md   # MediaPipe vs RTMPose + 3D lifter
+mocap gui-bench walking.mp4              # GUI preview cost per frame (ms), single + compare view
 mocap-gui                                # desktop GUI (or: python -m mocap.gui)
 ```
 
 GUI (PySide6, software rendered, no OpenGL/GPU): drag a video or Open video,
-settings panel mapped to `config.yaml` (backend, smoothness, root motion,
-FOV, subject height, output fps/scale/axis, output folder, threads, memory
-limit), Run with stage progress + ETA + Cancel (worker process), side-by-side
-preview (video+2D keypoints | BVH skeleton, orbit/zoom, floor grid, root
-trail), timeline with red problem-frame ticks, quality panel, Export BVH,
-Compare backends table, Save diagnostics zip, batch queue, log pane. See
-`docs/USER_GUIDE.md` and the screenshots in `docs/screenshots/`. Settings
-live in `%APPDATA%\LightMocap\gui_settings.json`. No network, no telemetry.
+settings panel in a fixed-width left column mapped to `config.yaml` (Basic:
+backend, lifter provider, smoothness, root motion, ground and feet, output
+folder; collapsible
+Advanced: FOV, subject height, output fps/scale/axis, threads, memory limit),
+Run with stage progress + ETA + Cancel (worker process), centre preview
+(video+2D keypoints | BVH skeleton, orbit/zoom, floor grid, root trail; only
+this splitter has a handle), playback at the clip rate from a background
+frame stream over a one-time timeline-aligned preview proxy (see
+`docs/DECISIONS.md` Gate A+B: 3.9 ms/frame single view, 5.1 ms compare),
+timeline with red problem-frame ticks and green M4 foot-contact ticks,
+right-hand tabs (Quality: detection, gaps, bone outliers, rotation step, fit
+error, 2D cleanup, root motion, camera, feet/ground, anti-skate, joint limits;
+Export & Compare with a stretch-column compare table, Batch, Log), compare
+view with two panes (video+2D over 3D per backend, synced timeline,
+worst-frame highlights), Save diagnostics zip. See `docs/USER_GUIDE.md` and
+the screenshots in `docs/screenshots/`. Settings live in
+`%APPDATA%\LightMocap\gui_settings.json`. No network, no telemetry.
 
 `run` writes a BVH next to the video if `-o` is omitted and prints the fit
 round-trip error (`Fit: FK round-trip error X cm mean, stretch ratio Y`).
@@ -77,7 +101,8 @@ memory limit, exit code 2 for a missing input file. Warnings (person missing in
 some frames, camera may be moving) print to stderr and the run still completes.
 
 `compare` runs both backends (`mediapipe` and `rtmpose_lifter`) in subprocesses
-on the same clip and writes a markdown report: detection rate, 2D and 3D
+on the same clip and writes a markdown report: detection rate, camera motion,
+M4 ground / foot contact / anti-skate speed / joint limits, 2D and 3D
 jitter (raw and after cleanup), bone-length variance (raw and after
 cleanup+smooth), per-stage time, pose FPS, peak RAM, fit error, stretch ratio,
 BVH rotation-step statistics, lifter provider, cleanup counts.
@@ -112,10 +137,53 @@ output, bench limits). Paths inside it resolve against the project root.
 - **Approximate root motion** (default on, `output.root_motion: true`;
   `root_motion.mode: approx`): X/Z derived from the 2D hip position and
   apparent body scale (pinhole camera, FOV 60 deg, body height assumption),
-  smoothed heavily (One Euro 0.4 Hz). Y is 0. This is **approximate**, not
+  smoothed heavily (One Euro 0.4 Hz). The estimate itself leaves Y at 0; M4
+  (below) adds the floor offset, so with M4 on the exported root Y is the
+  pelvis height above the floor (0.82 m on the real clip) and the floor is
+  Y = 0; with M4 off root Y is 0. This is **approximate**, not
   measured: it assumes a static camera and a known body height; it warns
-  (`Camera may be moving...`) when the apparent body size drifts. Set
-  `root_motion.mode: off` or `output.root_motion: false` to disable.
+  when the apparent body size drifts, and the camera-motion diagnostic below
+  decides whether that warning stays. Set `root_motion.mode: off` or
+  `output.root_motion: false` to disable.
+- **M4 ground, feet and limits** (`mocap/m4.py`, `m4.*`; default on;
+  GUI "Ground and feet" checkbox -> `m4.enabled`): runs on the root-relative
+  3D targets before the rotation fit.  (1) Ground plane: floor = 1st
+  percentile of the per-frame lowest foot point (heel/toe), body shifted so
+  floor Y = 0, then the body is pulled vertically down while a foot is within
+  `near_floor_m` 0.12 m of the floor (max `max_crouch_m` 0.15 m).  (2) Foot
+  contact: clearance above the floor <= 0.06 m AND 3D speed <= 0.15 m/s
+  (`contact.height_m`, `contact.max_speed_ms`); shown as green ticks on the
+  GUI timeline and counted in the Quality tab / compare report.  (3)
+  Anti-skate: runs of >= 3 contact frames on a foot point are locked at their
+  median position; the horizontal correction goes to the whole body (= root
+  path, added to the root translation) and the two-bone leg IK removes what
+  two conflicting locks leave (knee bend plane kept, reach clamped).  (4)
+  Joint limits: knees 15-170 deg, elbows 10-165 deg (clamped by moving the
+  child joint on its sphere, bone lengths kept), torso tilt from +Y limited
+  to 55 deg (`limits.spine`), limb bend-plane flips (> 70 deg/frame) damped.
+  Measured on `samples/real/dance_street.mp4` (MediaPipe): floor shift
+  -0.871 m, crouch 11.2 cm, 177 contact point-frames (toes only; heels never
+  reach the floor), 28 plants, lock-frame foot speed 0.099/0.149 -> 0.000/
+  0.000 m/s (median/max; target < 0.02 m/s met), 0 joint-limit clamps on this
+  clip, fit error unchanged at 2.46 cm.  RTMPose+lifter on the same clip:
+  37 plants, lock-frame speed median 0.000 / p90 0.023 / max 0.242 m/s —
+  target NOT fully met (two locked feet at full leg extension), and its
+  joint limits clamp a lot (knee 170 deg on 388 frames, elbow on 154).
+- **Camera-motion diagnostic** (`mocap/camera_motion.py`, `camera_motion.*`):
+  sparse Lucas-Kanade optical flow on background corner points outside the
+  person box (keypoint bounding box padded by 8%), forward-backward checked,
+  per-frame translation (median displacement), zoom and roll (least-squares
+  similarity, only when the tracked points span >= 15% of the frame);
+  cumulative pan/zoom/roll per frame.  Verdict `camera_moved` when pan >= 5%
+  of the frame width, |zoom - 1| >= 4% or |roll| >= 1.5 deg; a flat backdrop
+  (< 5% textured background pixels) makes it **inconclusive**.  A moving
+  camera keeps the "Camera moving: ... root motion is approximate" warning;
+  a static camera replaces it with "Camera static (...): the X% body-size
+  change over the clip is the subject's own motion, not camera zoom."
+  Measured on `dance_street.mp4`: camera static, pan 3.9% of width (21 px),
+  zoom 0.4%, roll 0.38 deg (457/457 frames, 2.4 s); a synthetically warped
+  copy with a known 60 px pan + 8% zoom is detected as moving (8.5% pan,
+  6.3% zoom).  Shown in the Quality tab ("Camera") and in `mocap compare`.
   MediaPipe world landmarks are hip-centred, so there the root path is the
   same 2D-scale approximation, not body-measured translation.
 - BVH channel order **ZXY**, rotation channels per joint fitted from the 3D
@@ -157,11 +225,18 @@ output, bench limits). Paths inside it resolve against the project root.
 - `samples/real/dance_street.mp4` — the first real moving-person clip
   (portrait 1080x1920, 25 fps, 381 source frames / 15.2 s, H.264; resampled
   to 30 fps -> 457 frames). Both backends detect the person in 457/457
-  frames; root-motion warns that the camera may be moving (apparent body
-  size drifts 14% for MediaPipe, 20% for RTMPose+lifter). `mocap compare`
-  numbers measured on this clip are in Development below; they are based on
-  a single clip, so treat the default recommendation as provisional until
-  more real clips are checked.
+  frames; apparent body size drifts 14% for MediaPipe and 20% for
+  RTMPose+lifter, but the background is static (camera-motion diagnostic:
+  pan 3.9% of width, zoom 0.4%, roll 0.38 deg; an independent 0->N feature
+  match agrees), so the drift is the subject's own motion and the warning
+  now says so. M4 on this clip (MediaPipe): floor -0.871 m, 177 contact
+  point-frames (toes only), 28 plants, lock-frame foot speed 0.099/0.149 ->
+  0.000/0.000 m/s (target met), 0 joint-limit clamps, fit error still
+  2.46 cm; RTMPose+lifter: 37 plants, lock speed median 0.000 / max 0.242
+  m/s (target not fully met), knee/elbow clamps on many frames.  `mocap
+  compare` numbers measured on this clip are in Development below; they are
+  based on a single clip, so treat the default recommendation as provisional
+  until more real clips are checked.
 - `samples/walk_6s.mp4`, `walk_18s.mp4`, `walk_6s_rot.mov`, `demo.mp4` — old
   samples: they are a looped still image (no motion); keep them for speed /
   memory measurements only, not as motion evidence. Their static exports are
@@ -198,7 +273,11 @@ output, bench limits). Paths inside it resolve against the project root.
 - Monocular depth is ambiguous for forward/back motion. The **root motion is
   approximate** (2D hip position + body-scale pinhole model, Y = 0, assumed
   static camera and 1.6 m body height); it is not measured translation. The
-  camera-motion warning is a body-size drift heuristic, not camera tracking.
+  camera-motion diagnostic measures 2D image-space background flow (pan px,
+  zoom factor, roll deg); it is not 3D camera tracking, its moving-camera
+  thresholds are provisional (calibrated on one real static clip plus a
+  warped copy), and it needs the person box (without keypoints the subject's
+  motion leaks in); flat/featureless backgrounds make it inconclusive.
 - No ground-truth motion data exists here. Fit error is round-trip fidelity
   to the detector's own 3D (MediaPipe) or lifted 3D (RTMPose) target, **not**
   accuracy against ground truth. Do not read it as mocap accuracy.
@@ -217,8 +296,33 @@ output, bench limits). Paths inside it resolve against the project root.
 - The lifter predicts H36M-17 only: heels, toes and hands are attached from
   the pinhole lift's parent→child offsets (scaled to the model's metric
   scale). Foot/hand bones are therefore the least reliable part (toe bone
-  length CV ~0.5–0.6 raw, many bone-length outlier flags) until M4 adds
-  foot-contact/ground-plane handling.
+  length CV ~0.5–0.6 raw, many bone-length outlier flags), and the M4
+  joint-limit clamps bite hard on its targets (knee 170 deg on 388 frames,
+  elbow limits on 154 frames of dance_street); the M4 ground plane assumes
+  the lowest foot point is on the floor, so imprecise lifter feet move the
+  whole body vertically.
+- M4 ground/feet/limits (default on, `m4.enabled`): the floor comes from the
+  lowest foot points (1st percentile), so a clip where the feet are never
+  both on the ground / a jump clip is not modelled specially — the crouch
+  compensation pulls the body down whenever a foot is within 12 cm of the
+  floor (clamped to 15 cm).  Contact detection uses the **root-relative**
+  3D speed (<= 0.15 m/s, 3D), so real forward walking at > 0.15 m/s relative
+  to the hips is not detected as planted and gets no anti-skate; in-place
+  motion (the real clip, marching) works.  On `dance_street.mp4` MediaPipe
+  only the toe points ever qualify as contact (heels stay 8-12 cm above the
+  floor).  Anti-skate holds the lock frames to < 2 cm/s with MediaPipe
+  (max 0.000 m/s) but NOT fully with RTMPose+lifter (median 0.000, p90 0.023,
+  max 0.242 m/s: two feet locked at once with conflicting drift and a nearly
+  straight leg, the root plan takes the average and the leg IK hits its
+  length clamp).  The touch-down / lift-off frames at the edges of a lock and
+  short contact runs (< 3 frames) are not locked and still move (all contact
+  frames after M4: median 0.025 m/s, max 0.148 m/s with MediaPipe).  Joint
+  limits were verified on synthetic poses only (knee 10->15 deg, elbow
+  179.9->165 deg, flip 172->70 deg/frame, torso 70->55 deg); on the real clip
+  with MediaPipe they did not trigger at all.  These thresholds are
+  **provisional** (one real clip + one synthetic clip).  The GUI "Ground and
+  feet" checkbox turns all of M4 off (`m4.enabled: false`); the M4 report is
+  in `result.m4`, the metrics JSON and the `mocap compare` report.
 - The lifter's 3D is root-relative with a per-window crop-scale normalisation
   (MotionBERT); absolute metric scale comes from the pinhole body-height
   estimate (FOV 60 deg, 1.6 m), not from the model. Depth (z) is monocular
@@ -245,9 +349,11 @@ output, bench limits). Paths inside it resolve against the project root.
 - MediaPipe's tracking filter drops a few frames on some clips (e.g. the
   rotated sample: 31/180).
 - Old `samples/walk_*.mp4` are a looped still (speed tests only).
-- Real clip `samples/real/dance_street.mp4` (first real clip): both backends
-  warn of camera motion / apparent body-size drift (14% MediaPipe, 20%
-  RTMPose+lifter), so root motion on it is approximate and may be wrong;
+- Real clip `samples/real/dance_street.mp4` (first real clip): the camera is
+  static (background flow: pan 3.9% w, zoom 0.4%), the apparent body size
+  drifts 14% (MediaPipe) / 20% (RTMPose+lifter) because the subject moves
+  towards the camera, so root motion on it is still approximate (assumes
+  known body height) but the camera-motion caveat does not apply;
   MediaPipe's bone-length max CV after cleanup+smooth is 0.818 (a few
   severe outlier frames).  Neither backend has a true rotation step > 50 deg
   (max 18.9 / 36.2 deg).  The Euler channel output can still show a
@@ -255,6 +361,22 @@ output, bench limits). Paths inside it resolve against the project root.
   avoids it (mediapipe 2 frames, max 76.9 deg; rtmpose 1 frame, 99.4 deg —
   the DP is the brute-force optimum there).  RTMPose+lifter's feet/hands
   still come from the pinhole attachments and its weights are research-only.
+- GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
+  (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
+  457 frames of dance_street, removed on exit).  It is a lossy downscaled copy
+  used for display only (mean abs diff ~3/255 vs the pipeline frame); the BVH,
+  keypoints and numbers always come from the real pipeline.  The proxy build
+  is paid on the first seek/play after opening a clip (frame 0 is read
+  directly from the source); the compare view shows the two backend BVHs at
+  once and raises the GUI process RSS to ~290-320 MB (overhead over the 86 MB
+  startup ~236 MB), close to the 300 MB overhead rule.  GUI playback timing
+  was measured offscreen on this machine (30 fps timeline reached at ~29 fps,
+  3.9 ms/frame single view, 5.1 ms compare view); smoothness on a physical
+  display / real DPI scaling was not verified here (screenshots at
+  QT_SCALE_FACTOR 125 % / 150 % were rendered offscreen).  MP4 previews
+  (`mocap preview`, `mocap compare --preview`) are H.264 yuv420p now and need
+  ffmpeg on PATH for H.264 (the compare preview falls back to mp4v without
+  it).
 
 ## Development
 
@@ -305,7 +427,12 @@ MediaPipe vs RTMPose + 3D lifter on the real clip
 | Wall time (s) | 6.70 | 13.28 |
 | Peak RAM (MB) | 305 | 321 |
 | Lifter provider chosen (auto) | - | OpenVINO GPU |
-| Warnings | camera may be moving (14% drift) | camera may be moving (20% drift) |
+| Camera motion (background flow, static camera) | static (pan 3.9% w, zoom 0.4%, roll 0.38 deg) | static (pan 3.9% w, zoom 0.3%, roll 0.29 deg) |
+| M4 ground: floor shift / crouch | -0.87 m / 11.2 cm | -0.90 m / 11.4 cm |
+| M4 foot contact frames (toe, heel) | 157 (r_toe 62, l_toe 115, heels 0) | 159 (r_heel 129, r_toe 124, l_heel 30, l_toe 0) |
+| M4 anti-skate lock-frame foot speed before -> after (median/max m/s) | 0.099/0.149 -> 0.000/0.000, target < 0.02: met | 0.090/0.149 -> 0.000/**0.242**, target < 0.02: NOT met |
+| M4 joint limits (clamped frames, flips damped) | none (0 / 0), torso tilt 21.9 deg | knee 153+235 at 170 deg, elbow 141+13, 7 flips, torso 18.1 deg |
+| Warnings | camera static, 14% body-size drift is subject's own motion | camera static, 20% body-size drift is subject's own motion |
 
 Synthetic-clip cross-check (`samples/synthetic_walk.mp4`, kept in
 `docs/DECISIONS.md`): detection 180/180 both; 2D jitter 2.94 vs 10.42 raw;
@@ -318,10 +445,12 @@ clip, uses less memory, has lower fit error and lower max rotation step
 (18.9 vs 36.2 deg; neither backend has a frame > 50 deg now).  RTMPose +
 MotionBERT-Lite has lower 3D temporal jitter (0.12 vs 0.29 after cleanup)
 and bone-length mean CV (0.101 vs 0.113).  Fit error is a round-trip fidelity
-to the detector output, not accuracy.  Both backends trigger the
-approximate-root-motion camera-motion warning on this clip (14% / 20%
-body-size drift), so the root path on this clip is not trustworthy (a
-camera-motion diagnostic that separates camera movement from subject-size
-change is the next step).  `docs/DECISIONS.md` has the worst-frame tables
+to the detector output, not accuracy.  The camera on this clip is static
+(background flow pan 3.9% of width, zoom 0.4%, roll 0.38 deg; an independent
+0->N feature match agrees), so the 14% / 20% body-size drift is the
+subject's own motion (approaching the camera), not camera zoom; the root
+path is still only an approximation (2D hips + body scale, assumed 1.6 m
+body height, Y = 0) and its depth on this clip should not be trusted as
+measured translation.  `docs/DECISIONS.md` has the worst-frame tables
 (bone-length outliers and rotation steps per backend).  Re-measure on more
 clips in `samples/real/` before choosing a production default.

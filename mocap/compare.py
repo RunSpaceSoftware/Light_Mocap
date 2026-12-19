@@ -269,6 +269,9 @@ def metrics_from_run(backend: str, res, bvh_path: str | Path, wall: float, cfg: 
         "rotation_worst_frames": rot.get("rotation_top", []),
         "rotation_steps": rot.get("rotation_steps", []),
         "lifter": getattr(res, "lifter_report", None) or None,
+        "camera_motion": dict(getattr(res, "camera_motion", None) or {}),
+        "m4": dict(getattr(res, "m4", None) or {}),
+        "video": str(getattr(res, "video", "") or ""),
         "wall_s": wall,
         "model_load_s": st.model_load,
         "pose_s": st.pose,
@@ -339,6 +342,84 @@ def compare_clip(video: str | Path, cfg_path: str | None = None,
     return rows
 
 
+def _camera_cell(cm: dict) -> str:
+    """Short table cell for the camera-motion diagnostic."""
+    if not cm:
+        return "n/a"
+    if not cm.get("available", False):
+        return "off" if cm.get("skipped") else "unavailable"
+    if cm.get("inconclusive"):
+        return "inconclusive (flat background)"
+    state = "moving" if cm.get("camera_moved") else "static"
+    return (f"{state} (pan {100.0 * cm.get('pan_frac', 0.0):.1f}% w, "
+            f"zoom {100.0 * cm.get('zoom_change', 0.0):.1f}%, "
+            f"roll {cm.get('rotation_max_deg', 0.0):.2f} deg)")
+
+
+def _m4_ground_cell(m4: dict) -> str:
+    if not m4:
+        return "n/a"
+    if not m4.get("enabled"):
+        return "off"
+    g = m4.get("ground") or {}
+    return f"floor shift {g.get('floor_shift_m', 0.0):.2f} m, crouch {100 * g.get('crouch_max_m', 0.0):.1f} cm"
+
+
+def _m4_contact_cell(m4: dict) -> str:
+    if not m4:
+        return "n/a"
+    if not m4.get("enabled"):
+        return "off"
+    cf = m4.get("contact_frames") or []
+    n = sum(1 for v in cf if v > 0)
+    cb = (m4.get("antiskate") or {}).get("contact_by_point") or {}
+    detail = ", ".join(f"{k} {v}" for k, v in cb.items())
+    return f"{n} frame(s)" + (f" ({detail})" if detail else "")
+
+
+def _m4_skate_cell(m4: dict) -> str:
+    if not m4:
+        return "n/a"
+    if not m4.get("enabled"):
+        return "off"
+    a = m4.get("antiskate") or {}
+    if not a.get("enabled"):
+        return "off"
+    sb = a.get("speed_before_ms")
+    sa = a.get("speed_after_ms")
+    if not sb or not sa:
+        return "no plant frames"
+    txt = (f"{sb.get('median', 0):.3f}/{sb.get('max', 0):.3f} -> "
+           f"{sa.get('median', 0):.3f}/{sa.get('max', 0):.3f} m/s, "
+           f"{a.get('plants', 0)} plant(s), target < {a.get('target_speed_ms', 0.02):.2f}: "
+           + ("met" if a.get("meets_target") else "NOT met"))
+    ac = a.get("all_contact_speed_after_ms")
+    if ac:
+        txt += (f"; all contact frames after (incl. transitions): "
+                f"{ac.get('median', 0):.3f}/{ac.get('max', 0):.3f}")
+    return txt
+
+
+def _m4_limits_cell(m4: dict) -> str:
+    if not m4:
+        return "n/a"
+    if not m4.get("enabled"):
+        return "off"
+    lim = m4.get("limits") or {}
+    up = m4.get("upright") or {}
+    parts = []
+    for side in ("r", "l"):
+        k = lim.get(f"knee_{side}")
+        e = lim.get(f"elbow_{side}")
+        if k and e:
+            parts.append(f"{side} knee {k['min_deg']:.0f}-{k['max_deg']:.0f} "
+                         f"(clamped {k['clamped_low'] + k['clamped_high']}), elbow "
+                         f"{e['min_deg']:.0f}-{e['max_deg']:.0f} "
+                         f"(clamped {e['clamped_low'] + e['clamped_high']})")
+    return ("; ".join(parts) + f"; flips damped {lim.get('bend_plane_flips_damped', 0)}; "
+            f"torso tilt max {up.get('max_tilt_deg', 0):.1f} deg (clamped {up.get('clamped_frames', 0)})")
+
+
 def format_report(rows: list[CompareRow], video: str) -> str:
     cols = [r.backend for r in rows]
     hdr = ["metric"] + cols
@@ -354,6 +435,16 @@ def format_report(rows: list[CompareRow], video: str) -> str:
     table = [
         ("detection rate", [f"{r.metrics['detected_frames']}/{r.metrics['frames']} "
                             f"({100 * r.metrics['detection_rate']:.1f}%)" for r in rows]),
+        ("camera motion (background flow)",
+         [_camera_cell(r.metrics.get("camera_motion") or {}) for r in rows]),
+        ("M4 ground: floor shift / crouch",
+         [_m4_ground_cell(r.metrics.get("m4") or {}) for r in rows]),
+        ("M4 foot contact frames",
+         [_m4_contact_cell(r.metrics.get("m4") or {}) for r in rows]),
+        ("M4 anti-skate foot speed before -> after (median/max, m/s)",
+         [_m4_skate_cell(r.metrics.get("m4") or {}) for r in rows]),
+        ("M4 joint limits (deg) / torso tilt",
+         [_m4_limits_cell(r.metrics.get("m4") or {}) for r in rows]),
         ("2D jitter raw (% body height / frame^2)",
          [f"{r.metrics['jitter_2d_raw_pct_body']:.3f}" for r in rows]),
         ("2D jitter after cleanup (% body height / frame^2)",
@@ -713,7 +804,11 @@ def write_worst_preview(video: str | Path, cfg: dict, rows: list, out_mp4: str |
     W = tile_w + len(runs) * (tile_w + sw[1])
     out = Path(out_mp4)
     out.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, vh + 30))
+    from .io.video_writer import Mp4Writer
+
+    # H.264 yuv420p (even dims enforced by the writer) with faststart, so the
+    # clip plays in common players; falls back to mp4v when ffmpeg is absent
+    writer = Mp4Writer(out, fps, (W, vh + 30), crf=23, preset="veryfast")
     m_prev = 0
     try:
         for ci, (f, ri, a, b) in enumerate(timeline):

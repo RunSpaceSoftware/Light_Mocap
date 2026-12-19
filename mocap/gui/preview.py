@@ -21,6 +21,7 @@ import numpy as np
 from ..errors import MocapError
 from ..export.bvh import fk_from_parsed, parse_bvh, rotation_steps_deg
 from ..io.video_reader import FrameReader
+from .frames import FrameStream, KeypointOverlay
 
 JOINT_ORDER = [
     "pelvis", "r_hip", "r_knee", "r_ankle", "r_heel", "r_toe", "l_hip", "l_knee", "l_ankle",
@@ -86,6 +87,8 @@ class PreviewData:
         self.load_error: str | None = None
         self.fit_metrics = fit_metrics or {}
         self._reader: FrameReader | None = None
+        self._stream: FrameStream | None = None
+        self.overlay = KeypointOverlay(None, None)
         self._load()
 
     def _load(self) -> None:
@@ -125,18 +128,34 @@ class PreviewData:
         self.n_frames = n_out
 
     # ---- video frames -----------------------------------------------------
+    def _video_args(self) -> tuple:
+        v = self.cfg.get("video", {})
+        return (self.video, v.get("max_side", 960), v.get("constant_fps"))
+
+    def stream(self) -> FrameStream:
+        """Background frame stream for this player (one persistent proxy
+        reader, bounded buffer).  Created lazily."""
+        if self._stream is None:
+            self._stream = FrameStream(*self._video_args(), owner_tag=Path(self.bvh_path).stem)
+        return self._stream
+
     def _ensure_reader(self) -> FrameReader | None:
         if self._reader is not None:
             return self._reader
         try:
-            self._reader = FrameReader(
-                self.video, max_side=self.cfg.get("video", {}).get("max_side", 960),
-                target_fps=self.cfg.get("video", {}).get("constant_fps"))
+            self._reader = FrameReader(*self._video_args())
         except Exception:  # noqa: BLE001
             self._reader = None
         return self._reader
 
+    def set_keypoints(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None) -> None:
+        self.keypoints2d = None if keypoints2d is None else np.asarray(keypoints2d, dtype=float)
+        self.confidence = None if confidence is None else np.asarray(confidence, dtype=float)
+        self.overlay = KeypointOverlay(self.keypoints2d, self.confidence)
+
     def video_frame(self, t: int, with_keypoints: bool = True, t_out: int | None = None) -> np.ndarray | None:
+        """Synchronous frame read (diagnostics, tests, one-off previews).
+        For playback use `stream()` on the UI thread, not this."""
         rd = self._ensure_reader()
         if rd is None:
             return None
@@ -146,13 +165,23 @@ class PreviewData:
         if img is None:
             return None
         if with_keypoints and self.keypoints2d is not None:
-            kp = self.keypoints2d[t] if t < len(self.keypoints2d) else None
-            cf = self.confidence[t] if self.confidence is not None and t < len(self.confidence) else None
-            if kp is not None:
-                img = draw_keypoints(img, kp, cf)
+            return self.overlay.frame(t, img, draw=True)
+        return img
+
+    def far_frame(self, t: int, stream: FrameStream, with_keypoints: bool = True):
+        """Non-blocking frame read for playback: returns the buffered frame
+        for `t` (overlay drawn once per frame, cached) or None if not ready."""
+        img = stream.take(t)
+        if img is None:
+            return None
+        if with_keypoints:
+            return self.overlay.frame(t, img, draw=True)
         return img
 
     def close(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream = None
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -223,10 +252,22 @@ class CompareData:
         if self.kp_path:
             try:
                 z = np.load(self.kp_path)
-                self.preview.keypoints2d = z["kp"]
-                self.preview.confidence = z["conf"]
+                self.preview.set_keypoints(z["kp"], z["conf"])
             except Exception:  # noqa: BLE001 - the overlay is optional
                 pass
+
+    def stream(self) -> FrameStream:
+        return self.preview.stream()
+
+    def frame_from_stream(self, t: int, stream: FrameStream, with_keypoints: bool = True):
+        """Non-blocking frame read for playback: returns the buffered frame
+        for `t` (overlay drawn once per frame) or None if not ready yet."""
+        img = stream.take(t)
+        if img is None:
+            return None
+        if with_keypoints:
+            return self.preview.overlay.frame(t, img, draw=True)
+        return img
 
     def frame(self, t: int, with_keypoints: bool = True) -> np.ndarray | None:
         return self.preview.video_frame(t, with_keypoints=with_keypoints)

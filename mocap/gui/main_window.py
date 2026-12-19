@@ -25,10 +25,10 @@ from PySide6.QtCore import QProcess, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
-    QWidget,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSlider, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 from .. import __version__
@@ -63,7 +63,8 @@ class BatchItem:
 
 
 class TimelineBar(QWidget):
-    """Scrubber with playhead + red ticks for problem frames."""
+    """Scrubber with playhead, red ticks for problem frames and green ticks
+    for M4 foot-contact frames (a foot point on the floor)."""
     seekRequested = Signal(int)
 
     def __init__(self, parent=None):
@@ -73,6 +74,7 @@ class TimelineBar(QWidget):
         self._n = 0
         self._frame = 0
         self._marks: set[int] = set()
+        self._contact: set[int] = set()
         self._drag = False
 
     def set_range(self, n: int, marks: set[int] | None = None) -> None:
@@ -84,6 +86,14 @@ class TimelineBar(QWidget):
 
     def set_frame(self, t: int) -> None:
         self._frame = max(0, min(int(t), max(self._n - 1, 0)))
+        self.update()
+
+    def set_marks(self, marks: set[int]) -> None:
+        self._marks = set(marks or ())
+        self.update()
+
+    def set_contact_frames(self, frames: set[int] | None) -> None:
+        self._contact = set(frames or ())
         self.update()
 
     def _x_to_frame(self, x: float) -> int:
@@ -101,6 +111,16 @@ class TimelineBar(QWidget):
             mid = h * 0.55
             p.setPen(QPen(QColor("#4a5260"), 3))
             p.drawLine(g, mid, g + span, mid)
+            # green ticks above the track for foot-contact frames (merge dense
+            # frames into bands so a long contact is a solid bar)
+            p.setPen(QPen(QColor("#5ec27a"), 2))
+            last_x = None
+            for m in sorted(m for m in self._contact if 0 <= m < self._n):
+                x = g + span * m / (self._n - 1)
+                if last_x is not None and abs(x - last_x) < 1.2:
+                    continue
+                last_x = x
+                p.drawLine(int(x), 3, int(x), int(mid - 3))
             # red ticks for problem frames (merge dense marks into bands)
             p.setPen(QPen(QColor("#e05a5a"), 2))
             marks = sorted(m for m in self._marks if 0 <= m < self._n)
@@ -142,7 +162,8 @@ class DropArea(QLabel):
         super().__init__(text)
         self.setAcceptDrops(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumHeight(56)
+        self.setMinimumHeight(40)
+        self.setMaximumHeight(44)
         self.setStyleSheet(
             "QLabel{border:2px dashed #5a6474;border-radius:6px;color:#c8d0dc;padding:6px;}"
             "QLabel:hover{border-color:#4f9cf0;}")
@@ -169,6 +190,142 @@ class DropArea(QLabel):
     def mousePressEvent(self, ev):  # noqa: N802
         if ev.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
+
+
+LEFT_PANEL_W = 286
+RIGHT_PANEL_W = 360
+
+
+class _ElidedLabel(QLabel):
+    """QLabel that elides its text to the available width (never forces the
+    parent wider; the full text is available as a tooltip).  `min_w` sets a
+    fixed preferred width for form labels so the label column stays visible."""
+
+    def __init__(self, text: str = "", parent=None, min_w: int = 0):
+        super().__init__(parent)
+        self._full = text
+        self._min_w = int(min_w)
+        self.setWordWrap(False)
+        # NOTE: QFormLayout misplaces rows whose label has an Ignored
+        # horizontal policy (the field overlaps the label), so keep Preferred
+        # here and rely on the fixed label column / eliding.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(self._min_w if self._min_w else 0)
+        if self._min_w:
+            self.setFixedWidth(self._min_w)
+        super().setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full = text
+        self._elide()
+
+    def text(self) -> str:  # noqa: N802
+        return self._full
+
+    def resizeEvent(self, ev):  # noqa: N802
+        super().resizeEvent(ev)
+        self._elide()
+
+    def _elide(self) -> None:
+        fm = self.fontMetrics()
+        w = max(self.width() - 4, 20)
+        super().setText(fm.elidedText(self._full, Qt.TextElideMode.ElideRight, w))
+        self.setToolTip(self._full)
+
+
+class _ElidedComboBox(QComboBox):
+    """QComboBox whose current text is elided to the available width (the
+    item list still shows the full names)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(6)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
+
+    def paintEvent(self, ev):  # noqa: N802
+        # default painting, but elide the current text (Qt draws it with the
+        # full width and gets clipped otherwise)
+        from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        text = self.currentText()
+        fm = self.fontMetrics()
+        # width available: total width minus the arrow, frame and padding
+        avail = max(self.width() - 36, 20)
+        opt.currentText = fm.elidedText(text, Qt.TextElideMode.ElideRight, avail)
+        p = QPainter(self)
+        try:
+            self.style().drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt, p, self)
+            self.style().drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt, p, self)
+        finally:
+            p.end()
+
+
+def _add_row(form: QFormLayout, label: str, field) -> None:
+    """Add a form row that never forces the column wider: the label elides
+    (short fixed label column) and the field gets a small minimum width."""
+    lab = _ElidedLabel(label, min_w=82 if label else 0)
+    if isinstance(field, QHBoxLayout):
+        holder = QWidget()
+        holder.setLayout(field)
+        holder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        field.setContentsMargins(0, 0, 0, 0)
+        form.addRow(lab, holder)
+    else:
+        form.addRow(lab, field)
+
+
+class ComparePaneView(QWidget):
+    """Two large panes (one per backend) for the compare view: video with 2D
+    overlay on top, the 3D skeleton below, both scaled to the pane.  The
+    timeline and highlights are driven by MainWindow; this widget only holds
+    and paints the four panes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("background:#15181d;")
+        lay = QGridLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setHorizontalSpacing(3)
+        lay.setVerticalSpacing(3)
+        self.vid: list[QLabel] = []
+        self.skel: list[SkeletonView] = []
+        for i in range(2):
+            v = QLabel(f"backend {i + 1}")
+            v.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            v.setStyleSheet("background:#111418;")
+            v.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            v.setMinimumSize(120, 100)
+            s = SkeletonView()
+            s.setMinimumSize(120, 100)
+            s.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            lay.addWidget(v, 0, i)
+            lay.addWidget(s, 1, i)
+            self.vid.append(v)
+            self.skel.append(s)
+        lay.setRowStretch(0, 6)
+        lay.setRowStretch(1, 5)
+        lay.setColumnStretch(0, 1)
+        lay.setColumnStretch(1, 1)
+        self.reset_view_all = self._reset_views
+
+    def _reset_views(self) -> None:
+        for s in self.skel:
+            s.reset_view()
+
+    def set_backend_names(self, names: list[str]) -> None:
+        for i, lab in enumerate(self.vid):
+            if i < len(names):
+                lab.setAccessibleName(names[i])
+            else:
+                lab.setVisible(False)
+
+    def reset_views(self) -> None:
+        for s in self.skel:
+            s.reset_view()
 
 
 class MainWindow(QMainWindow):
@@ -204,13 +361,23 @@ class MainWindow(QMainWindow):
         self._compare_players: list = []        # CompareData, one per backend
         self._compare_runs: list = []  # runs of the last finished compare
         self.preview: PreviewData | None = None
+        # playback: a 10 ms UI timer (time-based advance + frame-ready poll)
         self._play_timer = QTimer(self)
-        self._play_timer.setInterval(33)
-        self._play_timer.timeout.connect(self._advance_playback)
+        self._play_timer.setInterval(10)
+        self._play_timer.timeout.connect(self._tick_playback)
+        self._playing = False
+        self._play_t0 = 0.0
+        self._play_f0 = 0
+        self._play_fps = 30.0
+        self._pending_frame = -1          # frame requested from the stream, not ready yet
         self._frame_index = 0
         self._video_qimage: QImage | None = None
         self._video_pixmap: QPixmap | None = None
         self._last_frame_render = -1
+        self._last_scale_key: tuple | None = None
+        self._smooth_mode = True          # False while playing (fast scale)
+        self._cmp_stream = None           # shared video FrameStream in compare view
+        self._cmp_last_img: list[np.ndarray | None] = []
         self.logLine.connect(self._append_log)
         self.workerMessage.connect(self._on_worker_message)
         self._build_ui()
@@ -269,92 +436,154 @@ class MainWindow(QMainWindow):
         top.addLayout(btns, 0)
         root.addLayout(top)
 
-        # ---- main splitter: left settings / center preview / right quality --
-        split = QSplitter(Qt.Orientation.Horizontal)
-        root.addWidget(split, 1)
+        # ---- main row: fixed left column | centre preview | fixed right column
+        # (no splitter handles on the sides; only the video | 3D splitter in
+        # the centre keeps a handle)
+        left_col = QWidget()
+        left_col.setFixedWidth(LEFT_PANEL_W)
+        left_l = QVBoxLayout(left_col)
+        left_l.setContentsMargins(0, 0, 0, 0)
+        left_l.setSpacing(2)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        root.addLayout(row, 1)
+        row.addWidget(left_col, 0)
+        centre_holder = QWidget()
+        row.addWidget(centre_holder, 1)
+        self.tabs = QTabWidget()
+        self.tabs.setFixedWidth(RIGHT_PANEL_W)
+        row.addWidget(self.tabs, 0)
 
-        # Settings panel (collapsible via checkable group box)
+        # Settings panel: checkable header, vertical scroll only when the
+        # window is too short, no horizontal scroll, Basic + collapsible
+        # Advanced sections.
         self.settings_box = QGroupBox("Settings")
         self.settings_box.setCheckable(True)
         self.settings_box.setChecked(bool(self.settings.get("show_settings", True)))
         self.settings_box.toggled.connect(self._on_settings_toggled)
-        sb = QScrollArea()
-        sb.setWidgetResizable(True)
-        sb.setMinimumWidth(290)
-        sb.setMaximumWidth(360)
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.settings_body = QWidget()
+        self.settings_body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         form = QVBoxLayout(self.settings_body)
         form.setContentsMargins(4, 4, 4, 4)
-        sb.setWidget(self.settings_body)
+        form.setSpacing(4)
+        self.settings_scroll.setWidget(self.settings_body)
         box_l = QVBoxLayout(self.settings_box)
-        box_l.addWidget(sb)
-        split.addWidget(self.settings_box)
+        box_l.setContentsMargins(4, 4, 4, 4)
+        box_l.addWidget(self.settings_scroll)
+        left_l.addWidget(self.settings_box, 1)
 
-        # -- settings widgets
+        # -- settings widgets (Basic)
         f = QFormLayout()
-        self.w_backend = QComboBox()
+        f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        f.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.w_backend = _ElidedComboBox()
         self.w_backend.addItems([
-            "MediaPipe - provisional default (real-clip compare: 1 clip)",
-            "RTMPose + pinhole lift (legacy M2)",
+            "MediaPipe (provisional default)",
+            "RTMPose + pinhole lift (M2)",
             "RTMPose + 3D lifter (M3)",
         ])
-        f.addRow("Pose backend", self.w_backend)
-        self.w_provider = QComboBox()
+        self.w_backend.setToolTip("MediaPipe - provisional default (real-clip compare: 1 clip).\n"
+                                  "RTMPose + 3D lifter = RTMPose-m + YOLOX-tiny + MotionBERT-Lite.")
+        _add_row(f, "Pose backend", self.w_backend)
+        self.w_provider = _ElidedComboBox()
         self.w_provider.addItems(["Auto (benchmark once)", "CPU", "OpenVINO CPU", "OpenVINO GPU"])
-        f.addRow("Lifter provider", self.w_provider)
+        self.w_provider.setToolTip("Lifter inference provider; Auto benchmarks once and picks the fastest.")
+        _add_row(f, "Lifter provider", self.w_provider)
         self.w_smooth = QSlider(Qt.Orientation.Horizontal)
         self.w_smooth.setRange(1, 5)
         self.w_smooth.setTickPosition(QSlider.TickPosition.TicksBelow)
         self.w_smooth.setTickInterval(1)
         self.w_smooth_lbl = QLabel("3")
+        self.w_smooth_lbl.setFixedWidth(14)
         self.w_smooth.valueChanged.connect(lambda v: self.w_smooth_lbl.setText(str(v)))
-        row = QHBoxLayout()
-        row.addWidget(self.w_smooth, 1)
-        row.addWidget(self.w_smooth_lbl)
-        f.addRow("Smoothness (1 raw .. 5 heavy)", row)
-        self.w_root = QCheckBox("Root motion (approximate X/Z from 2D hips)")
-        f.addRow("", self.w_root)
+        srow = QHBoxLayout()
+        srow.setContentsMargins(0, 0, 0, 0)
+        srow.addWidget(self.w_smooth, 1)
+        srow.addWidget(self.w_smooth_lbl)
+        self.w_smooth.setToolTip("Smoothness 1 (raw) .. 5 (heavy) maps to cleanup + rotation smoothing.")
+        _add_row(f, "Smoothness", srow)
+        self.w_root = QCheckBox("Root motion (approx.)")
+        self.w_root.setToolTip("Write approximate root X/Z from the 2D hips and body scale "
+                               "(assumes a static camera and a known body height).")
+        _add_row(f, "", self.w_root)
+        self.w_m4 = QCheckBox("Ground and feet")
+        self.w_m4.setToolTip("M4 (on by default): floor at Y=0 from the lowest foot points, "
+                             "foot-contact detection, anti-skate lock of planted feet "
+                             "(root + leg IK) and joint limits (knees, elbows, spine). "
+                             "Off = export the raw fitted targets.")
+        _add_row(f, "", self.w_m4)
+        out_row = QHBoxLayout()
+        out_row.setContentsMargins(0, 0, 0, 0)
+        self.w_out = _ElidedLabel("(next to the video)")
+        self.w_out.setToolTip("Output folder for the BVH and keypoints (empty = next to the video).")
+        self.w_out.setStyleSheet("color:#9fb3c8;")
+        btn_out = QPushButton("...")
+        btn_out.setFixedWidth(28)
+        btn_out.clicked.connect(self._on_pick_output)
+        out_row.addWidget(self.w_out, 1)
+        out_row.addWidget(btn_out)
+        _add_row(f, "Output folder", out_row)
+        form.addLayout(f)
+
+        # -- Advanced (collapsed by default)
+        self.adv_box = QGroupBox("Advanced")
+        self.adv_box.setCheckable(True)
+        self.adv_box.setChecked(False)
+        self.adv_body = QWidget()
+        fa = QFormLayout(self.adv_body)
+        fa.setContentsMargins(4, 4, 4, 4)
+        fa.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        fa.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         self.w_fov = QDoubleSpinBox()
         self.w_fov.setRange(10, 150)
         self.w_fov.setSuffix(" deg")
-        f.addRow("Camera FOV", self.w_fov)
+        self.w_fov.setToolTip("Horizontal camera field of view used by the pinhole lift and root motion.")
+        _add_row(fa, "Camera FOV", self.w_fov)
         self.w_height = QDoubleSpinBox()
         self.w_height.setRange(1.0, 2.5)
         self.w_height.setSingleStep(0.05)
         self.w_height.setSuffix(" m")
-        f.addRow("Subject height", self.w_height)
+        self.w_height.setToolTip("Assumed subject height: fixes the absolute scale.")
+        _add_row(fa, "Subject height", self.w_height)
         self.w_fps = QSpinBox()
         self.w_fps.setRange(0, 240)
         self.w_fps.setSpecialValueText("clip fps")
-        f.addRow("Output frame rate", self.w_fps)
-        self.w_scale = QComboBox()
+        self.w_fps.setToolTip("Output BVH frame rate; 0 = keep the clip's fps.")
+        _add_row(fa, "Output frame rate", self.w_fps)
+        self.w_scale = _ElidedComboBox()
         self.w_scale.addItems(["metres (1.0)", "centimetres (0.01)"])
-        f.addRow("Output scale", self.w_scale)
-        self.w_axis = QComboBox()
+        self.w_scale.setToolTip("BVH unit scale.")
+        _add_row(fa, "Output scale", self.w_scale)
+        self.w_axis = _ElidedComboBox()
         self.w_axis.addItems(["Y-up", "Z-up"])
-        f.addRow("Axis convention", self.w_axis)
-        out_row = QHBoxLayout()
-        self.w_out = QLabel("(next to the video)")
-        self.w_out.setWordWrap(False)
-        self.w_out.setStyleSheet("color:#9fb3c8;")
-        btn_out = QPushButton("...")
-        btn_out.setFixedWidth(30)
-        btn_out.clicked.connect(self._on_pick_output)
-        out_row.addWidget(self.w_out, 1)
-        out_row.addWidget(btn_out)
-        f.addRow("Output folder", out_row)
-        self.w_threads = QComboBox()
+        self.w_axis.setToolTip("World up axis in the exported BVH.")
+        _add_row(fa, "Axis convention", self.w_axis)
+        self.w_threads = _ElidedComboBox()
         self.w_threads.addItems(["Balanced (4)", "All cores", "Custom"])
-        f.addRow("Threads", self.w_threads)
+        self.w_threads.setToolTip("Worker intra-op threads (Balanced = 4).")
+        _add_row(fa, "Threads", self.w_threads)
         self.w_threads_n = QSpinBox()
         self.w_threads_n.setRange(1, 128)
-        f.addRow("  custom threads", self.w_threads_n)
+        self.w_threads_n.setToolTip("Custom thread count (used when Threads = Custom).")
+        _add_row(fa, "  custom threads", self.w_threads_n)
         self.w_mem = QSpinBox()
         self.w_mem.setRange(256, 65536)
         self.w_mem.setSingleStep(250)
         self.w_mem.setSuffix(" MB")
-        f.addRow("Memory limit", self.w_mem)
-        form.addLayout(f)
+        self.w_mem.setToolTip("Memory guard: the worker stops cleanly above this RSS.")
+        _add_row(fa, "Memory limit", self.w_mem)
+        adv_l = QVBoxLayout(self.adv_box)
+        adv_l.setContentsMargins(4, 4, 4, 4)
+        adv_l.addWidget(self.adv_body)
+        self.adv_box.toggled.connect(lambda on: self.adv_body.setVisible(on))
+        self.adv_body.setVisible(False)
+        form.addWidget(self.adv_box)
+
         self.btn_save_settings = QPushButton("Save settings")
         self.btn_save_settings.clicked.connect(self._save_settings)
         form.addWidget(self.btn_save_settings)
@@ -363,25 +592,31 @@ class MainWindow(QMainWindow):
         form.addWidget(self.btn_reset_settings)
         form.addStretch(1)
 
-        # -- center: preview splitter (video | skeleton), timeline, playback
-        center = QWidget()
-        cv = QVBoxLayout(center)
-        cv.setContentsMargins(0, 0, 0, 0)
+        # -- center: stacked single view (video | 3D) and compare view
         self.preview_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.video_label = QLabel("Video + 2D keypoints")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video_label.setMinimumSize(280, 240)
+        self.video_label.setMinimumSize(200, 180)
         self.video_label.setStyleSheet("background:#111418;")
-        self.video_label.setSizePolicy(self.video_label.sizePolicy().horizontalPolicy(),
-                                       self.video_label.sizePolicy().verticalPolicy())
+        self.video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.skel_view = SkeletonView()
         self.preview_splitter.addWidget(self.video_label)
         self.preview_splitter.addWidget(self.skel_view)
         self.preview_splitter.setStretchFactor(0, 1)
         self.preview_splitter.setStretchFactor(1, 1)
-        cv.addWidget(self.preview_splitter, 1)
+        self.preview_splitter.setSizes([400, 400])
+        self._preview_user_sized = False
+        self.compare_pane = ComparePaneView()
+
+        self.centre_stack = QStackedWidget()
+        self.centre_stack.addWidget(self.preview_splitter)
+        self.centre_stack.addWidget(self.compare_pane)
+        cvs = QVBoxLayout(centre_holder)
+        cvs.setContentsMargins(0, 0, 0, 0)
+        cvs.setSpacing(4)
+        cvs.addWidget(self.centre_stack, 1)
         self.timeline = TimelineBar()
-        cv.addWidget(self.timeline)
+        cvs.addWidget(self.timeline)
         pl = QHBoxLayout()
         self.btn_play = QPushButton("Play")
         self.btn_play.clicked.connect(self.toggle_play)
@@ -406,44 +641,61 @@ class MainWindow(QMainWindow):
         self.btn_compare_view.clicked.connect(self._back_to_single_view)
         pl.addWidget(self.btn_compare_view)
         pl.addStretch(1)
-        cv.addLayout(pl)
-        split.addWidget(center)
-        split.setStretchFactor(1, 1)
+        cvs.addLayout(pl)
 
         # -- right: tabs (Quality, Export, Batch, Compare, Log)
-        self.tabs = QTabWidget()
-        self.tabs.setMinimumWidth(320)
-        self.tabs.setMaximumWidth(460)
-        split.addWidget(self.tabs)
-        split.setStretchFactor(2, 0)
 
         # Quality tab
         qw = QWidget()
         ql = QVBoxLayout(qw)
         self.quality_labels: dict[str, QLabel] = {}
         qform = QFormLayout()
-        for key, name in (
-            ("detection", "Detection rate"), ("gaps", "Detection gaps"),
-            ("bone", "Bone-length outliers"), ("step", "Max rotation step"),
-            ("fit", "Fit (FK round-trip, not accuracy)"), ("cleanup", "Cleanup (2D)"),
-            ("root", "Root motion (approx)"),
+        qform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        qform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        for key, name, tip in (
+            ("detection", "Detection", "Detection rate: frames with a detected person / all frames"),
+            ("gaps", "Gaps", "Frames with no detection (filled in cleanup)"),
+            ("bone", "Bone outliers", "Joint-frames with a bone-length outlier (>15% of the rest length)"),
+            ("step", "Max rot. step", "Largest frame-to-frame BVH joint rotation (degrees)"),
+            ("fit", "Fit error", "FK round-trip error: fidelity to the fitted skeleton, NOT accuracy"),
+            ("cleanup", "2D cleanup", "2D cleanup: outliers replaced, gaps filled"),
+            ("root", "Root motion", "Approximate root X/Z from 2D hips + body scale (static camera assumed)"),
+            ("camera", "Camera", "Camera-motion diagnostic: sparse optical flow on background points outside the person box (camera pan, zoom and roll over the clip)"),
+            ("feet", "Feet / ground", "M4: floor at Y=0 (low percentile of the lowest foot point), foot-contact frames (clearance <= contact.height_m and 3D speed <= contact.max_speed_ms), planted feet"),
+            ("skate", "Anti-skate", "M4: horizontal foot speed on plant frames before -> after the anti-skate lock; target < 2 cm/s"),
+            ("limits", "Joint limits", "M4: knee/elbow ranges after the clamps, damped limb flips, torso lean"),
         ):
             lab = QLabel("-")
             lab.setWordWrap(True)
+            lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lab.setMinimumWidth(0)
             self.quality_labels[key] = lab
-            qform.addRow(name, lab)
+            _add_row(qform, name, lab)
+            qform.labelForField(lab).setToolTip(tip)
         ql.addLayout(qform)
         self.warn_list = QListWidget()
         self.warn_list.setMaximumHeight(110)
+        self.warn_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.warn_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.warn_list.setWordWrap(True)
         ql.addWidget(QLabel("Warnings (result.warnings) and problems"))
         ql.addWidget(self.warn_list)
         self.problem_list = QListWidget()
         self.problem_list.setMaximumHeight(110)
+        self.problem_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.problem_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.problem_list.itemClicked.connect(self._on_problem_clicked)
         ql.addWidget(QLabel("Problem frames (red ticks) - click to jump"))
         ql.addWidget(self.problem_list)
         ql.addStretch(1)
-        self.tabs.addTab(qw, "Quality")
+        # the Quality tab has many metric rows; scroll vertically instead of
+        # squeezing / clipping them at 1366x768
+        quality_scroll = QScrollArea()
+        quality_scroll.setWidgetResizable(True)
+        quality_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        quality_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        quality_scroll.setWidget(qw)
+        self.tabs.addTab(quality_scroll, "Quality")
 
         # Export tab
         ew = QWidget()
@@ -460,7 +712,10 @@ class MainWindow(QMainWindow):
         b = QPushButton("Open compare view (side by side, synced)")
         b.clicked.connect(self.show_compare_view)
         el.addWidget(b)
-        el.addWidget(QLabel("Compare metrics (fit error is fidelity to the detector, NOT accuracy)"))
+        lab_cmp = QLabel("Compare metrics: fit error is fidelity to the detector, NOT accuracy")
+        lab_cmp.setWordWrap(True)
+        lab_cmp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        el.addWidget(lab_cmp)
         b = QPushButton("Save diagnostics (zip)")
         b.clicked.connect(self.save_diagnostics)
         el.addWidget(b)
@@ -470,6 +725,16 @@ class MainWindow(QMainWindow):
         self.compare_table.horizontalHeader().setStretchLastSection(True)
         el.addWidget(self.compare_table, 1)
         self.tabs.addTab(ew, "Export & Compare")
+        # compare table fills the tab: stretch columns, no nested scrollbars
+        hdr = self.compare_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        hdr.setStretchLastSection(True)
+        self.compare_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.compare_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.compare_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.compare_table.setWordWrap(True)
+        self.compare_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.compare_table.verticalHeader().setVisible(False)
 
         # Batch tab
         bw = QWidget()
@@ -540,6 +805,7 @@ class MainWindow(QMainWindow):
                                          "openvino_gpu": 3}.get(s["lifter_provider"], 0))
         self.w_smooth.setValue(int(s["smoothness"]))
         self.w_root.setChecked(bool(s["root_motion"]))
+        self.w_m4.setChecked(bool(s.get("ground_and_feet", True)))
         self.w_fov.setValue(float(s["fov_deg"]))
         self.w_height.setValue(float(s["body_height_m"]))
         self.w_fps.setValue(int(s["output_fps"]))
@@ -550,6 +816,7 @@ class MainWindow(QMainWindow):
         self.w_threads_n.setValue(int(s["threads_custom"]))
         self.w_mem.setValue(int(s["memory_limit_mb"]))
         self.settings_box.setChecked(bool(s.get("show_settings", True)))
+        self.settings_scroll.setVisible(bool(s.get("show_settings", True)))
 
     def collect_settings(self) -> dict:
         s = dict(self.settings)
@@ -557,6 +824,7 @@ class MainWindow(QMainWindow):
         s["lifter_provider"] = ["auto", "cpu", "openvino_cpu", "openvino_gpu"][self.w_provider.currentIndex()]
         s["smoothness"] = int(self.w_smooth.value())
         s["root_motion"] = bool(self.w_root.isChecked())
+        s["ground_and_feet"] = bool(self.w_m4.isChecked())
         s["fov_deg"] = float(self.w_fov.value())
         s["body_height_m"] = float(self.w_height.value())
         s["output_fps"] = int(self.w_fps.value())
@@ -570,7 +838,7 @@ class MainWindow(QMainWindow):
         return gs.sanitize(s)
 
     def _on_settings_toggled(self, on: bool) -> None:
-        self.settings_body.setVisible(on)
+        self.settings_scroll.setVisible(on)
         self.settings_box.setMaximumHeight(16777215 if on else 34)
 
     def _save_settings(self) -> None:
@@ -654,6 +922,10 @@ class MainWindow(QMainWindow):
 
     def _preview_video_frame(self, cfg: dict, keypoints: np.ndarray | None = None,
                              confidence: np.ndarray | None = None, t: int = 0) -> None:
+        """One-off first-frame preview right after opening a clip.  Reads the
+        source directly (frame 0 of the output timeline is source frame 0) so
+        opening never waits for the proxy build; playback/seek use the
+        background stream (which builds the proxy off the UI thread)."""
         if not self._current_video:
             return
         try:
@@ -675,23 +947,36 @@ class MainWindow(QMainWindow):
         self._show_image(img)
 
     def _show_image(self, img_bgr: np.ndarray) -> None:
+        """BGR frame -> QImage (one copy) and scale into the video label.
+        Fast scaling while playing, smooth when paused."""
         rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888).copy()
         self._video_qimage = qimg
-        self._render_video_label()
+        self._render_video_label(force=True)
 
-    def _render_video_label(self) -> None:
+    def _render_video_label(self, force: bool = False) -> None:
         if self._video_qimage is None:
             return
         lw, lh = max(self.video_label.width(), 10), max(self.video_label.height(), 10)
+        smooth = self._smooth_mode and not self._playing
+        key = (id(self._video_qimage), lw, lh, smooth)
+        if not force and key == self._last_scale_key:
+            return
+        self._last_scale_key = key
+        mode = (Qt.TransformationMode.SmoothTransformation if smooth
+                else Qt.TransformationMode.FastTransformation)
         pm = QPixmap.fromImage(self._video_qimage).scaled(
-            QSize(lw, lh), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            QSize(lw, lh), Qt.AspectRatioMode.KeepAspectRatio, mode)
         self.video_label.setPixmap(pm)
+        self._video_pixmap = pm
 
     def resizeEvent(self, ev):  # noqa: N802
         super().resizeEvent(ev)
-        self._render_video_label()
+        if self._compare_view:
+            self._render_compare_now()
+        else:
+            self._render_video_label()
 
     # ------------------------------------------------------------- workers
     def _job_file_path(self, out_bvh: str | Path) -> Path:
@@ -983,10 +1268,11 @@ class MainWindow(QMainWindow):
         # keypoints next to the BVH (<name>.kp2d.npz) so the preview does not
         # re-run the detector.
         kp, cf = self._load_keypoints_2d(video, cfg, metrics.get("backend", ""))
-        self.preview.keypoints2d = kp
-        self.preview.confidence = cf
+        self.preview.set_keypoints(kp, cf)
         marks = self.preview.problem_frames()
         self.timeline.set_range(self.preview.n_frames, marks)
+        cf = (metrics.get("m4") or {}).get("contact_frames") or []
+        self.timeline.set_contact_frames({i for i, v in enumerate(cf) if v})
         self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root)
         self._frame_index = 0
         self._last_frame_render = -1
@@ -1019,61 +1305,164 @@ class MainWindow(QMainWindow):
                 pass
         return None, None
 
-    def seek(self, t: int) -> None:
+    def _player_count(self) -> tuple[int, float]:
+        """(n_frames, fps) of the active view: compare view or single view."""
+        if self._compare_view:
+            players = self._compare_players
+            if not players:
+                return 0, 30.0
+            n = max((p.n_frames for p in players), default=0)
+            return n, float(getattr(players[0], "fps", 30.0) or 30.0)
+        if self.preview is None or not self.preview.n_frames:
+            return 0, 30.0
+        return int(self.preview.n_frames), float(getattr(self.preview, "fps", 30.0) or 30.0)
+
+    def seek(self, t: int, wait: bool = False) -> None:
+        """Show frame t (clamped).  Never blocks the UI thread: the frame is
+        fetched from the background stream if ready; otherwise the requested
+        index is drawn as soon as the stream delivers it (`_try_show_frame`).
+        With wait=True (one-off screenshots/tests) waits up to 2 s."""
         if self._compare_view and self._compare_players:
             self._seek_compare(t)
             return
         if self.preview is None or not self.preview.n_frames:
             return
-        t = max(0, min(int(t), self.preview.n_frames - 1))
+        n = self.preview.n_frames
+        t = max(0, min(int(t), n - 1))
         self._frame_index = t
         self.timeline.set_frame(t)
         self.skel_view.set_frame(t)
-        if t != self._last_frame_render:
-            self._last_frame_render = t
-            img = self.preview.video_frame(t, with_keypoints=True)
+        if t == self._last_frame_render:
+            return
+        if self._try_show_frame(t):
+            return
+        # not ready yet: the poll timer draws it as soon as the stream has it
+        if not self._playing:
+            self._play_timer.start()
+        if wait:
+            self._wait_frame(t)
+
+    def _try_show_frame(self, t: int) -> bool:
+        """Frame t from the background stream: draw it if it is ready."""
+        if self.preview is None:
+            return False
+        st = self.preview.stream()
+        img = self.preview.far_frame(t, st, with_keypoints=True)
+        if img is None:
+            self._pending_frame = t
+            st.request(t)
+            return False
+        self._pending_frame = -1
+        self._last_frame_render = t
+        self._show_image(img)
+        return True
+
+    def _wait_frame(self, t: int, timeout: float = 2.0) -> bool:
+        """Block (tests/screenshots only) until frame t is decoded."""
+        if self.preview is None:
+            return False
+        st = self.preview.stream()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            img = self.preview.far_frame(t, st, with_keypoints=True)
             if img is not None:
+                self._pending_frame = -1
+                self._last_frame_render = t
                 self._show_image(img)
-        if self._current_item and t < len(self._current_item.metrics.get("detected", []) or []):
-            pass
+                return True
+            st.request(t)
+            time.sleep(0.002)
+        self._append_log(f"[gui] timeout waiting for frame {t}")
+        return False
+
+    def _pump_frame(self) -> None:
+        """Called from the timer while at rest: draw a pending seek frame as
+        soon as the stream has it ready."""
+        if self._pending_frame >= 0:
+            t = self._pending_frame
+            if self._compare_view:
+                self._try_show_compare(t)
+            else:
+                self._try_show_frame(t)
 
     def toggle_play(self) -> None:
-        if self._play_timer.isActive():
-            self._play_timer.stop()
-            self.btn_play.setText("Play")
+        if self._playing:
+            self._stop_play()
+            return
+        n, fps = self._player_count()
+        if n <= 0:
+            return
+        if self._frame_index >= n - 1:
+            self.seek(0)
+        self._playing = True
+        self._play_fps = max(fps, 1.0)
+        self._play_t0 = time.monotonic()
+        self._play_f0 = self._frame_index
+        self.btn_play.setText("Pause")
+        self._last_scale_key = None
+        # re-render the paused image with fast scaling once playback starts
+        if self._compare_view:
+            self._render_compare_now()
         else:
+            self._render_video_label(force=True)
+        self._play_timer.start()
+
+    def _stop_play(self) -> None:
+        self._playing = False
+        self.btn_play.setText("Play")
+        if self._compare_view:
+            self._render_compare_now()
+        else:
+            self._render_video_label(force=True)
+        if self._pending_frame < 0:
+            self._play_timer.stop()
+
+    def _tick_playback(self) -> None:
+        """Timer tick: advance by wall-clock time (skip frames when behind),
+        draw the next ready frame; poll pending seeks while at rest."""
+        if not self._playing:
+            self._pump_frame()
+            if self._pending_frame < 0 and not self._playing:
+                self._play_timer.stop()
+            return
+        n, _ = self._player_count()
+        if n <= 0:
+            self._stop_play()
+            return
+        elapsed = time.monotonic() - self._play_t0
+        t = self._play_f0 + int(elapsed * self._play_fps)
+        if t >= n:
+            # loop: restart the clock so the next loop stays in real time
+            t %= n
+            self._play_t0 = time.monotonic()
+            self._play_f0 = t
+        if t != self._frame_index:
+            self._frame_index = t
+            self.timeline.set_frame(t)
             if self._compare_view:
-                if not self._compare_players:
-                    return
-                n = max(p.n_frames for p in self._compare_players)
+                for sv in self.compare_pane.skel:
+                    sv.set_frame(t)
             else:
-                if self.preview is None or not self.preview.n_frames:
-                    return
-                n = self.preview.n_frames
-            if self._frame_index >= n - 1:
-                self.seek(0)
-            self._play_timer.start()
-            self.btn_play.setText("Pause")
+                self.skel_view.set_frame(t)
+        if t != self._last_frame_render:
+            # retry every tick until the frame is decoded (a late frame is
+            # shown, then the next tick jumps to the current time)
+            self._pending_frame = t
+            if self._compare_view:
+                self._try_show_compare(t)
+            else:
+                self._try_show_frame(t)
+        # if a frame stayed pending too long (decoder behind), do not stall
+        self._play_timer.start()
 
     def _advance_playback(self) -> None:
-        if self._compare_view:
-            if not self._compare_players:
-                self._play_timer.stop()
-                return
-            n = max(p.n_frames for p in self._compare_players)
-        else:
-            if self.preview is None or not self.preview.n_frames:
-                self._play_timer.stop()
-                return
-            n = self.preview.n_frames
-        t = self._frame_index + 1
-        if t >= n:
-            t = 0
-        self.seek(t)
+        """Backward-compatible name for tests: one time-based step."""
+        self._tick_playback()
 
     # ------------------------------------------------------ compare view
     def _close_compare_players(self) -> None:
         self._compare_view = False
+        self._stop_compare_stream()
         for p in getattr(self, "_compare_players", []) or []:
             try:
                 p.close()
@@ -1082,36 +1471,46 @@ class MainWindow(QMainWindow):
         self._compare_players = []
         if hasattr(self, "btn_compare_view"):
             self.btn_compare_view.setEnabled(False)
+        if hasattr(self, "centre_stack"):
+            self.centre_stack.setCurrentWidget(self.preview_splitter)
+
+    def _stop_compare_stream(self) -> None:
+        if self._cmp_stream is not None:
+            try:
+                self._cmp_stream.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._cmp_stream = None
 
     def _back_to_single_view(self) -> None:
-        self._play_timer.stop()
+        self._playing = False
         self.btn_play.setText("Play")
+        self._play_timer.stop()
         self._close_compare_players()
         if hasattr(self, "skel_view"):
             self.skel_view.setVisible(True)
         if self.preview is not None and self.preview.n_frames:
             self.video_label.setPixmap(QPixmap())
+            self._last_frame_render = -1
             self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root)
             self.timeline.set_range(self.preview.n_frames, self.preview.problem_frames())
             self.seek(min(self._frame_index, self.preview.n_frames - 1))
 
     def show_compare_view(self, t: int | None = None) -> bool:
         """Switch the centre pane to the side-by-side compare view of the last
-        compare run: one video frame with both backends' keypoints on the
-        left, one 3D skeleton view per backend on the right, one shared
-        timeline.  Returns False when there is no compare result."""
+        compare run: one large pane per backend, video with that backend's 2D
+        keypoints on top, 3D skeleton below, one shared timeline and synced
+        playback.  Returns False when there is no compare result."""
         runs = getattr(self, "_compare_runs", None) or []
         if not runs:
             self.status.showMessage("No compare result yet - run 'Compare backends' first", 4000)
             return False
         self._compare_view = True
-        # the compare composite is one wide image: give the video label the
-        # whole centre pane (single view uses video | skeleton side by side)
-        if hasattr(self, "preview_splitter") and hasattr(self, "skel_view"):
-            self.skel_view.setVisible(False)
+        if self._playing:
+            self._playing = False
+            self.btn_play.setText("Play")
         if self._play_timer.isActive():
             self._play_timer.stop()
-            self.btn_play.setText("Play")
         self._frame_index = 0 if t is None else int(t)
         self._last_frame_render = -1
         n_frames = max((p.n_frames for p in (self._compare_players or [])), default=0)
@@ -1120,8 +1519,88 @@ class MainWindow(QMainWindow):
         self.timeline.set_range(n_frames, set())
         self.btn_compare_view.setEnabled(True)
         self.tabs.setCurrentWidget(self.compare_table.parentWidget())
-        self.seek(self._frame_index)
+        # switch the centre pane to the compare panes and wire the players
+        self.centre_stack.setCurrentWidget(self.compare_pane)
+        self._setup_compare_panes()
+        self._seek_compare(self._frame_index)
+        if self._last_frame_render != self._frame_index:
+            # first frame of the compare view: one synchronous read so the
+            # panes are never empty (later frames come from the stream)
+            self._seed_compare_frame(self._frame_index)
         return True
+
+    def _seed_compare_frame(self, t: int) -> None:
+        players = self._compare_players
+        if not players:
+            return
+        p0 = players[0]
+        try:
+            img = p0.preview.video_frame(t, with_keypoints=False)
+        except Exception:  # noqa: BLE001
+            img = None
+        if img is None:
+            return
+        pane = self.compare_pane
+        for i, p in enumerate(players[:2]):
+            frame = p.preview.overlay.frame(t, img, draw=True)
+            if frame is None:
+                frame = img
+            frame = frame.copy()
+            hl = t in getattr(p, "highlights", set())
+            if hl:
+                cv2.rectangle(frame, (0, 0), (frame.shape[1] - 1, frame.shape[0] - 1), (0, 165, 255), 5)
+            self._label_top(frame, f"{p.name}" + ("  [highlight]" if hl else ""),
+                            (0, 165, 255) if hl else (240, 240, 240))
+            label = pane.vid[i]
+            if label.width() <= 40 or label.height() <= 40:
+                label.resize(max(self.compare_pane.width() // 2, 60), max(self.compare_pane.height() // 2, 60))
+            if not hasattr(self, "_cmp_pane_img") or self._cmp_pane_img is None:
+                self._cmp_pane_img = [None] * len(players)
+            if i < len(self._cmp_pane_img):
+                self._cmp_pane_img[i] = frame
+            self._set_pane_image(label, frame)
+            sv = pane.skel[i]
+            sv.set_frame(t)
+            sv._highlight = bool(hl)
+            sv._title = f"{p.name}  3D (BVH)  step {self._fmt_step(p.step_deg(t))}"
+            sv.update()
+        self._show_image_compare_frame(img)
+        self._last_frame_render = t
+
+    def _compare_marks(self) -> set[int]:
+        marks: set[int] = set()
+        for p in self._compare_players:
+            marks |= set(getattr(p, "highlights", set()) or set())
+        return marks
+
+    def _setup_compare_panes(self) -> None:
+        """Wire the two compare panes to the CompareData players: skeletons,
+        names, highlight marks, and ONE shared video stream (both panes show
+        the same source frame, each with its own 2D overlay)."""
+        players = self._compare_players
+        pane = self.compare_pane
+        self._stop_compare_stream()
+        self._cmp_pane_img = [None] * len(players)
+        marks = self._compare_marks()
+        if self.preview is not None and self.preview.n_frames:
+            marks |= self.preview.problem_frames()
+        self.timeline.set_marks(marks)
+        self.timeline.set_contact_frames(set())
+        for i, (p, lab, sv) in enumerate(zip(players, pane.vid, pane.skel)):
+            names, frames, root = p.skeleton()
+            sv.set_skeleton(names, frames, root)
+            sv._compact = True
+            sv._highlight = False
+            sv._title = p.name
+            sv.set_frame(self._frame_index)
+            lab.setVisible(True)
+            lab.setAccessibleName(p.name)
+        for i in range(len(players), 2):
+            pane.vid[i].setVisible(False)
+            pane.skel[i].setVisible(False)
+        # one video stream shared by both panes (same video / timeline)
+        if players:
+            self._cmp_stream = players[0].stream()
 
     def _seek_compare(self, t: int) -> None:
         players = self._compare_players
@@ -1131,22 +1610,99 @@ class MainWindow(QMainWindow):
         t = max(0, min(int(t), n - 1))
         self._frame_index = t
         self.timeline.set_frame(t)
+        for sv in self.compare_pane.skel:
+            sv.set_frame(t)
         if t == self._last_frame_render:
             return
+        self._pending_frame = t
+        if not self._try_show_compare(t) and not self._playing:
+            self._play_timer.start()
+
+    def _try_show_compare(self, t: int) -> bool:
+        """Draw the compare frame t if the shared video frame is buffered.
+        Each pane gets the video + its backend's 2D overlay and the 3D
+        skeleton is painted directly into that pane (no offscreen widgets)."""
+        players = self._compare_players
+        stream = self._cmp_stream
+        if not players or stream is None:
+            return False
+        img = stream.take(t)
+        if img is None:
+            stream.request(t)
+            return False
+        self._pending_frame = -1
         self._last_frame_render = t
-        img = self._render_compare_frame(t)
-        if img is not None:
-            self._show_image(img)
+        pane = self.compare_pane
+        for i, p in enumerate(players[:2]):
+            frame = p.preview.overlay.frame(t, img, draw=True)
+            if frame is None:
+                frame = img
+            frame = frame.copy()
+            hl = t in getattr(p, "highlights", set())
+            if hl:
+                cv2.rectangle(frame, (0, 0), (frame.shape[1] - 1, frame.shape[0] - 1), (0, 165, 255), 5)
+            self._label_top(frame, f"{p.name}" + ("  [highlight]" if hl else ""),
+                            (0, 165, 255) if hl else (240, 240, 240))
+            if i < len(self._cmp_pane_img):
+                self._cmp_pane_img[i] = frame
+            self._set_pane_image(pane.vid[i], frame)
+            # skeleton pane: 3D state + orange frame border when highlighted
+            sv = pane.skel[i]
+            sv.set_frame(t)
+            sv._highlight = bool(hl)
+            sv._title = f"{p.name}  3D (BVH)  step {self._fmt_step(p.step_deg(t))}"
+            sv.update()
+        # keep the single-view QImage in sync for tests/diagnostics
+        self._show_image_compare_frame(img)
+        return True
+
+    def _show_image_compare_frame(self, img_bgr: np.ndarray) -> None:
+        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        self._video_qimage = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888).copy()
+
+    def _set_pane_image(self, label: QLabel, img_bgr: np.ndarray) -> None:
+        """Scale the BGR pane image into its label: fast while playing, smooth
+        when paused."""
+        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888)
+        lw, lh = max(label.width(), 10), max(label.height(), 10)
+        mode = (Qt.TransformationMode.FastTransformation if self._playing
+                else Qt.TransformationMode.SmoothTransformation)
+        pm = QPixmap.fromImage(qimg).scaled(QSize(lw, lh), Qt.AspectRatioMode.KeepAspectRatio, mode)
+        label.setPixmap(pm)
+
+    def _render_compare_now(self) -> None:
+        """Re-scale the compare panes to the new size / mode (resize, pause,
+        play start).  Uses the stored pane images of the current frame, so no
+        decode happens; a pending frame is requested again if needed."""
+        if not (self._compare_view and self._compare_players):
+            return
+        pane = self.compare_pane
+        stored = getattr(self, "_cmp_pane_img", None) or []
+        if stored and any(im is not None for im in stored):
+            for i, im in enumerate(stored[:2]):
+                if im is not None:
+                    self._set_pane_image(pane.vid[i], im)
+            for sv in pane.skel:
+                sv.update()
+            return
+        if self._frame_index != self._last_frame_render:
+            self._pending_frame = self._frame_index
+            if not self._try_show_compare(self._frame_index) and not self._playing:
+                self._play_timer.start()
 
     def _render_compare_frame(self, t: int, width: int | None = None) -> np.ndarray | None:
-        """Composite for frame t: left = video frame with each backend's 2D
-        keypoints (columns, one per backend); right = side-by-side 3D
-        skeleton views of each backend's exported BVH at the same frame.
-        Highlighted frames are framed in orange and labelled per backend."""
+        """Composite for frame t (for diagnostics/screenshots/tests): left =
+        video frame with each backend's 2D keypoints (columns, one per
+        backend); right = side-by-side 3D skeleton views of each backend's
+        exported BVH at the same frame.  Highlighted frames are framed in
+        orange and labelled per backend.  Rendering uses SkeletonView's
+        offscreen image paint (no extra widgets)."""
         players = self._compare_players
         if not players:
             return None
-        k = len(players)
         tiles: list[np.ndarray] = []
         for p in players:
             img = p.frame(t, with_keypoints=True)
@@ -1159,28 +1715,17 @@ class MainWindow(QMainWindow):
             self._label_top(img, f"{p.name}" + ("  [highlight]" if hl else ""), (0, 165, 255) if hl else (240, 240, 240))
             tiles.append(img)
         left = np.concatenate(tiles, axis=1)
-        # skeleton views: render each backend's BVH through the same
-        # SkeletonView widget offscreen (software painter, no OpenGL)
         h = left.shape[0]
         tw = max(160, int(round(h * 0.75)))
         skel_imgs: list[np.ndarray] = []
-        saved_compact = getattr(self.skel_view, "_compact", False)
+        sv = SkeletonView()
+        sv._compact = True
         for p in players:
-            from .skeleton3d import SkeletonView
-
-            sv = SkeletonView()
-            sv.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            sv._compact = True
-            sv.resize(tw, h)
             names, frames, root = p.skeleton()
             sv.set_skeleton(names, frames, None)
             sv.set_frame(t)
-            sv.show()
-            QApplication.processEvents()
-            pm = sv.grab(QRect(0, 0, tw, h))
-            sv.hide()
-            sv.deleteLater()
-            si = self._pixmap_to_bgr(pm)
+            qimg = sv.render_to_image(tw, h)
+            si = self._qimage_to_bgr(qimg)
             hl = t in p.highlights
             if hl:
                 cv2.rectangle(si, (0, 0), (si.shape[1] - 1, si.shape[0] - 1), (0, 165, 255), 5)
@@ -1188,13 +1733,21 @@ class MainWindow(QMainWindow):
                             (0, 165, 255) if hl else (240, 240, 240))
             skel_imgs.append(si)
         right = np.concatenate(skel_imgs, axis=1)
-        self.skel_view._compact = saved_compact
         canvas = np.concatenate([left, right], axis=1)
         self._label_top(canvas, f"frame {t}   {t / max(players[0].fps, 1e-6):.2f} s", (240, 240, 240))
         if width is not None and width > 0 and canvas.shape[1] > width:
             sc = width / canvas.shape[1]
             canvas = cv2.resize(canvas, (width, max(1, int(canvas.shape[0] * sc))), interpolation=cv2.INTER_AREA)
         return canvas
+
+    @staticmethod
+    def _qimage_to_bgr(qimg: QImage) -> np.ndarray:
+        """QImage Format_RGB888 -> BGR uint8 array (copy)."""
+        w, h = qimg.width(), qimg.height()
+        bpl = qimg.bytesPerLine()
+        ptr = qimg.constBits()
+        arr = np.frombuffer(ptr, dtype=np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 3].reshape(h, w, 3)
+        return cv2.cvtColor(arr.copy(), cv2.COLOR_RGB2BGR)
 
     @staticmethod
     def _fmt_step(v: float | None) -> str:
@@ -1260,6 +1813,59 @@ class MainWindow(QMainWindow):
                                f"{100 * rm.get('drift', 0):.1f}% (approximate!)")
         else:
             ql["root"].setText("off")
+        cm = metrics.get("camera_motion") or {}
+        from ..camera_motion import camera_summary
+
+        ql["camera"].setText(camera_summary(cm) if cm else "-")
+        m4 = metrics.get("m4") or {}
+        if m4.get("enabled"):
+            g = m4.get("ground") or {}
+            anti = m4.get("antiskate") or {}
+            n_cf = sum(1 for v in (m4.get("contact_frames") or []) if v > 0)
+            cb = anti.get("contact_by_point") or {}
+            ql["feet"].setText(
+                f"floor shift {g.get('floor_shift_m', 0):.2f} m, crouch "
+                f"{100 * g.get('crouch_max_m', 0):.1f} cm; contact on {n_cf} frame(s) "
+                + "(" + ", ".join(f"{k} {v}" for k, v in cb.items()) + ")"
+                if cb else f"floor shift {g.get('floor_shift_m', 0):.2f} m; no foot contact detected")
+            sb = anti.get("speed_before_ms")
+            sa = anti.get("speed_after_ms")
+            if sb and sa:
+                txt = (f"{anti.get('plants', 0)} plant(s), {anti.get('plant_frames', 0)} frame(s); speed before "
+                       f"{sb.get('median', 0):.3f} / {sb.get('max', 0):.3f} m/s (med/max) -> after "
+                       f"{sa.get('median', 0):.3f} / {sa.get('max', 0):.3f} m/s; target "
+                       f"< {anti.get('target_speed_ms', 0.02):.2f} m/s: "
+                       + ("met" if anti.get("meets_target") else "NOT met"))
+                ac = anti.get("all_contact_speed_after_ms")
+                if ac:
+                    txt += (f"; all contact frames after (incl. lift-off transition): "
+                            f"{ac.get('median', 0):.3f} / {ac.get('max', 0):.3f} m/s")
+                ql["skate"].setText(txt)
+            else:
+                ql["skate"].setText("no plant frames (no contact run >= min_run_frames)")
+            lim = m4.get("limits") or {}
+            parts = []
+            for side in ("r", "l"):
+                kr = lim.get(f"knee_{side}")
+                er = lim.get(f"elbow_{side}")
+                if kr and er:
+                    parts.append(f"{side}: knee {kr['min_deg']:.0f}-{kr['max_deg']:.0f} "
+                                 f"(clamped {kr['clamped_low'] + kr['clamped_high']}), elbow "
+                                 f"{er['min_deg']:.0f}-{er['max_deg']:.0f} "
+                                 f"(clamped {er['clamped_low'] + er['clamped_high']})")
+            up = m4.get("upright") or {}
+            ql["limits"].setText(
+                ("; ".join(parts) + f"; flips damped {lim.get('bend_plane_flips_damped', 0)}; "
+                 f"torso tilt max {up.get('max_tilt_deg', 0):.1f} deg (clamped {up.get('clamped_frames', 0)})")
+                if parts else "-")
+        elif m4:
+            ql["feet"].setText("off (Ground and feet unchecked)")
+            ql["skate"].setText("off")
+            ql["limits"].setText("off")
+        else:
+            ql["feet"].setText("-")
+            ql["skate"].setText("-")
+            ql["limits"].setText("-")
         self.warn_list.clear()
         for w in metrics.get("warnings") or []:
             self.warn_list.addItem(str(w))
@@ -1471,38 +2077,63 @@ class MainWindow(QMainWindow):
         tbl.setHorizontalHeaderLabels(["metric"] + cols)
         m0 = rows[0]["metrics"]
         keys = [
-            ("detection rate", lambda m: f"{m['detected_frames']}/{m['frames']} ({100 * m['detection_rate']:.1f}%)"),
-            ("2D jitter raw", lambda m: f"{m['jitter_2d_raw_pct_body']:.2f}"),
-            ("2D jitter after cleanup", lambda m: f"{m['jitter_2d_clean_pct_body']:.2f}"),
-            ("3D jitter raw", lambda m: f"{m.get('jitter_3d_raw_pct_body', float('nan')):.2f}"),
-            ("3D jitter after cleanup/smooth", lambda m: f"{m.get('jitter_3d_pct_body', float('nan')):.2f}"),
-            ("bone-length CV raw", lambda m: f"{m['bone_length_cv_raw_mean']:.3f}"),
-            ("bone-length CV after cleanup+smooth", lambda m: f"{m['bone_length_cv_mean']:.3f}"),
-            ("fit error (cm, round-trip)", lambda m: f"{m['fit_error_cm']:.2f}"),
-            ("stretch ratio", lambda m: f"{m['stretch_ratio']:.3f}"),
-            ("max BVH rotation step (deg)", lambda m: f"{m.get('rotation_max_step_deg', float('nan')):.1f}"),
-            ("frames with rotation step > 50 deg", lambda m: str(m.get('rotation_steps_gt_50', '-'))),
-            ("frames with rotation step > 60 deg", lambda m: str(m.get('rotation_steps_gt_60', '-'))),
-            ("frames with rotation step > 90 deg", lambda m: str(m.get('rotation_steps_gt_90', '-'))),
-            ("pose FPS", lambda m: f"{m['pose_fps']:.1f}"),
-            ("model load (s)", lambda m: f"{m['model_load_s']:.2f}"),
-            ("wall time (s)", lambda m: f"{m['wall_s']:.2f}"),
-            ("peak RAM (MB)", lambda m: f"{m['peak_mb']:.0f}"),
-            ("lifter (provider)", lambda m: (f"{(m.get('lifter') or {}).get('lifter', '-')} "
-                                              f"({(m.get('lifter') or {}).get('provider', '-')})")),
-            ("cleanup outliers", lambda m: f"{m['cleanup']['outlier_joint_frames']}"),
-            ("cleanup filled", lambda m: f"{m['cleanup']['filled_joint_frames']}"),
+            ("detection rate", "frames with a detected person / all frames",
+             lambda m: f"{m['detected_frames']}/{m['frames']} ({100 * m['detection_rate']:.1f}%)"),
+            ("2D jitter raw", "2D keypoint jitter before cleanup (% of body size)",
+             lambda m: f"{m['jitter_2d_raw_pct_body']:.2f}"),
+            ("2D jitter clean", "2D keypoint jitter after cleanup (% of body size)",
+             lambda m: f"{m['jitter_2d_clean_pct_body']:.2f}"),
+            ("3D jitter raw", "3D jitter before cleanup/smoothing (% of body size)",
+             lambda m: f"{m.get('jitter_3d_raw_pct_body', float('nan')):.2f}"),
+            ("3D jitter smooth", "3D jitter after cleanup and smoothing (% of body size)",
+             lambda m: f"{m.get('jitter_3d_pct_body', float('nan')):.2f}"),
+            ("bone CV raw", "mean bone-length coefficient of variation before cleanup",
+             lambda m: f"{m['bone_length_cv_raw_mean']:.3f}"),
+            ("bone CV clean", "mean bone-length coefficient of variation after cleanup+smoothed",
+             lambda m: f"{m['bone_length_cv_mean']:.3f}"),
+            ("fit error cm", "FK round-trip error mean, cm (fidelity to the fitted skeleton, not accuracy)",
+             lambda m: f"{m['fit_error_cm']:.2f}"),
+            ("stretch ratio", "mean bone scale applied by the fitter (1.0 = rest lengths)",
+             lambda m: f"{m['stretch_ratio']:.3f}"),
+            ("max rot step deg", "largest frame-to-frame BVH joint rotation (degrees)",
+             lambda m: f"{m.get('rotation_max_step_deg', float('nan')):.1f}"),
+            ("step > 50 deg", "frames with a BVH rotation step above 50 deg",
+             lambda m: str(m.get('rotation_steps_gt_50', '-'))),
+            ("step > 60 deg", "frames with a BVH rotation step above 60 deg",
+             lambda m: str(m.get('rotation_steps_gt_60', '-'))),
+            ("step > 90 deg", "frames with a BVH rotation step above 90 deg",
+             lambda m: str(m.get('rotation_steps_gt_90', '-'))),
+            ("pose FPS", "pose stage frames per second",
+             lambda m: f"{m['pose_fps']:.1f}"),
+            ("model load (s)", "model load time (s)",
+             lambda m: f"{m['model_load_s']:.2f}"),
+            ("wall (s)", "wall time for the whole run (s)",
+             lambda m: f"{m['wall_s']:.2f}"),
+            ("peak RAM (MB)", "peak process RSS (MB)",
+             lambda m: f"{m['peak_mb']:.0f}"),
+            ("lifter", "temporal lifter and inference provider",
+             lambda m: (f"{(m.get('lifter') or {}).get('lifter', '-')} "
+                        f"({(m.get('lifter') or {}).get('provider', '-')})")),
+            ("cleanup outliers", "joint-frames flagged as outliers by 2D cleanup",
+             lambda m: f"{m['cleanup']['outlier_joint_frames']}"),
+            ("cleanup filled", "joint-frames filled by 2D cleanup",
+             lambda m: f"{m['cleanup']['filled_joint_frames']}"),
         ]
         tbl.setRowCount(len(keys))
-        for r, (name, fn) in enumerate(keys):
-            tbl.setItem(r, 0, QTableWidgetItem(name))
+        for r, (name, tip, fn) in enumerate(keys):
+            it0 = QTableWidgetItem(name)
+            it0.setToolTip(tip)
+            tbl.setItem(r, 0, it0)
             for c, row in enumerate(rows, start=1):
                 try:
                     val = fn(row["metrics"])
                 except Exception:  # noqa: BLE001
                     val = "-"
-                tbl.setItem(r, c, QTableWidgetItem(val))
-        tbl.resizeColumnsToContents()
+                it = QTableWidgetItem(val)
+                it.setToolTip(f"{name}: {val} - {tip}")
+                tbl.setItem(r, c, it)
+        # columns are Stretch mode: no resizeColumnsToContents here
+        tbl.resizeRowsToContents()
 
     # ------------------------------------------------------------ diagnostics
     def save_diagnostics(self, path: str | Path | None = None) -> Path | None:
@@ -1603,6 +2234,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ shutdown
     def closeEvent(self, ev):  # noqa: N802
         self._play_timer.stop()
+        self._playing = False
         if self._worker is not None:
             try:
                 self._cancelled = True
@@ -1610,8 +2242,20 @@ class MainWindow(QMainWindow):
                 self._worker.waitForFinished(2000)
             except Exception:  # noqa: BLE001
                 pass
+        self._stop_compare_stream()
         if self.preview is not None:
             self.preview.close()
+        # preview proxies live in the system temp folder; remove the current
+        # clip's proxy and stale ones on exit
+        try:
+            from ..io.preview_source import cleanup, remove_proxy
+
+            v = self.cfg.get("video", {})
+            if self._current_video:
+                remove_proxy(self._current_video, v.get("max_side", 960), v.get("constant_fps"))
+            cleanup()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if self.settings_path_is_writable():
                 self._save_settings()

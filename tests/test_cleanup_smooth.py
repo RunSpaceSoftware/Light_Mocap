@@ -191,8 +191,12 @@ def test_synthetic_clip_no_step_above_60_degrees(tmp_path):
 @needs_model
 @needs_clip
 def test_root_motion_estimate_and_axes(tmp_path):
-    """Correction 3: root path from 2D hips + body scale; x/z vary, y stays 0
-    (not estimated), the path is smooth and the BVH root channels match."""
+    """Root path from 2D hips + body scale: x/z vary; with M4 on the floor is
+    at Y=0 so the root Y is the pelvis height above the floor (root motion
+    itself does not estimate Y); the path is smooth and the BVH root channels
+    match.  With M4 off the root Y stays 0."""
+    import copy
+
     cfg = load_config()
     r = run_pipeline(SYNTH, cfg)
     out = tmp_path / "walk.bvh"
@@ -200,12 +204,20 @@ def test_root_motion_estimate_and_axes(tmp_path):
     d = parse_bvh(str(out))
     root = d["root"]
     assert np.ptp(root[:, 0]) > 0.0 and np.ptp(root[:, 2]) > 0.0
-    assert np.allclose(root[:, 1], 0.0, atol=1e-6)
+    assert root[:, 1].min() > 0.5                    # pelvis above the floor
     # smooth: no jump bigger than 5 cm per frame on a 30 fps walking clip
     steps = np.linalg.norm(np.diff(root, axis=0), axis=1)
     assert steps.max() < 0.05
     assert "drift" in r.root_motion and "fov_deg" in r.root_motion
     assert r.root_motion["fov_deg"] == 60.0
+    # M4 off: root Y is not estimated (stays 0)
+    cfg_off = copy.deepcopy(cfg)
+    cfg_off["m4"]["enabled"] = False
+    r2 = run_pipeline(SYNTH, cfg_off)
+    out2 = tmp_path / "walk_off.bvh"
+    export_bvh(r2, cfg_off, out2)
+    root2 = parse_bvh(str(out2))["root"]
+    assert np.allclose(root2[:, 1], 0.0, atol=1e-6)
 
 
 def test_camera_motion_warning_triggers_when_body_scale_drifts():

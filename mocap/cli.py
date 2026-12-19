@@ -167,7 +167,39 @@ def build_parser() -> argparse.ArgumentParser:
                                         "(same video frame, both backends, highlight marked)")
     cmp_.add_argument("--config", help="config.yaml path")
     cmp_.set_defaults(func=_cmd_compare)
+
+    gb = sub.add_parser("gui-bench", help="per-frame cost of the GUI preview pipeline (ms)")
+    gb.add_argument("video")
+    gb.add_argument("--bvh", help="BVH to play back (default: next to the video)")
+    gb.add_argument("--frames", type=int, default=60, help="frames to time (default 60)")
+    gb.add_argument("--size", default="1366x768", help="window size WxH (default 1366x768)")
+    gb.add_argument("--smooth", action="store_true", help="measure the paused (smooth) scale mode")
+    gb.add_argument("--backends", help="comma-separated compare backends")
+    gb.add_argument("--json", help="also write the numbers as JSON here")
+    gb.set_defaults(func=cmd_gui_bench)
     return p
+
+
+def cmd_gui_bench(args) -> int:
+    """Print ms per frame of the GUI preview pipeline (read, overlay, QImage,
+    scale, 3D paint, total) for the single view and the compare view."""
+    import json as _json
+
+    from .gui.bench import print_bench, run_bench
+
+    try:
+        w, h = (int(x) for x in str(args.size).lower().split("x"))
+    except ValueError:
+        print(f"error: --size must look like 1366x768, got {args.size!r}", file=sys.stderr)
+        return 2
+    backends = tuple(x.strip() for x in args.backends.split(",")) if args.backends else None
+    r = run_bench(args.video, bvh=args.bvh, frames=int(args.frames), size=(w, h),
+                  backends=backends, smooth=bool(args.smooth))
+    print_bench(r)
+    if args.json:
+        Path(args.json).write_text(_json.dumps(r, indent=2), encoding="utf-8")
+        print(f"Wrote {args.json}")
+    return 0
 
 
 def _cmd_compare(args) -> int:

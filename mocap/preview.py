@@ -97,7 +97,18 @@ def render_preview(video_frames: list[np.ndarray], positions: np.ndarray, joints
 
     try:
         fig.subplots_adjust(left=0.02, right=0.98, top=0.93, bottom=0.02, wspace=0.04)
-        writer = FFMpegWriter(fps=fps, codec="libx264", bitrate=1500)
+        # H.264 yuv420p with even dimensions: the matplotlib default is
+        # yuv444p, which many common players (QuickTime, Windows, phones)
+        # refuse or show without hardware decode.  faststart moves the moov
+        # atom to the front so the file starts playing immediately.
+        w, h = fig.canvas.get_width_height()
+        pad_scale = ""
+        if (w % 2) or (h % 2):
+            pad_scale = f"scale={w + (w % 2)}:{h + (h % 2)}"
+        extra = ["-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+        if pad_scale:
+            extra = ["-vf", pad_scale] + extra
+        writer = FFMpegWriter(fps=fps, codec="libx264", bitrate=2500, extra_args=extra)
         with writer.saving(fig, str(out_path), dpi=100):
             for t in range(n):
                 draw(t)

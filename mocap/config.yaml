@@ -231,6 +231,85 @@ root_motion:
   smooth_beta: 0.01
   camera_motion_warn: 0.12   # warn when the apparent body size drifts more than this fraction
 
+# Camera-motion diagnostic (mocap/camera_motion.py): sparse Lucas-Kanade
+# optical flow on background points (person box masked out) -> per-frame
+# camera pan (px), zoom (scale) and roll (deg).  If the camera is static the
+# body-size-drift warning is replaced by "subject's own motion"; if it moved
+# the warning is kept with the measured numbers.
+camera_motion:
+  enabled: true
+  work_size: 480          # tracking resolution (max side, px)
+  max_corners: 150        # background features tracked
+  quality_level: 0.003
+  min_distance: 5
+  box_pad: 0.08           # person box padding as a fraction of the box size
+  conf_gate: 0.3          # keypoints below this confidence do not define the box
+  min_points: 12          # fewer tracked points -> frame invalid
+  min_spread: 0.15        # points must span this fraction of the frame for zoom/roll
+  redetect_every: 30      # frames between full feature re-detections
+  max_inc_px_frac: 0.03   # reject a single step moving > 3% of the width
+  back_check_px: 0.5      # forward-backward LK consistency threshold
+  texture_grad: 20.0      # gradient magnitude (0-255) counted as texture
+  min_texture_frac: 0.05  # less textured background -> check inconclusive
+  max_pan_frac: 0.05      # moved if cumulative pan >= 5% of frame width
+  max_zoom_change: 0.04   # moved if |cumulative zoom - 1| >= 4%
+  max_rotation_deg: 1.5   # moved if |cumulative roll| >= 1.5 deg
+
+# M4: foot contact, ground plane, anti-skate and joint limits (mocap/m4.py).
+# Runs inside export_bvh on the cleaned 3D joint targets BEFORE the rotation
+# fit; the fitted FK skeleton then follows the adjusted targets, so the
+# exported BVH has the plant / floor applied.  Disable in the GUI with the
+# "Ground and feet" checkbox.
+m4:
+  enabled: true
+  contact:
+    # clearance above the detected floor (metres) below which a foot point
+    # counts as "near the ground"
+    height_m: 0.06
+    # 3D speed (m/s) of a foot point: a point below height_m that moves
+    # faster than this is walking/lifting, not in contact
+    max_speed_ms: 0.15
+  ground:
+    # the floor is the low percentile of the per-frame lowest foot point, so
+    # one stray low frame cannot push the floor down; then Y = 0.
+    floor_percentile: 1
+    # a controlled crouch lowers the body smoothly; compensate the root down
+    # while at least one foot is planted, up to this much (metres)
+    max_crouch_m: 0.15
+    # only feet within this clearance (metres) of the floor pull the root
+    # down (a foot in the air does not)
+    near_floor_m: 0.12
+  antiskate:
+    enabled: true
+    # a foot contact (heel or toe) is "planted" when it is on the ground with
+    # 3D speed <= contact.max_speed_ms for at least this many consecutive
+    # frames; shorter low-speed runs never become a lock
+    min_run_frames: 3
+    # a contact whose locked point is further than this (metres) from the
+    # original foot position is released instead of dragging the body
+    max_reach_m: 0.35
+    # report: residual horizontal foot speed on plant frames after anti-skate
+    # (target); meets_target is true when the max is below this
+    target_speed_ms: 0.02
+  limits:
+    # joint angle limits (degrees, 3D angle at the joint; 180 = straight)
+    knee:
+      min_deg: 15         # deepest bend allowed
+      max_deg: 170        # no hyper-extension beyond this (straight = 180)
+    elbow:
+      min_deg: 10
+      max_deg: 165
+    spine:
+      # torso tilt: pelvis->thorax angle from +Y; larger leans are rotated
+      # back around the pelvis so the character stays upright
+      max_tilt_deg: 55
+      # report: torso lean above this (deg) adds a QualityWarning
+      upright_warn_deg: 45
+    # a limb flipping in one frame (e.g. elbow/knee bend jumps to the wrong
+    # side): a bend-plane normal that turns more than this between frames is
+    # damped (never allowed to flip)
+    max_bend_plane_step_deg: 70
+
 output:
   fps: 30
   scale: 1.0               # metres -> unit conversion applied on export

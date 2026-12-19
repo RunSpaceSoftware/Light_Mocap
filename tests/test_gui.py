@@ -65,6 +65,7 @@ def test_settings_roundtrip(tmp_path):
               "scale", "axis_convention", "output_folder", "threads_mode", "threads_custom",
               "memory_limit_mb", "lifter_provider"):
         assert back[k] == s2[k], k
+    assert s["ground_and_feet"] is True
     # out-of-range values are clamped
     bad = gs.sanitize({"smoothness": 99, "fov_deg": 1.0, "backend": "nope", "memory_limit_mb": -5})
     assert bad["smoothness"] == 5 and bad["fov_deg"] == 10.0 and bad["backend"] == "mediapipe"
@@ -77,12 +78,15 @@ def test_settings_map_to_config_keys():
     c = gs.apply_settings(cfg, s)
     assert c["pose2d"]["backend"] == "mediapipe"
     assert c["root_motion"]["mode"] == "approx"
+    assert c["m4"]["enabled"] is True
     assert c["bench"]["threads"] == 4
     s2 = dict(s, root_motion=False, threads_mode="all", smoothness=1, backend="rtmpose_lifter",
-              output_fps=60, scale=0.01, axis_convention="Z-up", memory_limit_mb=1234)
+              output_fps=60, scale=0.01, axis_convention="Z-up", memory_limit_mb=1234,
+              ground_and_feet=False)
     c2 = gs.apply_settings(cfg, s2)
     assert c2["pose2d"]["backend"] == "rtmpose"
     assert c2["root_motion"]["mode"] == "off" and c2["output"]["root_motion"] is False
+    assert c2["m4"]["enabled"] is False
     assert c2["bench"]["threads"] == 0
     assert c2["cleanup"]["min_cutoff"] == gs.SMOOTH_PRESETS[1]["min_cutoff"]
     assert c2["output"]["fps"] == 60 and c2["output"]["scale"] == 0.01
@@ -124,6 +128,20 @@ def test_gui_run_on_synthetic_clip(qtbot, tmp_path, monkeypatch):
     assert "180/180" in w.quality_labels["detection"].text()
     assert "deg" in w.quality_labels["step"].text()
     assert "root motion" in w.quality_labels["root"].text().lower() or "range" in w.quality_labels["root"].text()
+    cam_txt = w.quality_labels["camera"].text()
+    # synthetic clip has a flat background -> inconclusive, never a crash
+    assert "inconclusive" in cam_txt or "camera" in cam_txt
+    # M4: quality rows filled, contact frames marked on the timeline, toggle
+    # present in the settings form
+    assert m["m4"]["enabled"]
+    assert "floor shift" in w.quality_labels["feet"].text()
+    assert "plant" in w.quality_labels["skate"].text() or "no plant" in w.quality_labels["skate"].text()
+    assert "knee" in w.quality_labels["limits"].text()
+    assert len(w.timeline._contact) >= 1
+    assert w.w_m4.isChecked()
+    w.w_m4.setChecked(False)
+    assert w.collect_settings()["ground_and_feet"] is False
+    w.w_m4.setChecked(True)
     assert w.warn_list.count() >= 1
     # timeline marks + jump
     marks = w.preview.marked_frames()

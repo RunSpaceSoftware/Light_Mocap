@@ -18,6 +18,7 @@ DEFAULTS: dict = {
     "lifter_provider": "auto",     # auto (benchmarked) | cpu | openvino_cpu | openvino_gpu
     "smoothness": 3,               # 1..5 slider; maps to cleanup + rotation smoothing
     "root_motion": True,
+    "ground_and_feet": True,       # M4: ground plane, foot contact, anti-skate, joint limits
     "fov_deg": 60.0,
     "body_height_m": 1.6,
     "output_fps": 0,               # 0 = keep the clip's fps
@@ -148,6 +149,7 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     rm["fov_deg"] = float(s["fov_deg"])
     rm["body_height_m"] = float(s["body_height_m"])
     rm["mode"] = "approx" if s["root_motion"] else "off"
+    c.setdefault("m4", {})["enabled"] = bool(s["ground_and_feet"])
     out = c.setdefault("output", {})
     out["root_motion"] = bool(s["root_motion"])
     # output.fps None means "keep the clip's fps"
@@ -172,6 +174,7 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
         "skeleton_fit.smooth.window": SMOOTH_PRESETS[int(s["smoothness"])]["window"],
         "skeleton_fit.smooth.polyorder": SMOOTH_PRESETS[int(s["smoothness"])]["polyorder"],
         "root_motion.mode": "approx" if s["root_motion"] else "off",
+        "m4.enabled": bool(s["ground_and_feet"]),
         "output.fps": int(s["output_fps"]) or "clip fps",
         "output.scale": s["scale"],
         "output.axis_convention": s["axis_convention"],

@@ -110,6 +110,7 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
         out_idx = 0
         raw_idx = 0
         img = None
+        last_img = None
         while True:
             ok, img = cap.read()
             if not ok or img is None:
@@ -122,6 +123,7 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
             if (img.shape[1], img.shape[0]) != (info.out_width, info.out_height):
                 interp = cv2.INTER_AREA if img.shape[1] > info.out_width else cv2.INTER_LINEAR
                 img = cv2.resize(img, (info.out_width, info.out_height), interpolation=interp)
+            last_img = img
             if resample:
                 if ts + 1e-9 < next_t:
                     continue
@@ -141,11 +143,12 @@ def _frames(path: str, fps: float | None, target_fps: float | None, max_side: in
             # Cover the clip's tail with the last frame so the timeline length
             # matches duration * target_fps (an exact 10 fps -> 20 fps clip
             # would otherwise lose its final duplicate at t = 1.0).
+            # Note: `img` is None here (the failing read overwrote it), so use
+            # the last successfully decoded frame kept in `last_img`.
             last_ts = (raw_idx - 1) / src_fps if src_fps else (raw_idx - 1) / out_fps
             target_end = int(round((last_ts + 1.0 / (src_fps or out_fps)) * out_fps))
             while out_idx < target_end:
-                # img is the raw last frame if the loop yielded it, else None.
-                tail = img if img is not None else np.zeros(
+                tail = last_img if last_img is not None else np.zeros(
                     (info.out_height, info.out_width, 3), np.uint8)
                 yield Frame(out_idx, tail.copy(), next_t)
                 out_idx += 1

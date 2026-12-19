@@ -131,7 +131,7 @@ def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
     fit = res.fit
     cleanup = res.cleanup_stats
     return {
-        "video": str(getattr(res, "video_path", "") or ""),
+        "video": str(getattr(res, "video", "") or getattr(res, "video_path", "") or ""),
         "bvh": str(out_bvh),
         "backend": getattr(res, "backend", backend_name or "mediapipe"),
         "n_frames": int(res.n_frames),
@@ -148,6 +148,8 @@ def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
         "warnings": [str(w) for w in res.warnings],
         "lifter": dict(getattr(res, "lifter_report", None) or {}) or None,
         "root_motion": dict(res.root_motion or {}),
+        "camera_motion": dict(getattr(res, "camera_motion", None) or {}),
+        "m4": dict(getattr(res, "m4", None) or {}),
         "fit": ({"fit_error_cm": float(fit.fit_error_cm),
                  "stretch_ratio": float(fit.stretch_ratio),
                  "per_joint_cm": fit.per_joint_cm,

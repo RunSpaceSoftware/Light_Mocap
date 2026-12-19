@@ -42,6 +42,17 @@ A standalone `dist\LightMocap\LightMocap.exe` can be built with
 
 ## Settings (saved per user)
 
+The window has three fixed columns: **Settings** on the left, the video / 3D
+preview in the centre (the only splitter handle is between video and 3D), and
+the tabs (Quality, Export & Compare, Batch, Log) on the right.  Long values in
+the settings panel are shortened with `...`; hover for the full text or the
+explanation (tooltips).  The settings panel never scrolls sideways; it only
+scrolls down when the window is too short for all rows.
+
+**Basic** settings are always visible; **Advanced** (FOV, subject height,
+output frame rate, output scale, axis convention, threads, memory limit) is a
+collapsed section — click **Advanced** to expand it.
+
 Stored in `%APPDATA%\LightMocap\gui_settings.json` (Windows),
 `~/.config/LightMocap/gui_settings.json` (Linux). **Save settings** writes
 them; they are also saved when the window closes. Each control maps to a
@@ -53,14 +64,15 @@ them; they are also saved when the window closes. Each control maps to a
 | Lifter provider (Auto benchmark / CPU / OpenVINO CPU / OpenVINO GPU) | `pose2d.lifter.provider` (M3) |
 | Smoothness slider 1..5 | `cleanup.min_cutoff`, `cleanup.beta`, `skeleton_fit.smooth.window`, `skeleton_fit.smooth.polyorder` |
 | Root motion | `root_motion.mode: approx | off`, `output.root_motion` |
-| Camera FOV | `root_motion.fov_deg`, `pose2d.rtmpose.fov_deg` |
-| Subject height | `root_motion.body_height_m`, `pose2d.rtmpose.body_height_m` |
-| Output frame rate | `output.fps` (0 = clip fps, written as `null`) |
-| Output scale | `output.scale` (1.0 metres, 0.01 centimetres) |
-| Axis convention | `output.axis_convention` (Y-up as written, or Z-up: root rotated -90° about X on export) |
+| Ground and feet | `m4.enabled` (M4: floor Y=0, foot contact, anti-skate lock, joint limits; default on) |
+| Camera FOV (Advanced) | `root_motion.fov_deg`, `pose2d.rtmpose.fov_deg` |
+| Subject height (Advanced) | `root_motion.body_height_m`, `pose2d.rtmpose.body_height_m` |
+| Output frame rate (Advanced) | `output.fps` (0 = clip fps, written as `null`) |
+| Output scale (Advanced) | `output.scale` (1.0 metres, 0.01 centimetres) |
+| Axis convention (Advanced) | `output.axis_convention` (Y-up as written, or Z-up: root rotated -90° about X on export) |
 | Output folder | where the BVH (and diagnostics) are written; default next to the video |
-| Threads: Balanced (4) / All cores / Custom | `bench.threads` (4 / 0 / n) |
-| Memory limit | `bench.memory_limit_mb` |
+| Threads: Balanced (4) / All cores / Custom (Advanced) | `bench.threads` (4 / 0 / n) |
+| Memory limit (Advanced) | `bench.memory_limit_mb` |
 
 ### M3 3D lifter (RTMPose path)
 
@@ -82,8 +94,9 @@ them; they are also saved when the window closes. Each control maps to a
   skeleton has 6 joints the H36M-17 lifter does not predict (heels, toes,
   hands): they are attached to the lifter's ankle/wrist with the pinhole
   lift's offsets, so feet/hand bones are the least reliable part (many
-  bone-length outlier flags) until M4 adds foot-contact / ground-plane
-  constraints.
+  bone-length outlier flags).  M4 now puts the lowest foot point on the floor
+  and locks planted feet, but the lifter's feet still drive the M4 result
+  (its joint limits clamp knee/elbow on many frames of the real clip).
 - Lifter output is root-relative; metric scale comes from the pinhole body
   height (Camera FOV + Subject height settings).
 
@@ -107,11 +120,25 @@ Smoothness presets (slider → filter values):
   (QPainter); no OpenGL/GPU needed.
 - **Timeline:** drag the playhead to scrub; **Play/Pause**, `<<` / `>>` step
   one frame; **Prev problem / Next problem** jump between red-ticked frames.
-- Playback runs on the BVH timeline; if the output frame rate differs from the
-  analysis rate the skeleton is resampled onto the same timeline by linear
-  interpolation for display only (the file is untouched).
+  Green ticks above the track are the M4 foot-contact frames (a foot point on
+  the floor and slow; dense contacts merge into a band).
+- **Playback** runs at the clip's / BVH frame rate (time-based: if the UI is
+  late it skips frames instead of playing slow-motion).  Frames are decoded
+  and prepared on a background thread from a **preview proxy** — a downscaled
+  copy of the clip on the same timeline as the BVH, built once per clip in
+  the temp folder on first play (~3 s for a 15 s 1080x1920 clip) and removed
+  when the app closes.  Nothing is ever decoded on the UI thread; at most 8
+  frames are held in memory.  Playback uses fast scaling, paused frames use
+  smooth scaling.  Frame *i* of the preview is frame *i* of the exported BVH
+  (same constant-fps resample as the pipeline); the proxy is for display
+  only, the BVH, keypoints and numbers are the real pipeline's.
+- If the output frame rate differs from the analysis rate the skeleton is
+  resampled onto the same timeline by linear interpolation for display only
+  (the file is untouched).
 
 ![Result with quality panel](screenshots/03_result_quality.png)
+
+![M4 quality rows, Ground and feet toggle, contact ticks](screenshots/20_gui_quality_m4.png)
 
 ![Worst frame](screenshots/04_worst_frame.png)
 
@@ -138,9 +165,20 @@ Smoothness presets (slider → filter values):
   time (e.g. `lifter motionbert_lite (openvino_gpu, 0.40 s)`).
 - **Root motion (approx)**: root range in X/Z, body-size drift (approximate
   estimate, not measured translation).
+- **Camera**: camera-motion diagnostic (background optical flow): static /
+  moving with pan, zoom and roll, or inconclusive on a flat background.
+- **Feet / ground**: M4 floor shift, crouch compensation and how many frames
+  have a foot point in contact (per foot point counts).
+- **Anti-skate**: M4 plants, lock-frame foot speed before -> after the lock
+  (median / max) and whether the < 2 cm/s target was met, plus the speed on
+  all contact frames after (including the touch-down / lift-off transitions
+  that are not locked).
+- **Joint limits**: M4 knee and elbow ranges in the exported targets, how
+  many frames were clamped, damped limb flips and the maximum torso lean.
 - **Warnings** from `result.warnings` (missing person frames, camera may be
-  moving).
+  moving, torso lean).
 - **Problem frames**: red ticks on the timeline; click an entry to jump.
+  The Quality tab scrolls vertically when the window is short.
 
 ## Export, compare, diagnostics, batch
 
@@ -152,10 +190,16 @@ Smoothness presets (slider → filter values):
   stretch, BVH rotation-step counts (>50/>60/>90 deg frames), pose FPS,
   timings, peak RAM, lifter provider, **worst frames per backend**),
   **Save diagnostics (zip)**.  Once the compare finishes the centre pane
-  switches to the **Compare** view: both backends on the same video side by
-  side, one synced timeline, worst frames of both backends highlighted (orange
-  frame).  The compare does not pick a winner; the default backend stays
-  provisional until several real clips are compared.
+  switches to the **Compare** view: two large panes (one per backend), each
+  with the video + that backend's 2D keypoints on top and its 3D skeleton
+  below, scaled to the pane.  One synced timeline and synced playback drive
+  both panes (they always show the same frame), worst frames of either backend
+  are highlighted with an orange frame + `[highlight]` label, and **Back to
+  single view** returns to the single video | 3D view.  The compare table on
+  the right fills the tab (stretch columns, vertical scroll inside the table
+  only; full row explanation in tooltips).  The compare does not pick a
+  winner; the default backend stays provisional until several real clips are
+  compared.
 - The diagnostics zip contains `settings.json` (settings + mapped config
   keys), `metrics.json` (run metrics, timings, peak RAM, warnings),
   `log.txt`, `environment.txt`, and `png/` with 6 side-by-side frames
@@ -164,6 +208,9 @@ Smoothness presets (slider → filter values):
   another with per-item status (`pending`, `running`, `done`, `error`,
   `cancelled`).
 - **Log tab**: the same lines the CLI/worker print.
+
+`mocap preview` and the `mocap compare --preview` clip are H.264 yuv420p MP4s
+(even dimensions, faststart) so they play in common players.
 
 ![Export and compare](screenshots/06_export_compare.png)
 
@@ -175,6 +222,23 @@ video, synced timeline, orange highlight on a worst frame):
 ![Compare view, highlighted worst frame](screenshots/10_compare_real_highlight.png)
 
 ![Compare report table](screenshots/11_compare_real_table.png)
+
+The same window at other sizes and Windows display scaling (rendered offscreen
+with `QT_SCALE_FACTOR`):
+
+![Result at 1366x768, 125 % scale](screenshots/12_gui_1366x768_125.png)
+
+![Compare view at 1366x768, 150 % scale](screenshots/13_gui_1366x768_150.png)
+
+![Result at 1600x900](screenshots/14_gui_1600x900.png)
+
+![Compare view at 1920x1080](screenshots/15_gui_1920x1080_compare.png)
+
+![Compare view at 1600x900, 125 % scale](screenshots/16_gui_1600x900_125.png)
+
+![Compare view at 1920x1080, 150 % scale](screenshots/17_gui_1920x1080_150.png)
+
+![Compare table at 1920x1080](screenshots/18_gui_1920x1080_table.png)
 
 ![Batch](screenshots/07_batch.png)
 
@@ -201,8 +265,12 @@ Help > About shows the model licences. Models trained on Human3.6M
 
 See the root `README.md` "Known limits". In short: fit error is fidelity to
 the detector/lifter, not ground-truth accuracy; root motion is approximate
-(Y = 0); RTMPose is 2D-only and its 3D comes from the temporal lifter
+(the estimate does not measure Y; M4 places the floor at Y = 0); RTMPose is
+2D-only and its 3D comes from the temporal lifter
 (MotionBERT-Lite / VideoPose3D, research-only weights; VideoPose3D selected
 in `config.yaml` only) or the pinhole lift; lifter heels/toes/hands still come
-from the pinhole lift; all numbers are provisional on the synthetic clip
-until a clip from `samples\real\` is measured.
+from the pinhole lift; M4 contact detection uses the root-relative 3D speed,
+so fast forward walking is not locked; anti-skate meets the < 2 cm/s target
+on the real clip with MediaPipe but not fully with RTMPose+lifter (worst
+lock frame 0.242 m/s); all M4 thresholds are provisional (one real clip +
+the synthetic clip).

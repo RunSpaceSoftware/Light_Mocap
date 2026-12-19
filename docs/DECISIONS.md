@@ -2,6 +2,435 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 4 — M4: ground plane, foot contact, anti-skate, joint limits (measured on i5-12400)
+
+Goal: make the exported skeleton stand on a floor (Y = 0), stay upright, keep
+knees/elbows inside limits without limb flips, and stop planted feet from
+sliding (target: foot speed during contact < 2 cm/s), with thresholds in
+`config.yaml` and a "Ground and feet" GUI toggle.
+
+### Method (`mocap/m4.py`, called from `pipeline.export_bvh` before the rotation fit)
+
+M4 runs on the root-relative 3D targets `result.positions3d` (T, 24, 3, metres,
+y-up) before `fit_rotations`; every change is a target position, so the
+fitted FK skeleton follows the adjusted targets.  `RunResult.m4` holds the
+report; `m4.enabled: false` (GUI "Ground and feet" unchecked) exports the raw
+fitted targets.  M4 itself takes 0.018 s for 457 frames (0.006 s for 180).
+
+1. **Ground plane** (`apply_ground`): floor = `floor_percentile` (1%) of the
+   per-frame lowest foot point (heel/toe of both feet); all joints are shifted
+   so the floor is Y = 0 (dance_street: shift -0.871 m).  While at least one
+   foot point is within `near_floor_m` 0.12 m of the floor, the whole body is
+   moved vertically down so the lowest foot touches it, clamped to
+   `max_crouch_m` 0.15 m and smoothed over 0.1 s.  X/Z are never changed
+   here.  This is needed because a fixed floor from the clip minimum leaves
+   the lowest foot 5-12 cm above the floor on most frames, which would make
+   `contact.height_m` 0.06 m almost never true.
+2. **Upright** (`apply_upright`): torso tilt = angle of pelvis->thorax from
+   +Y; above `limits.spine.max_tilt_deg` 55 deg the chain above the pelvis
+   (spine/torso/arms/head) is rotated back around the pelvis, legs untouched.
+   `upright_warn_deg` 45 deg adds a `QualityWarning` (category `upright`).
+3. **Joint limits** (`apply_joint_limits`): knee 3D angle clamped to 15-170 deg,
+   elbow to 10-165 deg (no hyper-extension; the child joint is moved on its
+   sphere around the middle joint, bend plane and bone lengths kept,
+   descendants follow rigidly).  Limb flips: a bend-plane normal turning more
+   than `max_bend_plane_step_deg` 70 deg between frames is rotated back
+   around the parent bone axis to the closest allowed plane (joint angle and
+   bone length kept).
+4. **Contact detection** (`detect_contacts`): per foot point (r_heel, r_toe,
+   l_heel, l_toe) contact = clearance above the floor <= `contact.height_m`
+   0.06 m AND 3D speed <= `contact.max_speed_ms` 0.15 m/s.  The speed gate
+   uses the **3D** speed: an early version using only horizontal speed marked
+   a foot lifting off at 1.3 m/s as "contact" (dance_street frame 245: the
+   leg IK then pulled the knee 9.4 cm in one frame); with the vertical
+   component in the gate that frame is no longer contact and the max non-root
+   displacement on the real clip dropped to 0.62 cm.
+5. **Anti-skate** (`apply_antiskate`): a run of >= `min_run_frames` 3 contact
+   frames on a foot point becomes a plant locked at the median position of
+   the run (plants with a needed correction > `max_reach_m` 0.35 m are
+   released; 0 released on both clips).  The horizontal correction that holds
+   the locked points is applied to the **whole body** (= the root path: the
+   exporter adds it to the root translation), free intervals between plants
+   are filled with a C1 cubic Hermite.  When two feet are planted at once and
+   ask for different corrections, the plan takes the average and the
+   two-bone leg IK (`_leg_ik`: ankle moved to the lock, knee bends in the
+   existing bend plane, reach clamped to the leg length) removes the per-side
+   residual.  Root Y is never changed by anti-skate.  The reported
+   before/after speeds are on the **lock frames** (frames t, t+1 both inside
+   the same plant: a real slide inside the lock, not the touch-down/lift-off
+   transition); all detected contact frames after the lock are reported
+   separately.
+
+### Measurements
+
+`dance_street.mp4` (real, 457 frames @ 30 fps), `samples/synthetic_walk.mp4`
+(180 frames), M4 on the cleaned 3D targets, MediaPipe unless stated:
+
+| quantity | dance_street MediaPipe | dance_street RTMPose+lifter | synthetic_walk MediaPipe |
+|---|---|---|---|
+| floor shift (floor -> Y=0) | -0.871 m | -0.90 m | -0.82 m |
+| crouch compensation max (frames) | 11.2 cm (415) | 11.4 cm | 9.9 cm (178) |
+| contact point-frames (any frame) | 177 (157) | 283 (159) | 38 (29) |
+| contact per point (r_heel, r_toe, l_heel, l_toe) | 0, 62, 0, 115 | 129, 124, 30, 0 | 3, 20, 0, 11 |
+| plants (runs >= 3) / locked frames | 28 / 107 | 37 / 144 | 1 / 3 |
+| lock frames (t and t+1 locked) | 87 | 233 | 2 |
+| leg IK calls | 99 | 267 | 2 |
+| foot speed on lock frames, before (med/p90/max m/s) | 0.099 / 0.139 / 0.149 | 0.090 / 0.137 / 0.149 | 0.079 / 0.099 / 0.104 |
+| foot speed on lock frames, after (med/p90/max m/s) | 0.000 / 0.000 / 0.000 | 0.000 / 0.023 / **0.242** | 0.000 / 0.000 / 0.000 |
+| target < 0.02 m/s met | **yes** | **no** (max fails) | yes |
+| all contact frames after, incl. transitions (med/p90/max) | 0.025 / 0.136 / 0.148 | 0.008 / 0.116 / 0.148 | 0.089 / 0.140 / 0.146 |
+| knee range r / l (clamped) | 106-169 / 108-167 (0) | 130-170 (153) / 121-170 (235) | 161-170 (4) / 154-166 (0) |
+| elbow range r / l (clamped) | 38-162 / 57-144 (0) | 10-125 (141) / 10-124 (13) | 138-150 / 148-158 (0) |
+| limb flips damped | 0 | 7 | 0 |
+| torso tilt max (clamped) | 21.9 deg (0) | 18.1 deg (0) | 29.9 deg (0) |
+| non-root joint displacement mean / max | 0.003 / 0.62 cm | not measured | 0.001 / 1.00 cm |
+
+Exported BVH after M4 (`dance_street.mp4`, MediaPipe, FK check of the written
+rotations): knee r 106.9-168.9 / l 110.1-167.0 deg, elbow r 38.8-157.8 /
+l 60.3-137.4 deg (inside limits); lowest foot point Y p1 -4.6 cm, median
++0.5 cm, max 14.5 cm (the fitted rest-length skeleton vs the floor-0 target:
+median 0.000, p1 -0.2 cm); root Y mean 0.824 m (pelvis height above the
+floor), root X range 0.19 m, Z range 0.14 m (root motion + anti-skate plan);
+fit error 2.46 cm (unchanged from before M4), max rotation step 18.9 deg at
+frame 316 (unchanged, 0 frames > 50 deg), warnings only the camera-static one.
+`export_bvh` on the real clip 4.3 s (fit ~1.6 s + camera motion 2.4 s + M4
+0.02 s + write), peak RAM 305 MB (bench, unchanged).
+
+Honest findings:
+- **The anti-skate target is met on MediaPipe but NOT on the RTMPose+lifter
+  targets of this clip**: median 0.000 and p90 0.023 m/s pass, the worst lock
+  frame is 0.242 m/s.  Cause: both feet locked at once with conflicting
+  corrections (the 3D foot paths move relative to each other) and the leg
+  almost fully extended (max extension ratio 0.996 of hip-ankle length): the
+  root plan takes the average correction and the leg IK cannot reach the
+  remaining lock point because the leg length is a hard clamp.  Possible fix
+  (not done): when a lock is unreachable, relax that plant's lock towards the
+  reachable sphere (or release the conflicting plant) instead of leaving a
+  residual; this trades a small slide for a clean per-frame guarantee.
+- On `dance_street.mp4` only the **toe** points ever qualify as contact
+  (heels stay 8-12 cm above the floor in MediaPipe's foot geometry); heels
+  appear in RTMPose's contact (129 and 30 frames) because its foot points are
+  lower.  Contact and locks on this clip are therefore toe-driven.
+- The joint limits do not trigger on the MediaPipe real clip (0 clamps, 0
+  flips); they trigger on the RTMPose targets (knee at 170 deg clamped on 153
+  (r) + 235 (l) frames, elbow clamped on 141 (r) + 13 (l) frames, 7 flips
+  damped) and on the synthetic clip (knee clamped on 4 frames).
+  The clamp behaviour itself (exact angles, bone lengths, descendants, flip
+  damping, upright rotation) is verified by unit tests on synthetic poses:
+  knee 10° -> 15°, elbow 179.9° -> 165°, bend-plane flip 172° -> <= 70°/frame,
+  torso 70° -> 55°.
+- Contact speed gate uses the root-relative (hip-centred) 3D targets, not
+  world speed: a walking clip whose stance foot moves faster than 0.15 m/s
+  relative to the hips (i.e. real forward walking at > 0.15 m/s) is not
+  detected as planted and gets no anti-skate.  On in-place motion (dance,
+  marching) the gate works.  Proposed fix for a later step: subtract the
+  approximate root velocity before the contact gate, or gate only on the
+  vertical speed + height and lock relative to the root path.
+- Contact frames at the edges of a lock (touch-down, lift-off) and short
+  contact runs (< 3 frames) are not locked; their foot speed after M4 is the
+  original motion (all-contact-after median 0.025 m/s on MediaPipe, max 0.148
+  m/s: that is the foot leaving/arriving, not a slide inside a plant).
+
+### Integration
+
+- `RunResult.m4`; `export_bvh` runs `apply_m4(result.positions3d, cfg, skel,
+  result.fps)`, fits `p_m4 - pelvis`, and adds the M4 root offset (floor
+  shift + anti-skate plan) to `root_translation` (also when root motion is
+  off, so the floor is at Y=0 either way; with M4 off and root motion off the
+  root Y is 0 as before).  `upright_warn_deg` warning category `upright`.
+- `pipeline_metrics` (GUI/worker) and `metrics_from_run` (compare) carry `m4`;
+  `mocap compare` report has four rows: M4 ground, M4 foot contact frames, M4
+  anti-skate foot speed before -> after, M4 joint limits / torso tilt.
+  `tmp/step4/compare_report.md` was regenerated with them.
+- GUI: "Ground and feet" checkbox in the Basic settings (maps to
+  `m4.enabled`, setting `ground_and_feet` in `gui_settings.json`); Quality
+  tab rows "Feet / ground", "Anti-skate", "Joint limits"; feet contact frames
+  shown as green ticks above the timeline track (merged into bands); the
+  Quality tab is now inside a vertical scroll area (11 metric rows + lists did
+  not fit 1366x768 without clipping).  Screenshots
+  `docs/screenshots/03_result_quality.png` and
+  `docs/screenshots/20_gui_quality_m4.png` (1366x768, real clip, M4 rows,
+  toggle, green contact ticks visible).
+
+### Tests
+
+`tests/test_m4.py` (14): ground plane Y=0 (X/Z untouched); crouch compensation
+vertical, only near-floor, clamped; contact needs height AND low 3D speed
+(lifted foot / fast foot rejected); report structure; anti-skate locks a
+planted foot drifting 0.10 m/s (before 0.10 -> after < 0.02, meets_target,
+root takes the shift, Y untouched, foot held on lock); anti-skate off / M4
+off; two feet planted with conflicting drift -> leg IK called, target met,
+knee bends, bone lengths kept; plant released beyond max_reach_m; knee/elbow
+clamp with bone lengths/descendants preserved; limb flip damped to <= limit;
+torso tilt clamped; config keys match module defaults (no stale keys);
+`export_bvh` applies M4 (report, floor 0, root Y) and the toggle off restores
+raw targets.  `tests/test_gui.py`: settings default/round-trip and
+`m4.enabled` mapping, run on the synthetic clip fills the three M4 quality
+rows, timeline contact marks non-empty, "Ground and feet" checkbox present
+and maps to `ground_and_feet`.  `tests/test_compare_camera_row.py`: M4 compare
+report rows and cells, worker metrics carry `m4`.
+`tests/test_cleanup_smooth.py::test_root_motion_estimate_and_axes` updated:
+with M4 on the exported root Y is the pelvis height above the floor (> 0.5 m)
+and with M4 off it is still 0.  Full suite: **161 passed in 52 s**.
+
+Unverified: accuracy of the ground plane / contact against real ground truth
+(none exists; measured only as consistency: feet on floor, limits respected,
+lock frames speed); behaviour on a clip with real forward walking (see the
+contact-gate limitation above); a jump clip (the crouch compensation pulls the
+body down whenever a foot is within 12 cm of the floor); different
+skeletons/cameras (all numbers above come from the single real clip
+`dance_street.mp4` + the synthetic clip, so the thresholds are provisional by
+the < 3 real clips rule).
+
+## Step 3 — Camera-motion diagnostic (measured on i5-12400)
+
+Goal: decide from the clip itself whether the camera is static or moving,
+so the old "Camera may be moving: apparent body size changes by X%"
+warning can be replaced by "camera is static, the body-size change is the
+subject's own motion" when the background does not move, and kept (with
+measured pan/zoom/roll) when it does.
+
+### Method (`mocap/camera_motion.py`, called from `pipeline.export_bvh`)
+
+- Frames are streamed sequentially with the pipeline's own `iter_frames`
+  (the clip is never held in memory); tracking runs at `camera_motion.work_size`
+  480 px max side (270x480 for the real clip), 2.4 s for 457 frames.
+- The person box is the bounding box of the confident 2D keypoints
+  (`conf_gate` 0.3) of the previous frame, padded by `box_pad` = 0.08 of the
+  box's larger side.  Padding is small on purpose: a dancer's 2D box at
+  480 px tracking size can span nearly the whole frame, and 0.25 padding
+  masked every background pixel (0 background, 0 features).
+- Up to 150 corner features are detected on the background
+  (`goodFeaturesToTrack`, quality 0.003, min distance 5) and tracked frame to
+  frame with Lucas-Kanade (15 px window, 2 pyramid levels), forward-backward
+  checked (0.5 px).  Points inside the person box of the new frame or outside
+  the frame are dropped.
+- Per frame: translation = **median** tracked displacement (robust to the
+  subject's shadow and moving points); scale and roll = least-squares
+  similarity around the centroid of the inlier points, only when the points
+  span at least `min_spread` = 0.15 of the frame (std*2 on both axes).  A
+  frame is skipped when fewer than 12 points remain, the spread is too
+  small, or the increment exceeds 3% of the width / 2% scale / 1 degree.
+- Cumulative pan (px, output resolution), zoom (factor) and roll (deg)
+  relative to frame 0 are stored per frame.
+- Background texture check: median fraction of background pixels with
+  Sobel gradient > 20 (0-255 scale) over the first 10 frames; below
+  `min_texture_frac` 0.05 the result is **inconclusive** (flat synthetic
+  backdrop) and the old warning is left untouched.
+- Decision thresholds (`camera_motion.*` in `config.yaml`), chosen from the
+  measurements below: `camera_moved` when max cumulative pan >= 5% of the
+  frame width, or |zoom - 1| >= 4%, or |roll| >= 1.5 deg.
+
+### Measurements
+
+| clip | background texture | valid frames | pan max | zoom change | roll max | verdict |
+|---|---|---|---|---|---|---|
+| `samples/real/dance_street.mp4` (box masked with its keypoints) | 0.29 | 457/457 | 21 px = 3.9% of width | 0.4% | 0.38 deg | **static** |
+| `dance_street` warped by a known 60 px pan + 8% zoom (same keypoints warped) | 0.40 | 370/380 | 46 px = 8.5% (known 60 px; estimated from output px) | 6.3% (known 7.4%) | 0.72 deg | **moving** |
+| `samples/walk_6s.mp4` (synthetic, textured background) | 0.47 | 180/180 | 0 px | 0.0% | 0.00 deg | static |
+| `samples/synthetic_walk.mp4` (flat background) | 0.03 | — | — | — | — | inconclusive |
+
+Independent check on `dance_street.mp4` (not used by the estimator): matching
+background features between frame 0 and source frames 100/200/300/380 gives
+scale 0.998-1.000 and rotation 0.05-0.08 deg; frame-to-frame mean absolute
+difference is flat (median 4.2, max 6.6, no cuts).  The camera of the real
+clip is static; the 14% (mediapipe) / 20% (rtmpose_lifter) body-size drift is
+the subject's own motion (approaching the camera).
+
+Notes / caveats:
+- Earlier per-frame alternatives were rejected on these measurements:
+  RANSAC similarity per frame on the same points (roll 3.6 deg on the static
+  real clip); anchor-segment direct estimation over 20-40 frames (background
+  changes too fast on the real clip: 101-165 of 457 valid frames, still 5%
+  pan on the static clip); feature tracking alone with 0.25 padding (no
+  background pixels).
+- On `dance_street.mp4` the estimator needs the person box.  Without
+  keypoints the subject's own motion leaks into the "background" flow and
+  the clip is reported as moving (11.7% pan; measured in a test).
+- The estimate is a monocular 2D similarity: it measures image-space pan,
+  zoom and roll, not camera translation in metres.
+- `samples/synthetic_walk.mp4` and other flat synthetic clips are
+  inconclusive; the old warning stays as it was.
+
+### Integration
+
+- `RunResult` has `video` and `camera_motion`; `export_bvh` runs the
+  estimate after the root-motion estimate and calls
+  `apply_camera_warnings`: camera static -> warning replaced by "Camera
+  static (background pan X% of width, zoom Y%): the Z% body-size change over
+  the clip is the subject's own motion, not camera zoom."; camera moving ->
+  "Camera moving: ... root motion is approximate and may be wrong.";
+  inconclusive -> untouched.
+- `pipeline_metrics` (GUI / worker) and `metrics_from_run` (compare) carry
+  `camera_motion`; `mocap compare` report has a "camera motion (background
+  flow)" row; the GUI Quality tab has a "Camera" row showing
+  `camera_summary(...)` (truncated only by the fixed-width column + tooltip).
+- Real-clip run: CLI prints the new warning; compare report:
+  `static (pan 3.9% w, zoom 0.4%, roll 0.38 deg)` for mediapipe and
+  `static (pan 3.9% w, zoom 0.3%, roll 0.29 deg)` for rtmpose_lifter.
+- Screenshot: `docs/screenshots/03_result_quality.png` and
+  `docs/screenshots/19_gui_quality_camera.png` (1366x768, real clip).
+
+### Tests
+
+`tests/test_camera_motion.py` (9): static clip -> static; known pan/zoom
+clip -> moving; flat synthetic background -> inconclusive; disabled/missing
+clip; warning replaced/kept/untouched (categories `camera_static`,
+`camera`); summary strings; real clip (with keypoints) measured static.
+`tests/test_compare_camera_row.py` (3): compare report row for both verdicts,
+worker `pipeline_metrics` carries `camera_motion` + `video`.
+`tests/test_gui.py`: Quality tab "Camera" row is filled after a run
+("inconclusive" on the flat synthetic clip).  Full suite: 145 passed.
+
+Unverified: estimator accuracy where the camera really moves in a real
+recording (only a synthetically warped copy of the real clip and a textured
+synthetic clip were used); a real clip with a moving camera, and long clips
+with slow zoom (threshold 5% width / 4% zoom is provisional).
+
+## Gate A+B — GUI playback speed, timeline-aligned preview proxy, layout (measured on i5-12400)
+
+Problem reported by the user: playback of `samples/real/dance_street.mp4`
+(1080x1920 source, 25 fps, 381 frames -> 457 frames at `video.constant_fps`
+30) ran at ~4 fps, and the layout had splitters on the sides, a horizontal
+scrollbar in the settings panel and a cramped compare view.
+
+### Root cause of the slow playback
+
+`FrameReader.get(i)` with `target_fps` != source fps goes through the resample
+generator `_frames`, which restarts decoding from frame 0 for every random
+access (`get()` re-opens or seeks), and `get()` on backward seeks re-captures
+from 0. Measured before on dance_street: `FrameReader.get()` target_fps 30 =
+median 923 ms/frame (gui-bench "read", 30 sequential indexes), backward seek
+to frame 199 = 792 ms.  The old compare view also created a new offscreen
+`SkeletonView` widget per backend per frame (`show()` + `grab()` +
+`processEvents()`), plus one `FrameReader` per player.
+
+### Fix A — what changed
+
+1. **Timeline-aligned preview source** (`mocap/io/preview_source.py`):
+   a proxy MP4 (mp4v) built once per clip by decoding the source
+   sequentially through `iter_frames` (same resample as the pipeline) and
+   writing the downscaled frames to the temp folder
+   (`%TEMP%/LightMocap/proxy/proxy_<stem>_<hash>.mp4`, keyed by path, size,
+   mtime, max_side, target fps; never in `samples/real`; removed on exit and
+   stale ones > 24 h on close).  Proxy frame i is pipeline/BVH frame i.
+   Option (b) mapping output index -> source index with a persistent capture
+   was measured too: forward 3.1 ms/frame, random seek 31-106 ms, backward
+   scrub 101 ms/frame (too slow for the < 50 ms scrub target).  Proxy
+   measurements on dance_street: build 2.69-2.9 s (457 frames, 8.4 MB), seq
+   read 0.81 ms/frame, random seek 4.7 ms, backward 4-8 ms.  JPEG sequence
+   proxy was also tried: build 2.6 s, random 2-8 ms, seq 5.6 ms/frame, 40 MB
+   -> worse.  H.264 proxy: random seek up to 50 ms (GOP), so mp4v chosen.
+   Also fixed a pre-existing bug in `video_reader._frames`: the resample tail
+   frame (when the last source frame is duplicated) was a black image because
+   the failed read had overwritten the last frame (`last_img` kept now).
+2. **Background frame stream** (`mocap/gui/frames.py`, `FrameStream`): a daemon
+   thread owns one `PreviewSource` per player, decodes on demand with
+   read-ahead in the travel direction, buffer capped at 8 frames
+   (`MAX_BUFFER`), `take(i)` never blocks and returns None until ready; the UI
+   thread never decodes.  `KeypointOverlay` caches the overlay per frame
+   (LRU 8) so it is drawn once.
+3. **Time-based playback** (`_tick_playback`, 10 ms timer): frame =
+   start + elapsed_wall_clock * fps; frames are skipped when behind; loop
+   restart resets the clock; a pending frame is retried each tick while the
+   timer keeps running.  `seek()` is non-blocking (requests from the stream,
+   draws when ready; `wait=True` exists for tests/screenshots).
+4. **Scaling**: `FastTransformation` while playing, `SmoothTransformation`
+   when paused (`_render_video_label(force)` with a cache key so a resize or
+   redundant call does not re-scale); compare panes re-scale from the stored
+   pane image on resize/pause (`_render_compare_now`).
+5. **Compare view**: two large panes (one per backend) in a 2x2 grid
+   (video + 2D overlay on top, 3D skeleton below), one shared video stream for
+   both panes (one decode, two overlays), skeletons painted directly by
+   `SkeletonView` (no offscreen widgets, no per-frame grab); orange highlight
+   border + title drawn by the same painter; `SkeletonView.render_to_image`
+   added for the diagnostics sheet / tests without extra widgets; projection
+   now fits the figure vertically between a title strip and the floor
+   (`_height`), so the head is no longer clipped in wide/portrait panes.
+6. **Codec of the preview MP4s** (`mocap/io/video_writer.py`, `Mp4Writer`):
+   `mocap preview` wrote H.264 **yuv444p** (matplotlib FFMpegWriter default)
+   and `mocap compare --preview` wrote MPEG-4 Part 2 (mp4v) 1182x390; both are
+   now H.264 yuv420p with even dimensions and `+faststart` (`preview.py` adds
+   `-pix_fmt yuv420p -movflags +faststart`; `Mp4Writer` uses ffmpeg/libx264
+   `crf 23 veryfast` because the OpenCV wheel here cannot encode H.264 —
+   `avc1` silently falls back to a missing OpenH264 — and falls back to mp4v
+   when ffmpeg is absent).  Verified with ffprobe:
+   `mocap preview` -> h264, 1000x450, yuv420p; compare preview -> h264,
+   1536x390, yuv420p.
+7. **`mocap gui-bench <clip>`** (`mocap/gui/bench.py`, `mocap.cli`): prints ms
+   per frame for read, overlay, BGR->QImage, scale, 3D paint and total for
+   the single view and the compare view (real GUI classes, offscreen), plus
+   the worker-side proxy read/seek and the proxy open time.
+
+### Gate A numbers (gui-bench, dance_street, 1366x768, 60 frames sampled)
+
+| step (ms/frame) | single before | single after | compare before | compare after |
+| --- | ---: | ---: | ---: | ---: |
+| read | 923.14 | 0.00 (buffered; worker 0.81 seq / 4.73 seek) | 1949.21 | 0.00 (shared stream) |
+| overlay | 915.68 | 0.88 | 1811.88 | 1.65 |
+| ->QImage | 0.66 | 0.66 | 0.98 | 0.63 |
+| scale | 0.50 | 0.53 (1.00 at 1920x1080) | 0.82 | 0.92 |
+| 3D paint | 1.94 | 1.80 | 1.21 | 1.88 |
+| **total** | **1841.92** | **3.88** (target < 25) | **5581.51** | **5.09** (target < 35) |
+
+Smooth (paused) mode: single 4.17, compare 5.51 ms.  At 1920x1080: single
+5.02, compare 5.81 ms.  Note: the before numbers were measured with the
+earlier bench variant (it read frames via `PreviewData.video_frame`), the
+after numbers include the worker-side proxy read separately.
+GUI playback measured in the app loop (offscreen, 1366x768, dance_street):
+single view 29.0 frames shown/s, timeline 29.3 fps (target 30); compare view
+29.7 fps.  Seek 14-15 ms (request -> shown), backward scrub 6.7 ms/frame,
+loop restart last -> 0 = 0.8 ms.  First frame after proxy build: 2.9 s once
+per clip (build), subsequent opens of the same clip 0.05 s.
+The proxy is a lossy mp4v copy for display only (mean abs diff ~3/255 vs the
+pipeline frame); BVH, keypoints and all numbers come from the real pipeline.
+RSS (offscreen): startup 86 MB, single view real clip 214 MB, playing peak
+226 MB; compare view 287 MB, playing peak 322 MB (two BVHs + overlays).
+
+### Fix B — layout (what changed)
+
+- Left settings column (286 px) and right tabs (360 px) are fixed-width
+  widgets in a normal QHBoxLayout; the only splitter is the centre
+  video | 3D splitter (handle width 4).
+- Settings: `QScrollArea` with `ScrollBarAlwaysOff` horizontally (vertical as
+  needed), elided form labels (82 px column), elided combos (`_ElidedComboBox`
+  paints elided text; item list shows the full names), elided output path
+  (`_ElidedLabel`, full text in the tooltip), tooltips with the long
+  descriptions.  "Basic" (backend, lifter provider, smoothness, root motion,
+  output folder) is always visible; "Advanced" (FOV, height, output fps,
+  scale, axis, threads, memory) is a collapsed checkable group.
+- Compare table: `QHeaderView.Stretch` on all sections, no horizontal
+  scrollbar, short row names + tooltips, word wrap, vertical scroll inside
+  the table only (the tab is not inside a scroll area).
+- Compare view: see Fix A item 5; timeline synced, worst-frame highlights
+  (orange border + `[highlight]` label), "Back to single view" button.
+- Quality tab: shorter row names with tooltips, warning/problem lists no
+  horizontal scrollbar (word wrap / elide).
+- Hint: a `QFormLayout` row whose label has an `Ignored` horizontal size
+  policy is misplaced (the field overlaps the label) — labels use Preferred.
+- Tests: `tests/test_gui_layout.py` (11 tests: no visible horizontal
+  scrollbar and no label text not fitting at 1366x768, 1600x900, 1920x1080;
+  fixed columns / single splitter; Basic visible + Advanced collapsed;
+  compare table stretch; compare view two panes + sync + highlight; time-
+  based playback skipping; fast/smooth scale; elided combo; gui-bench target
+  check; gui-bench CLI), `tests/test_preview_source.py` (5 tests: map ==
+  iter_frames timeline, proxy in temp and frame match, persistent reader,
+  bounded non-blocking stream, tail frame regression),
+  `tests/test_preview_codec.py` (4 tests: even dims, Mp4Writer H.264 yuv420p,
+  fallback, preview h264 yuv420p).  Full suite: 133 passed.
+- Screenshots: 36 rendered (1366x768, 1600x900, 1920x1080 x QT_SCALE_FACTOR
+  1.0/1.25/1.5 x startup/opened/result/compare) in `tmp/step3/shots/`;
+  `docs/screenshots/01-11` regenerated with the new layout and
+  `12-18` added (125 % / 150 % / 1600x900 / 1920x1080).  Not verified: real
+  display DPI scaling (offscreen `QT_SCALE_FACTOR` only approximates it) and
+  playback smoothness on a physical display (measured offscreen only).
+- Unverified / limits: proxy build (2.7-2.9 s for 457 frames) is paid once per
+  clip and on the first seek/play, not when opening the clip (frame 0 is read
+  synchronously from the source, ~11 ms); a clip change while a stream is
+  running for the old clip keeps that old proxy until the next run; the
+  compare view memory (322 MB) is above the 300 MB GUI overhead rule only if
+  counted as total process size (overhead over the 86 MB startup is ~236 MB).
+
 ## Step 1 follow-up — where the RTMPose rotation steps come from: knee twist through a straight leg (fitter fix)
 
 - The Step 1 question was to explain RTMPose rotation steps > 50 deg (lifter
