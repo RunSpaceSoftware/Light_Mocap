@@ -1,0 +1,177 @@
+"""2D pose cleanup before 3D (M2): confidence gate, temporal outlier
+rejection, cubic gap fill and One Euro filtering.
+
+Applied in the pipeline to the 2D keypoints (and 3D positions for backends
+that produce them) after all frames are detected, before fitting:
+
+  1. confidence gate: a joint with confidence < `conf_gate` (0.3) is missing.
+  2. temporal outlier rejection: a 2D joint is missing when it jumps more
+     than `max_step_px` (or more than 3x its own median step) from the
+     previous valid position, or when it leaves the frame by a margin.
+  3. gap fill: missing frames are filled by cubic interpolation when the gap
+     is at most `gap_frames` (8) long; longer gaps repeat the nearest valid
+     value (and a warning is reported).  The first/last frames are filled
+     with the nearest valid value.
+  4. One Euro filter (Casiez et al. 2012) per joint and axis with
+     `min_cutoff` / `beta` from the config (default 1.0 / 0.05), applied to
+     2D pixels and to 3D positions (metres) of backends that return them.
+
+The module is pure numpy (scipy only for the cubic spline in gap fill).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+@dataclass
+class CleanupStats:
+    total_frames: int = 0
+    low_conf_joint_frames: int = 0
+    outlier_joint_frames: int = 0
+    filled_joint_frames: int = 0
+    long_gaps: int = 0
+    warnings: list = field(default_factory=list)
+
+
+def one_euro(x: np.ndarray, fps: float, min_cutoff: float = 1.0, beta: float = 0.05,
+             d_cutoff: float = 1.0) -> np.ndarray:
+    """One Euro filter on a (T, ...) array (time along axis 0), per element."""
+    x = np.asarray(x, dtype=np.float64)
+    T = x.shape[0]
+    if T < 2:
+        return x.copy()
+    out = np.empty_like(x)
+    out[0] = x[0]
+    dx = np.zeros(x.shape[1:], dtype=np.float64)
+    te = 1.0 / fps
+
+    def alpha(cutoff):
+        tau = 1.0 / (2.0 * np.pi * np.maximum(cutoff, 1e-9))
+        return 1.0 / (1.0 + tau / te)
+
+    a_d = float(alpha(d_cutoff))
+    for t in range(1, T):
+        d = (x[t] - x[t - 1]) / te
+        dx = a_d * d + (1.0 - a_d) * dx
+        a = alpha(min_cutoff + beta * np.abs(dx))
+        out[t] = a * x[t] + (1.0 - a) * out[t - 1]
+    return out
+
+
+def _cubic_fill(series: np.ndarray, good: np.ndarray, max_gap: int) -> tuple[np.ndarray, int]:
+    """Fill missing rows of (T, D) series: cubic spline when the gap is
+    <= max_gap frames, nearest value otherwise.  Returns (filled, n_long)."""
+    from scipy.interpolate import CubicSpline
+
+    out = series.copy()
+    T = len(series)
+    idx = np.nonzero(good)[0]
+    if len(idx) == 0:
+        return out, 0
+    if len(idx) < 2:
+        out[:] = series[idx[0]]
+        return out, 0
+    bad = ~good
+    # runs of missing frames
+    t = 0
+    n_long = 0
+    while t < T:
+        if not bad[t]:
+            t += 1
+            continue
+        start = t
+        while t < T and bad[t]:
+            t += 1
+        end = t - 1
+        gap = end - start + 1
+        # edge gaps: hold the nearest valid value
+        if start == 0 or end == T - 1:
+            if start == 0:
+                out[start:end + 1] = series[idx[0]]
+            else:
+                out[start:end + 1] = series[idx[-1]]
+            continue
+        if gap <= max_gap:
+            # cubic spline over a local window around the gap
+            lo = max(0, start - 4)
+            hi = min(T - 1, end + 4)
+            sel = idx[(idx >= lo) & (idx <= hi)]
+            if len(sel) >= 3:
+                cs = CubicSpline(sel.astype(float), series[sel], axis=0, bc_type="natural")
+                out[start:end + 1] = cs(np.arange(start, end + 1, dtype=float))
+            else:
+                out[start:end + 1] = np.linspace(series[sel[0]], series[sel[-1]], gap + 2)[1:-1]
+        else:
+            n_long += 1
+            out[start:end + 1] = series[idx[idx < start][-1]] if start > 0 else series[idx[0]]
+    return out, n_long
+
+
+def cleanup_series(keypoints: np.ndarray, confidence: np.ndarray, fps: float,
+                   conf_gate: float = 0.3, gap_frames: int = 8,
+                   min_cutoff: float = 1.0, beta: float = 0.05,
+                   max_step_px: float | None = None) -> tuple[np.ndarray, np.ndarray, CleanupStats]:
+    """2D keypoints (T, J, 2) pixels + confidence (T, J) -> cleaned (T, J, 2),
+    cleaned confidence, stats.  `max_step_px` is the outlier threshold for
+    per-frame 2D jumps; None = 3x the joint's median step (min 20 px)."""
+    kp = np.asarray(keypoints, dtype=np.float64)
+    conf = np.asarray(confidence, dtype=np.float64)
+    T, J = conf.shape
+    stats = CleanupStats(total_frames=T)
+    good = conf >= conf_gate
+    stats.low_conf_joint_frames = int((~good).sum())
+    # temporal outliers on the visible joints (2D step between valid frames)
+    outlier = np.zeros_like(good)
+    for j in range(J):
+        g = good[:, j]
+        idx = np.nonzero(g)[0]
+        if len(idx) < 2:
+            continue
+        steps = np.linalg.norm(np.diff(kp[idx, j], axis=0), axis=1)
+        med = float(np.median(steps))
+        thr = max(20.0, 3.0 * med) if max_step_px is None else float(max_step_px)
+        for k in range(1, len(idx)):
+            if steps[k - 1] > thr:
+                outlier[idx[k], j] = True
+    # a glitch can also be a single frame that jumps away and straight back
+    # (A, B, A): the second step back to A is also > thr, so both B and the
+    # return frame A get flagged above; if the return frame is a genuine
+    # position the flag only removes one good sample, the fill restores it
+    # via the cubic spline.  One more pattern: a frame that belongs to a
+    # short mirrored segment (left/right swap) produces a large step for ALL
+    # joints on both sides of the segment; the step threshold already catches
+    # each joint, so no extra pass is needed.
+    stats.outlier_joint_frames = int(outlier.sum())
+    good = good & ~outlier
+    out = kp.copy()
+    n_long = 0
+    for j in range(J):
+        out[:, j], nl = _cubic_fill(kp[:, j], good[:, j], gap_frames)
+        n_long += nl
+    stats.long_gaps = n_long
+    stats.filled_joint_frames = int((~good).sum())
+    out = one_euro(out, fps, min_cutoff=min_cutoff, beta=beta)
+    clean_conf = np.where(good, np.maximum(conf, conf_gate), 0.0)
+    return out, clean_conf, stats
+
+
+def cleanup_positions(pos: np.ndarray, valid_joint: np.ndarray, fps: float,
+                      gap_frames: int = 8, min_cutoff: float = 1.0,
+                      beta: float = 0.05) -> tuple[np.ndarray, CleanupStats]:
+    """3D positions (T, J, 3) cleanup: gap fill + One Euro, guided by the
+    per-joint validity mask from the 2D cleanup."""
+    pos = np.asarray(pos, dtype=np.float64)
+    T, J = pos.shape[:2]
+    stats = CleanupStats(total_frames=T)
+    out = pos.copy()
+    for j in range(J):
+        g = valid_joint[:, j].copy()
+        if not g.any():
+            g[:] = True
+        out[:, j], nl = _cubic_fill(pos[:, j], g, gap_frames)
+        stats.long_gaps += nl
+        stats.filled_joint_frames += int((~g).sum())
+    out = one_euro(out, fps, min_cutoff=min_cutoff, beta=beta)
+    return out, stats

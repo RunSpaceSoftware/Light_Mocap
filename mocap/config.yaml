@@ -1,0 +1,243 @@
+# Single config for all stages. Relative paths resolve against the project root
+# (two levels above this file, or the package dir when installed).
+project_root: ".."
+
+video:
+  max_side: 960            # long side after downscale, for detection + pose
+  queue_size: 8            # bounded frame queue (hard rule: max 8 frames in flight)
+  constant_fps: 30         # VFR clips are resampled to this rate; null = keep source
+
+pose2d:
+  backend: mediapipe       # mediapipe | rtmpose (RTMPose + temporal lifter, see pose2d.lifter)
+  rtmpose:
+    model: models/rtmpose_m_halpe26.onnx
+    model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605.zip
+    model_fallback: models/rtmpose_s_halpe26.onnx
+    model_fallback_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7-halpe26_700e-256x192-7f134165_20230605.zip
+    det_model: models/yolox_tiny.onnx
+    det_model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip
+    model_input_size: [192, 256]      # (width, height), rtmlib convention
+    fallback_input_size: [192, 256]
+    det_input_size: [416, 416]
+    det_every: 10            # run the detector every N frames + on tracking loss
+    keypoint_thr: 0.3
+    fallback_fps_below: 20   # use RTMPose-s when measured pose FPS is below this
+    fov_deg: 60              # pinhole FOV for the 2D->3D lift (RTMPose gives 2D only)
+    body_height_m: 1.6       # assumed real body height (1.7 m conservative for the synthetic clip)
+  # M3 temporal 3D lifter for the RTMPose path (2D-only backend).  Replaces
+  # the pinhole lift when enabled.  Runs through onnxruntime / OpenVINO
+  # runtime only (the ONNX graphs are shipped in models/; there is no PyTorch
+  # dependency).
+  # Weights are trained on Human3.6M -> RESEARCH ONLY (see MODELS.md).
+  lifter:
+    enabled: true
+    kind: motionbert_lite      # motionbert_lite | videopose3d | pinhole
+    provider: auto             # auto (benchmark once, cached) | openvino_gpu | openvino_cpu | cpu
+    window: 243                # frames per window (81..243); 50% overlap
+    stride: 121
+    model: models/motionbert_lite_h36m.onnx
+    model_url: https://huggingface.co/walterzhu/MotionBERT/resolve/main/checkpoint/pose3d/FT_MB_lite_MB_ft_h36m_global_lite/best_epoch.bin
+    model_ckpt: scripts/dev/models/mb_lite_h36m.bin
+    videopose3d_model: models/videopose3d_h36m.onnx
+    videopose3d_model_url: https://dl.fbaipublicfiles.com/video-pose-3d/pretrained_h36m_cpn.bin
+    videopose3d_ckpt: scripts/dev/models/vp3d_h36m_cpn.bin
+    research_only: true        # Human3.6M weights: warning shown in the GUI About box
+  mediapipe:
+    # full: ~10 ms/frame at 540x694 vs lite ~8 ms; 2D differs by ~12 px mean,
+    # so accuracy wins over the ~25% speed cost. Swap to lite if CPU-bound.
+    model: models/pose_landmarker_full.task
+    model_url: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
+    # Alternatives (download by setting model + model_url and re-running the script):
+    #   lite:  https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+    #   heavy: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task
+    min_detection_confidence: 0.5
+    min_presence_confidence: 0.5
+    min_tracking_confidence: 0.5
+    use_world_landmarks: true   # true: MediaPipe world landmarks are the 3D source
+    min_visibility: 0.5          # below this a landmark is treated as missing
+
+# M2 2D cleanup (applied to every backend, before the 3D lift / fit).
+cleanup:
+  enabled: true
+  conf_gate: 0.3          # a joint below this confidence is treated as missing
+  gap_frames: 8           # cubic gap fill for missing runs up to this many frames
+  min_cutoff: 1.0         # One Euro filter: minimum cutoff (Hz)
+  beta: 0.05              # One Euro filter: speed coefficient
+
+# Unified output skeleton (24 joints, hand-defined; no SMPL) and how each
+# backend maps to it. Order matters: every joint must come after its parent.
+# world_axes: camera-space axes remapped to world axes (x right, y up, z
+# towards the camera) before retargeting.
+skeleton:
+  name: humanoid24
+  root: pelvis
+  channels: ZXY                 # Euler order written to BVH (and used everywhere)
+  # MediaPipe camera-space axes (x right, y down, z ...) -> BVH world axes
+  # (x right, y up, z ...).  Flipping Y makes the figure upright.  The sign
+  # of z is ambiguous in single-view data: MediaPipe's "world" z came out with
+  # the body horizontal (head behind the pelvis by 0.6 m), so Z is flipped
+  # too and the result is a y-up scene; the 2D preview showed the projection
+  # as mirrored before the flip.  Verified on samples/synthetic_walk.mp4.
+  world_axes: [0, -1, -2]
+  joints: [pelvis, r_hip, r_knee, r_ankle, r_heel, r_toe, l_hip, l_knee, l_ankle, l_heel, l_toe,
+           spine, thorax, neck, head, l_shoulder, l_elbow, l_wrist, r_shoulder, r_elbow, r_wrist,
+           hand_l, hand_r, head_top]
+  parents:
+    pelvis: -1
+    l_hip: pelvis
+    l_knee: l_hip
+    l_ankle: l_knee
+    l_heel: l_ankle
+    l_toe: l_ankle
+    r_hip: pelvis
+    r_knee: r_hip
+    r_ankle: r_knee
+    r_heel: r_ankle
+    r_toe: r_ankle
+    spine: pelvis
+    thorax: spine
+    neck: thorax
+    head: neck
+    head_top: head
+    l_shoulder: thorax
+    l_elbow: l_shoulder
+    l_wrist: l_elbow
+    hand_l: l_wrist
+    r_shoulder: thorax
+    r_elbow: r_shoulder
+    r_wrist: r_elbow
+    hand_r: r_wrist
+  # Derived joints are computed from source landmarks (see pose2d mapping).
+  # Hand points are not estimated yet (M7); they are left weak in fitting.
+  weak_joints: [hand_l, hand_r, head_top]
+  mediapipe_map:
+    pelvis: [23, 24]        # midpoint(hips)
+    r_hip: 24
+    r_knee: 26
+    r_ankle: 28
+    r_heel: 30
+    r_toe: 32
+    l_hip: 23
+    l_knee: 25
+    l_ankle: 27
+    l_heel: 29
+    l_toe: 31
+    spine: [23, 24, 11, 12] # midpoint(hips) + 0.25 * (midpoint(shoulders) - midpoint(hips))
+    thorax: [11, 12]        # midpoint(shoulders)
+    neck: [11, 12, 23, 24]  # mid(shoulders) + 0.25 * (mid(shoulders) - mid(hips))
+    head: [2, 5]            # midpoint(ears)
+    head_top: [1]           # landmark 1 ("right eye"); weak, not used for fitting
+    l_shoulder: 11
+    l_elbow: 13
+    l_wrist: 15
+    r_shoulder: 12
+    r_elbow: 14
+    r_wrist: 16
+  # Halpe-26 (RTMPose body with feet) -> unified joints.  Values: a Halpe
+  # index, [a, b] midpoint, [a, b, t] = a + t*(b-a), or [a, b, c, d, t] =
+  # mid(a,b) + t*(mid(c,d) - mid(a,b)).
+  rtmpose_map:
+    pelvis: 19                 # Halpe "hip" = mid(hips)
+    r_hip: 12
+    r_knee: 14
+    r_ankle: 16
+    r_heel: 22
+    r_toe: 20                  # right big toe
+    l_hip: 11
+    l_knee: 13
+    l_ankle: 15
+    l_heel: 25
+    l_toe: 24                  # left big toe
+    spine: [11, 12, 5, 6, 0.25]
+    thorax: [5, 6]             # midpoint of shoulders
+    neck: [5, 6, 11, 12, 0.25]
+    head: [3, 4]               # midpoint of ears
+    head_top: 17
+    l_shoulder: 5
+    l_elbow: 7
+    l_wrist: 9
+    r_shoulder: 6
+    r_elbow: 8
+    r_wrist: 10
+    # Halpe-26 has no hand landmarks: derive a short hand from the wrist +
+    # forearm direction (0.25 x forearm length) so hand bones are not huge
+    # and noisy.  Rule [a, b, t] = a + t * (b - a): wrist + 0.25*(wrist - elbow).
+    hand_l: [9, 7, 0.25]
+    hand_r: [10, 8, 0.25]
+
+# Stage 7 fitting + BVH numbers.
+skeleton_fit:
+  rest: median               # median over the clip (default) | frame0
+  unit: m                    # metres; BVH scale in output.scale
+  # Correction 2a: per-frame bone-length outliers.  A bone more than
+  # max_rel_dev (25%) away from its clip median marks its child joint missing
+  # for that frame; the position is filled linearly from neighbouring frames.
+  cleanup:
+    enabled: true
+    max_rel_dev: 0.25
+    # A relative bone-length outlier that exceeds this rotation step can
+    # only be wrong: the child joint is ignored for its twist/branch
+    # reference on that frame (it is never used for the bone direction; the
+    # tree is fitted parent-first, a child's position only sways its parent's
+    # roll).  Part of the same rotation-step budget as smooth.max_step_deg.
+    rotation_max_step_deg: 40
+  # Twist-reference degeneracy (knees, elbows): the bend-plane normal is the
+  # roll reference of a limb; it shrinks to noise when the limb is nearly
+  # straight (measured on dance_street: RTMPose knee sin(bend) 0.01-0.05 for
+  # ~120 frames, roll swinging -2 -> -175 -> +172 deg over 12 frames, local
+  # rotation step 41 deg/frame while the 3D joint moved ~2 deg/frame).  Below
+  # `twist_plane_lo` (perpendicular component of the measured reference / its
+  # rest length) the roll is carried from the previous frame; above `hi` the
+  # measured bend plane is used alone; in between linearly blended.
+  twist_plane_lo: 0.1
+  twist_plane_hi: 0.4
+  # Correction 2b: rotation smoothing in QUATERNION space (never Euler),
+  # applied to the WORLD rotations then converted back to local.  savgol
+  # (window 5, poly 2) keeps the MediaPipe fit at 1.29 cm (vs 1.28 without)
+  # and removes all >60 deg steps on the synthetic clip; a hard per-frame
+  # step cap (max_step_deg 59) guarantees no channel turns >60 deg in one
+  # frame.  One Euro (min_cutoff 1.0, beta 0.0) is available but cost 2.6 cm
+  # on MediaPipe and 13 cm on RTMPose on the synthetic clip.
+  # Window 5 (0.17 s at the 30 fps analysis rate; all inputs are resampled to
+  # video.constant_fps) instead of 7: on dance_street.mp4 the RTMPose +
+  # MotionBERT-Lite 3D still has ~15-40 deg raw rotation steps on elbows,
+  # wrists, knees and ankles (the lifter is jittery on fast dance moves); a
+  # 7-frame window leaves 8 frames >50 deg, 5 leaves 0 (max 41.3 deg) and
+  # costs +0.02 cm fit error.  MediaPipe is unchanged (23.5 deg max).
+  smooth:
+    type: savgol             # savgol | savgol+despike | one_euro | none
+    window: 5
+    polyorder: 2
+    max_step_deg: 59         # hard cap on local rotation step per frame
+    # Euler continuity: per joint and frame the equivalent Euler triple
+    # closest to the previous frame is written (primary and gimbal-lock
+    # mirror solution, +-2*pi per channel), so a true rotation step within
+    # the budget below cannot make a channel jump.  One limit for the whole
+    # step, split into a rotation-step budget and a channel budget:
+    rotation_limit_deg: 60   # max per-frame local rotation step (all budgets)
+    # rotation budget = max_step_deg (59) when smoothing is on, else
+    # cleanup.rotation_max_step_deg (40) with cleanup, else default_step_deg
+    # (30, half the limit); the channel budget is the remainder (1 / 20 / 30).
+    # one_euro options: min_cutoff: 1.0, beta: 0.0, d_cutoff: 1.0
+
+# Correction 3: cheap root motion estimate (approximate!).  Root X/Z come
+# from the 2D hip position and the apparent body scale under a pinhole camera
+# with the configured horizontal FOV; the result is smoothed heavily.
+root_motion:
+  mode: approx               # approx | off
+  fov_deg: 60                # horizontal field of view of the camera
+  body_height_m: 1.7         # assumed real body height, fixes the absolute scale
+  smooth_min_cutoff: 0.4     # Hz; heavy smoothing of the root path
+  smooth_beta: 0.01
+  camera_motion_warn: 0.12   # warn when the apparent body size drifts more than this fraction
+
+output:
+  fps: 30
+  scale: 1.0               # metres -> unit conversion applied on export
+  root_motion: true        # write the root path (approx estimate) in Xposition/Yposition/Zposition
+  keyframes: true          # write keyframes at cuts (linear interpolation = source 3D)
+
+bench:
+  threads: 4               # intra-op threads ("use all cores" = 0)
+  warmup_frames: 2
+  memory_limit_mb: 3500    # memory guard; process stops cleanly above this

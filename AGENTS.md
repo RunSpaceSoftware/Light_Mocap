@@ -1,0 +1,116 @@
+# AGENTS.md
+
+Standing instructions for any coding agent working on Light Mocap. Read this fully at the start of every session. If a task prompt conflicts with a HARD RULE below, stop and ask the user instead of breaking the rule.
+
+## 1. What this project is
+
+An offline desktop tool that turns a pre-recorded single-camera video of one person into a full-body 3D skeleton animation (BVH first, later glTF/FBX). Accuracy and stability matter more than speed. "Fast but not instant" is fine: 1 to 3x the clip duration.
+
+Pipeline: streaming video decode -> person detection/tracking -> 2D pose (MediaPipe or RTMPose) -> 2D cleanup -> 3D (MediaPipe native 3D, or RTMPose + temporal lifter) -> bone-length cleanup -> rotation fit (IK) -> smoothing -> root motion -> BVH export -> preview. A PySide6 GUI wraps the same pipeline as the CLI.
+
+## 2. Target machine (the user's PC)
+
+- Intel Core i5-12400 (6 cores / 12 threads, no E-cores), Intel UHD 730 iGPU, 16 GB RAM, Windows 10/11.
+- Treat the iGPU as an optional accelerator. Always keep a working CPU fallback.
+- Commands in docs and scripts must work in Windows PowerShell. Keep code cross-platform where it costs nothing.
+
+## 3. HARD RULES (never break these)
+
+1. **No PyTorch, CUDA, or TensorFlow anywhere in the project tree or at runtime.** Runtime inference uses ONNX Runtime and the OpenVINO runtime only. Do not create dev venvs, clone training repos, or store checkpoints inside the project. If a model must be converted, say so, give the user the steps to do it outside the project, and ask first.
+2. **Everything runs offline** after a one-time, explicit model download (`scripts/download_models.py`). No network calls or telemetry at runtime, including in the GUI.
+3. **Memory:** peak RAM under 4 GB, no single stage over 1.5 GB, GUI overhead under 300 MB. Never load a whole video into memory. Process in bounded chunks with a bounded queue. Honour the memory guard.
+4. **Never crash the machine.** Degrade gracefully (smaller input, fewer threads, CPU fallback) and report clear errors. The GUI runs the pipeline in a separate worker process so failures cannot freeze or kill the UI.
+5. **Do not add a dependency** that needs a GPU, CUDA, or internet at runtime without asking the user first. Tell the user the license and the size of any new dependency or model.
+6. **No SMPL / SMPL-X.** The skeleton is hand-defined (see `mocap/skeleton/definition.py`).
+7. **Do not claim accuracy you have not measured.** See section 7.
+
+## 4. Repository map
+
+```
+mocap/
+  cli.py, config.py, config.yaml      # CLI entry and all tunable settings
+  pipeline.py                         # the single pipeline; CLI and GUI both call it
+  io/video_reader.py                  # streaming decode, rotation metadata, fps resample
+  pose2d/                             # mediapipe_backend.py, rtmpose_backend.py (same interface)
+  cleanup.py                          # 2D gating, outlier rejection, gap fill, One Euro
+  skeleton/                           # definition, lifting, lifter (temporal 3D), cleanup,
+                                      # fit (IK), rotations, smoothing
+  rootmotion.py                       # approximate root path from 2D hip + body scale
+  export/bvh.py                       # BVH writer (ZXY channels)
+  runtime/                            # providers, ov_session (OpenVINO), memory guard, queue
+  compare.py, preview.py              # mocap compare / preview
+  gui/                                # PySide6 app (app, main_window, preview, worker, settings)
+scripts/                              # download_models.py, build_gui_windows.ps1, helpers
+models/                               # ONNX files, not committed
+samples/real/                         # the user's real clips (drop clips here)
+samples/                              # synthetic and speed-only samples
+tests/                                # pytest suite
+docs/DECISIONS.md, docs/USER_GUIDE.md, MODELS.md, README.md
+```
+
+## 5. Commands
+
+Run these before reporting results. Use the exact names present in the repo; see README for the full list.
+
+```powershell
+python -m pytest -q                              # full suite (must pass before every report)
+mocap bench samples/real/<clip>.mp4              # per-stage timing and peak RAM
+mocap compare samples/real/<clip>.mp4 -o compare_report.md
+python -m mocap.cli preview <clip> -o out.mp4 --bvh <file>.bvh
+python -m mocap.gui                              # launch the GUI
+$env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/test_gui.py -q   # GUI tests
+python scripts/download_models.py --only <name>  # one-time model download
+```
+
+## 6. Conventions (what the code already does; keep it consistent)
+
+- **World axes:** Y-up, front-facing. The axis conversion happens once in the pipeline (`skeleton.world_axes`). Do not convert again elsewhere.
+- **Skeleton:** 24 joints, pelvis is the root, rest pose uses median bone lengths over the clip (no stretching).
+- **BVH:** channel order ZXY, declared in config and repeated in every JOINT line. Offsets are parent-relative. One motion row per source frame. FK convention is shared by the fitter, writer, reader and preview; do not fork it.
+- **Rotations:** filter in quaternion or world-rotation space, never on Euler angles. Euler output must be continuous frame to frame (unwrap and pick the nearest equivalent triple).
+- **Interfaces:** each stage is a small module (arrays in, arrays out). Backends are swappable behind a shared base class.
+- **Config:** every threshold lives in `mocap/config.yaml`. No magic numbers in code. GUI settings map to config keys.
+- **GUI:** calls the same pipeline functions as the CLI. No duplicated logic. Software rendering only (no OpenGL requirement).
+- **Style:** type hints, short functions, docstrings that say what the units and coordinate frames are (metres, degrees, pixels).
+- **OpenVINO:** the project uses the OpenVINO Python runtime directly (`runtime/ov_session.py`). `onnxruntime-openvino` was tried and fails to load on the user's machine, so do not switch back without testing.
+
+## 7. Honesty and reporting rules
+
+- Keep **fit fidelity** (FK round-trip error vs the detector's own output) separate from **accuracy** (agreement with ground truth). Never rank backends by fit fidelity alone.
+- Label any result from synthetic or cartoon clips as **synthetic only**. Label any decision based on fewer than 3 real clips as **provisional**.
+- Judge quality from rendered previews of the worst frames as well as metrics. Always show the worst frames, not just averages.
+- If something is bad, broken, or you are unsure, say so plainly and propose a fix. Do not hide failures, skip tests, or loosen a threshold to make a test pass. If you change a threshold, say why.
+- State what you could not verify (for example, "Blender is not installed here, so the import is unchecked").
+- Never delete the user's files in `samples/real/`. Leave job and temp files out of that folder.
+
+## 8. Workflow for every task
+
+1. Read this file, README, and the top of `docs/DECISIONS.md` first.
+2. Work in the milestone order the user gives. Show a working result at each gate before moving on.
+3. Measure before optimising: record time and RAM per stage.
+4. Add or update tests for every change. A regression found once must get a test.
+5. Run the full test suite. Report the pass count.
+6. Update `docs/DECISIONS.md` (newest entry first, with measured numbers), `README.md` (status and known limits), and `MODELS.md` (source, license, restrictions) in the same change.
+7. End each report with: what changed, what was measured, what is still unverified, and what you need from the user.
+
+## 9. Licensing
+
+Check the license of every model and dependency before adding it and record it in `MODELS.md`. The current temporal lifter weights (MotionBERT-Lite, VideoPose3D) were trained on Human3.6M and are **research-only**. Keep the warning visible in config, `mocap/licenses.py`, and the GUI About box. Do not describe the app as commercially usable until this is resolved.
+
+## 10. Roadmap and status
+
+Done: streaming pipeline, MediaPipe and RTMPose backends, 2D cleanup, BVH with real rotations, approximate root motion, temporal lifter (MotionBERT-Lite, VideoPose3D), `mocap compare`, GUI with preview, batch queue and diagnostics export.
+
+Next:
+- Decide the default backend from previews on several real clips (currently provisional).
+- BVH Euler continuity.
+- Camera-motion diagnostic (separate real camera movement from subject movement).
+- M4: foot contact, ground plane, anti-skate, joint limits.
+- M5: retarget maps (Mixamo, Rigify, Unity Humanoid, Unreal), glTF and FBX export.
+- Packaging: Windows one-folder PyInstaller build.
+
+Optional later: hands, multi-person selection, Blender add-on.
+
+## 11. When in doubt
+
+Ask the user. A short question is cheaper than a wrong week of work.

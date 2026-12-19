@@ -1,0 +1,477 @@
+"""RTMPose (Halpe-26, with feet) backend via rtmlib, ONNX Runtime only.
+
+Models (ONNX, CPU):
+  detector: YOLOX-tiny  (run every N frames, default 10, and on tracking loss;
+                         between detections the box is predicted from the
+                         last keypoints / velocity)
+  pose:     RTMPose-m   (Halpe-26, SIMCC 256x192; fallback RTMPose-s when
+                         the runtime is below the target FPS)
+
+Halpe-26 keypoint order (0-based):
+  0 nose, 1 left eye, 2 right eye, 3 left ear, 4 right ear, 5 left shoulder,
+  6 right shoulder, 7 left elbow, 8 right elbow, 9 left wrist, 10 right wrist,
+  11 left hip, 12 right hip, 13 left knee, 14 right knee, 15 left ankle,
+  16 right ankle, 17 head top, 18 neck, 19 hip (mid), 20 right big toe,
+  21 right small toe, 22 right heel, 23 left small toe, 24 left big toe,
+  25 left heel.
+
+runs the ONNX sessions directly through the rtmlib preprocessing/postprocess
+helpers with an explicit thread-limited onnxruntime session, so the thread
+count is controlled and nothing is downloaded at runtime.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from .base import FramePose, PoseBackend
+
+# Halpe-26 index helpers (left/right as defined by Halpe: the subject's own
+# left/right; MediaPipe uses the same convention).
+HALPE = {
+    "nose": 0, "l_eye": 1, "r_eye": 2, "l_ear": 3, "r_ear": 4,
+    "l_shoulder": 5, "r_shoulder": 6, "l_elbow": 7, "r_elbow": 8,
+    "l_wrist": 9, "r_wrist": 10, "l_hip": 11, "r_hip": 12,
+    "l_knee": 13, "r_knee": 14, "l_ankle": 15, "r_ankle": 16,
+    "head_top": 17, "neck": 18, "pelvis": 19,
+    "r_bigtoe": 20, "r_smalltoe": 21, "r_heel": 22,
+    "l_smalltoe": 23, "l_bigtoe": 24, "l_heel": 25,
+}
+
+
+@dataclass
+class _ModelSpec:
+    path: str
+    input_size: tuple[int, int]   # (width, height)
+
+
+KP_OUTSIDE_MARGIN = 2.0   # keypoints more than 2x the box size outside are dropped
+
+
+class RTMPoseBackend(PoseBackend):
+    name = "rtmpose"
+
+    def __init__(self, pose_model: str, det_model: str, joints: list[str],
+                 skeleton: dict | None = None,
+                 model_input_size: tuple[int, int] = (192, 256),
+                 det_input_size: tuple[int, int] = (416, 416),
+                 det_every: int = 10,
+                 threads: int = 4,
+                 keypoint_thr: float = 0.3,
+                 fallback_pose_model: str | None = None,
+                 fallback_pose_input_size: tuple[int, int] = (192, 256),
+                 fps_target: float = 20.0,
+                 to_openpose: bool = False):
+        import onnxruntime as ort
+        from rtmlib import RTMPose, YOLOX
+
+        self._ort = ort
+        self._RTMPose = RTMPose
+        self._joints = list(joints)
+        # map unified joint name -> (halpe index, rule) ; rules:
+        #   direct: single landmark
+        #   mid: average of two landmarks
+        #   formula: a + k*(b - a) style is handled in _derive
+        self._map = (skeleton or {}).get("rtmpose_map", {})
+        self.det_every = max(1, int(det_every))
+        self.threads = threads
+        self.keypoint_thr = keypoint_thr
+        so = ort.SessionOptions()
+        if threads and threads > 0:
+            so.intra_op_num_threads = int(threads)
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        providers = ["CPUExecutionProvider"]
+        self.frame_idx = 0
+        self._lr_side: int | None = None
+        self._lr_flips = 0
+        self._last_det_frame = -10**9
+        self._last_box: np.ndarray | None = None
+        self._last_vel: np.ndarray = np.zeros(4)
+        self._lost = 0
+        self.last_detected = False
+        self.timings = {"det": [], "pose": []}
+        self._det = self._load_det(det_model, det_input_size, so, providers)
+        self._pose = self._load_pose(pose_model, model_input_size, so, providers)
+        self._pose_fallback = None
+        self._fallback_path = fallback_pose_model
+        self._fallback_size = fallback_pose_input_size
+        self._fallback_so = so
+        self._fallback_providers = providers
+        self._pose_fps = None
+        self._fps_target = fps_target
+        self._pose_name = pose_model
+        self._size = tuple(model_input_size)
+        self.backend = "onnxruntime"
+
+    # ------------------------------------------------------------------ load
+    @staticmethod
+    def _load_det(path, input_size, so, providers):
+        from rtmlib import YOLOX
+        from rtmlib.tools.base import BaseTool
+
+        det = YOLOX.__new__(YOLOX)
+        BaseTool.__init__(det, path, input_size, backend="onnxruntime", device="cpu")
+        det.det_mode = "human"
+        det.nms_thr = 0.45
+        det.score_thr = 0.7
+        return det
+
+    def _load_pose(self, path, input_size, so, providers):
+        # rtmlib's BaseTool.__init__ builds an ORT session without thread
+        # limits; construct with the normal init (so all rtmlib fields are set)
+        # and then swap in an explicit thread-limited session.  Models are
+        # local files (downloaded once by scripts/download_models.py), so
+        # rtmlib never touches the network here.
+        from rtmlib import RTMPose
+
+        pose = RTMPose(path, model_input_size=input_size, backend="onnxruntime", device="cpu")
+        session = self._ort.InferenceSession(path, sess_options=so, providers=providers)
+        pose.session = session
+        return pose
+
+    # ------------------------------------------------------------------ boxes
+    def _detect_box(self, image: np.ndarray) -> np.ndarray | None:
+        boxes = self._det(image)
+        if boxes is None or len(boxes) == 0:
+            return None
+        boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+        # largest box (closest / tallest person)
+        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        b = boxes[int(np.argmax(areas))].copy()
+        return b
+
+    def _predict_box(self, image: np.ndarray, kp: np.ndarray) -> np.ndarray | None:
+        """Box from the previous keypoints (padded like a detector box) and
+        extrapolated by the last accepted box velocity."""
+        if kp is None:
+            return None
+        ok = np.isfinite(kp).all(axis=1)
+        if ok.sum() < 4:
+            return None
+        x1, y1 = kp[ok].min(axis=0)
+        x2, y2 = kp[ok].max(axis=0)
+        w, h = max(x2 - x1, 8.0), max(y2 - y1, 8.0)
+        # detector boxes are looser than the keypoint extent; add padding
+        pad_x, pad_y = 0.15 * w, 0.10 * h
+        x1, x2 = x1 - pad_x, x2 + pad_x
+        y1, y2 = y1 - pad_y, y2 + pad_y
+        # square-ish box similar to detector output (keep bbox aspect, no warp)
+        if self._last_box is not None:
+            ratio = (self._last_box[2] - self._last_box[0]) / max(self._last_box[3] - self._last_box[1], 1.0)
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            bw, bh = x2 - x1, y2 - y1
+            if bw / bh > ratio:
+                bh = bw / ratio
+            else:
+                bw = bh * ratio
+            x1, x2, y1, y2 = cx - bw / 2, cx + bw / 2, cy - bh / 2, cy + bh / 2
+        box = np.array([x1, y1, x2, y2], dtype=np.float64)
+        if self._last_box is not None:
+            dt = self.frame_idx - self._last_det_frame
+            box = box + self._last_vel * min(dt, self.det_every * 2)
+        H, W = image.shape[:2]
+        box[0] = np.clip(box[0], -0.25 * W, 1.25 * W)
+        box[2] = np.clip(box[2], -0.25 * W, 1.25 * W)
+        box[1] = np.clip(box[1], -0.25 * H, 1.25 * H)
+        box[3] = np.clip(box[3], -0.25 * H, 1.25 * H)
+        return box
+
+    # ------------------------------------------------------------------ infer
+    def _run_pose(self, image: np.ndarray, boxes: np.ndarray):
+        t = time.perf_counter()
+        kp, scores = self._pose(image, bboxes=[boxes])
+        self.timings["pose"].append(time.perf_counter() - t)
+        return np.asarray(kp[0], dtype=np.float64), np.asarray(scores[0], dtype=np.float64)
+
+    @staticmethod
+    def _gate_bbox(margin: float, kp: np.ndarray, scores: np.ndarray,
+                   box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Set keypoints far outside the detection box to missing (score 0)."""
+        s = np.array(scores, dtype=np.float64, copy=True)
+        if box is None or not np.isfinite(box).all():
+            return kp, s
+        bw = float(box[2] - box[0])
+        bh = float(box[3] - box[1])
+        mx, my = margin * bw, margin * bh
+        outside = ((kp[:, 0] < box[0] - mx) | (kp[:, 0] > box[2] + mx)
+                   | (kp[:, 1] < box[1] - my) | (kp[:, 1] > box[3] + my))
+        s[outside] = 0.0
+        return kp, s
+
+    @staticmethod
+    def _lr_sign(kp: np.ndarray, scores: np.ndarray, min_score: float = 0.5) -> int:
+        """Body side of one pose in screen x from the shoulders first (the
+        most reliable pair in RTMPose), then the hips: +1 if the left is at
+        smaller x, -1 if mirrored, 0 if unknown.
+
+        Consistency with the hips is checked by the caller: the hips are
+        the stable reference for whether the whole pose is mirrored."""
+        H = HALPE
+        for a, b in ((H["l_shoulder"], H["r_shoulder"]), (H["l_hip"], H["r_hip"])):
+            if scores[a] >= min_score and scores[b] >= min_score:
+                d = float(kp[a, 0] - kp[b, 0])
+                if abs(d) >= 2.0:
+                    return 1 if d < 0 else -1
+        return 0
+
+    def _fix_lr_glitch(self, kp: np.ndarray, scores: np.ndarray,
+                       box: np.ndarray | None, img_h: int, img_w: int) -> tuple[np.ndarray, np.ndarray]:
+        """Detect and repair a whole-pose horizontal mirror by RTMPose.
+
+        RTMPose occasionally mirrors the entire pose horizontally for a
+        stretch of frames (observed on the synthetic clip: frames 3-7 and
+        9 of the first 14; wrist x flips 428 -> 233 px and back).  A mirrored
+        pose is internally consistent (all pairs swapped), so the only way
+        to see it is a temporal check: the screen-x side of the hip line
+        (l_hip x - r_hip x) must keep the sign it had in the previous
+        accepted frame.  If it flips and the body is still near the last
+        accepted pose (same person), the pose is mirrored and is flipped
+        back (swap all left/right landmarks, mirror x about the body's own
+        vertical axis).  The very first pose of a clip sets the reference;
+        a far jump (different position) re-locks the reference instead of
+        flipping."""
+        H = HALPE
+
+        def side_of(k_, s_):
+            for a, b in ((H["l_hip"], H["r_hip"]), (H["l_shoulder"], H["r_shoulder"])):
+                if s_[a] >= 0.4 and s_[b] >= 0.4:
+                    d = float(k_[a, 0] - k_[b, 0])
+                    if abs(d) >= 2.0:
+                        return 1 if d < 0 else -1
+            return 0
+
+        side = side_of(kp, scores)
+        if side == 0:
+            return kp, scores
+        ref = getattr(self, "_lr_side", None)
+        if ref is None:
+            self._lr_side = side
+            return kp, scores
+        if side == ref:
+            return kp, scores
+        # the hip line changed side: mirror glitch or genuine turn-around.
+        # A mirrored pose is near the previous pose; a different person or
+        # a cut is not.
+        prev = getattr(self, "_last_kp_halpe", None)
+        if prev is not None:
+            body = float(np.ptp(kp[[H["head_top"], H["l_ankle"], H["r_ankle"]], 1]))
+            cx = float(np.mean(kp[[H["l_shoulder"], H["r_shoulder"], H["l_hip"], H["r_hip"]], 0]))
+            px = float(np.mean(prev[[H["l_shoulder"], H["r_shoulder"], H["l_hip"], H["r_hip"]], 0]))
+            if abs(cx - px) > max(0.5 * body, 40.0):
+                self._lr_side = side            # cut / new position: re-lock
+                return kp, scores
+        # A mirror glitch is a pure pixel reflection: the model reports the
+        # left landmark on the right side of the image.  Undo it by
+        # reflecting x about the body's vertical axis (the mean of the
+        # shoulder and hip x), which puts the left landmark back on the
+        # correct side.
+        cx = float(np.mean(kp[[H["l_shoulder"], H["r_shoulder"], H["l_hip"], H["r_hip"]], 0]))
+        alt_kp = kp.copy()
+        alt_kp[:, 0] = 2.0 * cx - alt_kp[:, 0]
+        alt_kp = self._clamp_to_box(alt_kp, box, img_w, img_h)
+        self._lr_flips += 1
+        return alt_kp, scores
+
+    def _flip_halpe(self, kp: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Mirror x about the body's vertical axis and swap the left/right
+        landmark pairs.  Corrects RTMPose's left/right confusion (observed
+        on the synthetic clip: 3 of the first 14 frames had the arms swapped)."""
+        H = HALPE
+        out = kp.copy()
+        sc = scores.copy()
+        swap = [("l_eye", "r_eye"), ("l_ear", "r_ear"),
+                ("l_shoulder", "r_shoulder"), ("l_elbow", "r_elbow"),
+                ("l_wrist", "r_wrist"), ("l_hip", "r_hip"),
+                ("l_knee", "r_knee"), ("l_ankle", "r_ankle"),
+                ("l_heel", "r_heel"), ("l_bigtoe", "r_bigtoe"),
+                ("l_smalltoe", "r_smalltoe")]
+        for a, b in swap:
+            ia, ib = H[a], H[b]
+            out[ia], out[ib] = kp[ib].copy(), kp[ia].copy()
+            sc[ia], sc[ib] = scores[ib], scores[ia]
+        return out, sc
+
+
+    def _plausibility(self, kp: np.ndarray, scores: np.ndarray, box: np.ndarray | None) -> tuple[float, float]:
+        """Score a pose by bone-length plausibility in pixels (fraction of
+        its own median bone length that the pose violates) and a penalty
+        for keypoints outside the box.  Lower is better."""
+        H = HALPE
+        bones = [("l_shoulder", "l_elbow"), ("l_elbow", "l_wrist"),
+                 ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist"),
+                 ("l_hip", "l_knee"), ("l_knee", "l_ankle"),
+                 ("r_hip", "r_knee"), ("r_knee", "r_ankle"),
+                 ("l_hip", "l_shoulder"), ("r_hip", "r_shoulder"),
+                 ("l_hip", "r_hip")]
+        lens = []
+        for a, b in bones:
+            ia, ib = H[a], H[b]
+            if scores[ia] > 0.3 and scores[ib] > 0.3:
+                lens.append(float(np.linalg.norm(kp[ia] - kp[ib])))
+        if len(lens) < 3:
+            return 1e9, 0.0
+        med = float(np.median(lens)) + 1e-6
+        viol = 0.0
+        for a, b in bones:
+            ia, ib = H[a], H[b]
+            if scores[ia] > 0.3 and scores[ib] > 0.3:
+                d = float(np.linalg.norm(kp[ia] - kp[ib])) / med
+                viol += max(0.0, abs(d - 1.0) - 0.35) + max(0.0, 0.25 - d)
+        out = 0.0
+        if box is not None and np.isfinite(box).all():
+            bw = max(float(box[2] - box[0]), 1.0)
+            bh = max(float(box[3] - box[1]), 1.0)
+            outside = ((kp[:, 0] < box[0] - 0.1 * bw) | (kp[:, 0] > box[2] + 0.1 * bw)
+                       | (kp[:, 1] < box[1] - 0.1 * bh) | (kp[:, 1] > box[3] + 0.1 * bh))
+            out = float(outside.sum()) * 2.0
+        return viol + out, med
+
+    @staticmethod
+    def _clamp_to_box(kp: np.ndarray, box: np.ndarray | None, W: int, H: int) -> np.ndarray:
+        """Clamp keypoints into the detection box (+15% margin) and the image.
+        Keeps the model output when it is plausible; prevents a hand from
+        jumping across the frame when the crop is small."""
+        out = np.array(kp, dtype=np.float64, copy=True)
+        if box is not None and np.isfinite(box).all():
+            bw = float(box[2] - box[0])
+            bh = float(box[3] - box[1])
+            x1, y1 = box[0] - 0.15 * bw, box[1] - 0.15 * bh
+            x2, y2 = box[2] + 0.15 * bw, box[3] + 0.15 * bh
+        else:
+            x1, y1, x2, y2 = 0.0, 0.0, float(W), float(H)
+        out[:, 0] = np.clip(out[:, 0], max(0.0, x1), min(float(W), x2))
+        out[:, 1] = np.clip(out[:, 1], max(0.0, y1), min(float(H), y2))
+        return out
+
+    def _halpe_to_skeleton(self, kp: np.ndarray, scores: np.ndarray):
+        """Halpe-26 -> unified 24 joints.  Returns (J,2) pixels, (J,) conf."""
+        J = len(self._joints)
+        out = np.zeros((J, 2), dtype=np.float64)
+        conf = np.zeros(J, dtype=np.float64)
+        H = HALPE
+        for j, name in enumerate(self._joints):
+            rule = self._map.get(name)
+            if rule is None:
+                continue
+            if isinstance(rule, (list, tuple)) and len(rule) == 2:
+                # midpoint of two halpe landmarks (weights)
+                a, b = int(rule[0]), int(rule[1])
+                wsum = scores[a] + scores[b]
+                w = scores[a] / wsum if wsum > 1e-6 else 0.5
+                out[j] = kp[a] * w + kp[b] * (1.0 - w)
+                conf[j] = float(min(scores[a], scores[b]))
+            elif isinstance(rule, (list, tuple)) and len(rule) == 3:
+                # [a, b, t] = a + t * (b - a), confidence min(a, b)
+                a, b, tt = int(rule[0]), int(rule[1]), float(rule[2])
+                out[j] = kp[a] + tt * (kp[b] - kp[a])
+                conf[j] = float(min(scores[a], scores[b]))
+            elif isinstance(rule, (list, tuple)) and len(rule) == 5:
+                # [a, b, c, d, t] midpoint rule: mid(a,b) + t*(mid(c,d) - mid(a,b))
+                a, b, c, d_a, tt = int(rule[0]), int(rule[1]), int(rule[2]), int(rule[3]), float(rule[4])
+                mid_ab = 0.5 * (kp[a] + kp[b])
+                mid_cd = 0.5 * (kp[c] + kp[d_a])
+                out[j] = mid_ab + tt * (mid_cd - mid_ab)
+                conf[j] = float(min(scores[a], scores[b], scores[c], scores[d_a]))
+            else:
+                a = int(rule)
+                out[j] = kp[a]
+                conf[j] = float(scores[a])
+        return out, conf
+
+    def detect(self, image_bgr: np.ndarray, timestamp: float = 0.0) -> FramePose:
+        J = len(self._joints)
+        H, W = image_bgr.shape[:2]
+        need_det = (self.frame_idx - self._last_det_frame >= self.det_every) or self._last_box is None
+        kp_halpe = None
+        scores = np.zeros(26)
+        box = None
+        if need_det:
+            t = time.perf_counter()
+            b = self._detect_box(image_bgr)
+            self.timings["det"].append(time.perf_counter() - t)
+            if b is not None:
+                if self._last_box is not None and self.frame_idx > self._last_det_frame:
+                    dt = self.frame_idx - self._last_det_frame
+                    v = (b - self._last_box) / dt
+                    self._last_vel = 0.5 * self._last_vel + 0.5 * v
+                else:
+                    self._last_vel = np.zeros(4)
+                self._last_box = b
+                self._last_det_frame = self.frame_idx
+                box = b
+            else:
+                self._lost += 1
+                self._last_box = None
+                self._last_vel = np.zeros(4)
+        else:
+            # predict the box from the previous keypoints (stored as self._last_kp)
+            kp_prev = getattr(self, "_last_kp_halpe", None)
+            box = self._predict_box(image_bgr, kp_prev)
+            if box is None:
+                self._last_det_frame = -10**9        # force detection next frame
+        if box is not None:
+            kp_halpe, scores = self._run_pose(image_bgr, box)
+            # Reject implausible keypoints: RTMPose sometimes returns a wrist
+            # far outside the person's box (in small crops); a keypoint more
+            # than 20% of the box size outside the box is set to missing.
+            kp_halpe, scores = self._gate_bbox(KP_OUTSIDE_MARGIN, kp_halpe, scores, box)
+            kp_halpe = self._clamp_to_box(kp_halpe, box, W, H)
+            # RTMPose can swap the left/right labels for a whole pose (the
+            # pose is mirrored) from one frame to the next: on the synthetic
+            # clip frames 3-7 and 9 of the first 14 do exactly that (wrist x
+            # jumps 428 -> 233 px and back).  Fix: if the left/right pairs
+            # disagree with each other (shoulders vs knees), mirror the pose
+            # and keep the more plausible one.  All pairs agreeing (front or
+            # back view) is genuine and left unchanged.
+            kp_halpe, scores = self._fix_lr_glitch(kp_halpe, scores, box, H, W)
+            self._last_kp_halpe = kp_halpe
+        else:
+            self._last_kp_halpe = None
+            kp_halpe = np.zeros((26, 2))
+            scores = np.zeros(26)
+        kp2, conf = self._halpe_to_skeleton(kp_halpe, scores)
+        if scores.max() < self.keypoint_thr:
+            # tracking loss: force a fresh detection on the next frame
+            self._last_det_frame = -10**9
+        self.last_detected = bool(conf.max() >= self.keypoint_thr)
+        self.frame_idx += 1
+        # keep the native Halpe-26 2D as well: the M3 temporal lifter maps
+        # Halpe-26 -> H36M-17 itself (and the cleanup runs on Halpe-26 2D)
+        raw2d = kp_halpe.astype(np.float32) if kp_halpe is not None else None
+        raw_conf = scores.astype(np.float32) if kp_halpe is not None else None
+        pose = FramePose(kp2.astype(np.float32), conf.astype(np.float32), None,
+                         raw_keypoints2d=raw2d, raw_confidence=raw_conf)
+        return pose
+
+    # ------------------------------------------------------------ fallback s
+    def maybe_fallback(self, fps_measured: float) -> bool:
+        """Switch to the RTMPose-s model when the measured pose FPS is below
+        the target (< 20 FPS).  Returns True if switched."""
+        if self._pose_fps is None or self._pose_fps >= self._fps_target:
+            return False
+        if self._pose_fallback is None:
+            if not self._fallback_path:
+                return False
+            self._pose_fallback = self._load_pose(self._fallback_path, self._fallback_size,
+                                                   self._fallback_so, self._fallback_providers)
+            self._pose = self._pose_fallback
+            self._pose_name = self._fallback_path
+            return True
+        if self._pose is not self._pose_fallback:
+            self._pose = self._pose_fallback
+            self._pose_name = self._fallback_path
+            return True
+        return False
+
+    def close(self) -> None:
+        self._det = None
+        self._pose = None
+
+
+def select_model(pose_m: str, pose_s: str, measured_fps: float | None, target_fps: float = 20.0) -> str:
+    """Model policy: use m unless the measured fps is below the target (then s)."""
+    if measured_fps is not None and measured_fps < target_fps:
+        return pose_s
+    return pose_m

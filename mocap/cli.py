@@ -1,0 +1,193 @@
+"""Command line entry point: `mocap run`, `mocap bench`."""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from . import __version__
+from .config import load_config, resolve
+from .errors import MocapError
+
+
+def _make_progress(enabled: bool):
+    state = {"last": 0.0}
+
+    def report(done: int, total: int | None) -> None:
+        now = time.monotonic()
+        if total and (done == 1 or done == total or now - state["last"] >= 0.25):
+            state["last"] = now
+            sys.stderr.write(f"\r  pose {done}/{total} frames")
+            sys.stderr.flush()
+
+    return report if enabled else None
+
+
+def cmd_run(args) -> int:
+    from .pipeline import export_bvh, run_pipeline
+
+    cfg = load_config(args.config)
+    src = Path(args.video)
+    if not src.is_file():
+        print(f"error: video file not found: {src}", file=sys.stderr)
+        return 2
+    out = Path(args.out) if args.out else src.with_suffix(".bvh")
+    t0 = time.perf_counter()
+    progress = _make_progress(sys.stderr.isatty())
+    result = run_pipeline(src, cfg, progress=progress)
+    if progress:
+        sys.stderr.write("\n")
+    export_bvh(result, cfg, out)
+    dt = time.perf_counter() - t0
+    print(f"Wrote {out}  ({result.n_frames} frames, {result.fps:.0f} fps, "
+          f"person in {result.detected_frames}/{result.n_frames} frames)")
+    fit = result.fit
+    if fit is not None:
+        print(f"Fit: FK round-trip error {fit.fit_error_cm:.2f} cm mean, "
+              f"stretch ratio {fit.stretch_ratio:.3f} (1.000 = no stretch)")
+    for w in result.warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    print(f"Time {dt:.1f}s for {result.duration:.1f}s of video  "
+          f"({dt / max(result.duration, 1e-6):.2f}x realtime), peak RAM {result.peak_mb:.0f} MB")
+    return 0
+
+
+def cmd_bench(args) -> int:
+    from .pipeline import run_pipeline
+    from .real_clips import startup_check
+    from .runtime import memory
+
+    cfg = load_config(args.config)
+    src = Path(args.video)
+    if not src.is_file():
+        print(f"error: video file not found: {src}", file=sys.stderr)
+        return 2
+    _dir, _clips, msg = startup_check(cfg)
+    if _clips:
+        print(f"Real clips: {msg}")
+    else:
+        print(f"warning: {msg}", file=sys.stderr)
+    t0 = time.perf_counter()
+    result = run_pipeline(src, cfg)
+    wall = time.perf_counter() - t0
+    st = result.stage_times
+    n = max(result.n_frames, 1)
+    rows = [
+        ("wall", wall),
+        ("model load", st.model_load),
+        ("stream loop", st.total),
+        ("  pose", st.pose),
+        ("  decode wait", st.decode_wait),
+        ("  other", st.other),
+    ]
+    print(f"\nBenchmark: {src.name}")
+    print(f"  {result.width}x{result.height} @ {result.fps:.0f} fps, {result.n_frames} frames "
+          f"({result.duration:.1f}s), backend={cfg['pose2d']['backend']}, "
+          f"threads={cfg['bench'].get('threads', 4)}")
+    print(f"  {'stage':<14}{'sec':>9}{'ms/frame':>11}{'x realtime':>12}")
+    for name, sec in rows:
+        rate = sec / result.duration if result.duration > 0 else 0.0
+        print(f"  {name:<14}{sec:>9.3f}{1000 * sec / n:>11.2f}{rate:>11.2f}x")
+    print(f"  {'pose FPS':<14}{n / max(st.pose, 1e-6):>9.1f}")
+    print(f"  {'peak RAM':<14}{max(result.peak_mb, memory.current_mb()):>9.0f} MB")
+    for w in result.warnings:
+        print(f"  warning: {w}")
+    return 0
+
+
+def cmd_preview(args) -> int:
+    """Render video | fitted skeleton side by side (Gate 1 check)."""
+    from .io import video_reader
+    from .preview import render_preview
+    from .pipeline import export_bvh, run_pipeline
+
+    cfg = load_config(args.config)
+    src = Path(args.video)
+    if not src.is_file():
+        print(f"error: video file not found: {src}", file=sys.stderr)
+        return 2
+    result = run_pipeline(src, cfg)
+    bvh_tmp = Path(args.bvh) if args.bvh else src.with_suffix(".bvh")
+    export_bvh(result, cfg, bvh_tmp)
+    fit = result.fit
+    frames = [fr.image for fr in video_reader.iter_frames(
+        str(src), max_side=cfg["video"].get("max_side", 960),
+        target_fps=cfg["video"].get("constant_fps"))]
+    # draw the fitted positions from the BVH convention (FK, root-inclusive)
+    joints = list(cfg["skeleton"]["joints"])
+    parents = list(fit_offsets_parents(cfg, joints))
+    pos = fit.positions  # (T, J, 3) world axes, already includes root path
+    out = render_preview(frames, pos, joints, parents, args.out or "preview.mp4",
+                         fps=float(result.fps), max_frames=args.max_frames)
+    print(f"Wrote {out}  ({min(len(frames), len(pos))} frames)")
+    if fit is not None:
+        print(f"Fit: FK round-trip error {fit.fit_error_cm:.2f} cm mean, stretch {fit.stretch_ratio:.3f}")
+    return 0
+
+
+def fit_offsets_parents(cfg: dict, joints: list[str]) -> list[int]:
+    skel = cfg["skeleton"]
+    return [joints.index(skel["parents"][j]) if skel["parents"][j] != -1 else -1 for j in joints]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="mocap", description="Offline markerless motion capture")
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="process a video and write a BVH")
+    run.add_argument("video")
+    run.add_argument("-o", "--out", help="output BVH path (default: next to the video)")
+    run.add_argument("--config", help="config.yaml path")
+    run.set_defaults(func=cmd_run)
+
+    bench = sub.add_parser("bench", help="time each stage and report peak RAM")
+    bench.add_argument("video")
+    bench.add_argument("--config", help="config.yaml path")
+    bench.set_defaults(func=cmd_bench)
+
+    prev = sub.add_parser("preview", help="render video | skeleton side-by-side MP4")
+    prev.add_argument("video")
+    prev.add_argument("-o", "--out", help="output MP4 path (default: preview.mp4)")
+    prev.add_argument("--bvh", help="also write the BVH here")
+    prev.add_argument("--max-frames", type=int, default=240)
+    prev.add_argument("--config", help="config.yaml path")
+    prev.set_defaults(func=cmd_preview)
+
+    cmp_ = sub.add_parser("compare", help="run two backends on one clip and write a comparison report")
+    cmp_.add_argument("video")
+    cmp_.add_argument("-o", "--out", default="compare_report.md", help="report path (markdown)")
+    cmp_.add_argument("--json", help="also write raw metrics as JSON here")
+    cmp_.add_argument("--backends", help="comma-separated backends (default: mediapipe,rtmpose_lifter)")
+    cmp_.add_argument("--keep", help="folder to keep each backend's BVH and 2D keypoints in "
+                                     "(needed by --sheet / --preview)")
+    cmp_.add_argument("--sheet", help="also write a PNG sheet of the worst frames per backend")
+    cmp_.add_argument("--preview", help="also write a side-by-side MP4 of the worst frames "
+                                        "(same video frame, both backends, highlight marked)")
+    cmp_.add_argument("--config", help="config.yaml path")
+    cmp_.set_defaults(func=_cmd_compare)
+    return p
+
+
+def _cmd_compare(args) -> int:
+    from .compare import cmd_compare
+
+    return cmd_compare(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except MocapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except MemoryError:
+        print("error: out of memory. Close other apps or lower video.max_side, then retry.",
+              file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

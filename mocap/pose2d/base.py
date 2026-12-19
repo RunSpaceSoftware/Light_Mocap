@@ -1,0 +1,54 @@
+"""Common interface every 2D pose backend implements."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass
+class FramePose:
+    """One frame of unified-skeleton pose.
+
+    keypoints2d: (J, 2) pixel coordinates (x right, y down) in the frame after
+                 video downscaling.
+    confidence:  (J,) in [0, 1]; 0 means "missing / not seen".
+    keypoints3d: (J, 3) metres, root-centred camera-space estimate, or None.
+                 Camera convention: x right, y down, z into the scene.
+    raw_keypoints2d: optional (K, 2) native 2D keypoints of the backend
+                 BEFORE mapping to the unified skeleton (e.g. Halpe-26 for
+                 RTMPose).  Used by the M3 temporal lifter, which maps them
+                 to H36M-17 itself.  None = not provided.
+    raw_confidence: optional (K,) confidence of raw_keypoints2d.
+    """
+    keypoints2d: np.ndarray
+    confidence: np.ndarray
+    keypoints3d: np.ndarray | None = None
+    raw_keypoints2d: np.ndarray | None = None
+    raw_confidence: np.ndarray | None = None
+
+    def detected(self, min_conf: float = 0.3) -> bool:
+        return bool(self.confidence.size and self.confidence.max() >= min_conf)
+
+
+class PoseBackend:
+    """Lifecycle: __init__ loads the model, detect() per frame, close() frees it."""
+
+    name: str = ""
+    last_detected: bool = False  # set by detect() when a body was found in the frame
+
+    def __init__(self, **kwargs):
+        raise NotImplementedError
+
+    def detect(self, image_bgr: np.ndarray, timestamp: float = 0.0) -> FramePose:
+        """Return a FramePose. `timestamp` (seconds) is only needed for video-mode trackers."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

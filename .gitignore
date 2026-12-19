@@ -1,0 +1,76 @@
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+build/
+dist/
+*.spec
+
+# --- PyInstaller / GUI build ----------------------------------------------
+*.exe
+*.pdb
+*.manifest
+
+# --- Models (downloaded / exported; see MODELS.md) ------------------------
+# `scripts/download_models.py` fetches the MobilePipe/RTMPose/YOLOX files and
+# the M3 lifter ONNX graphs are exported from checkpoints, so nothing under
+# models/ is tracked.  Keep the folder itself.
+models/*
+!models/.gitkeep
+!models/README.md
+models/*.part
+models/*.onnx.data
+models/*.task
+
+# --- Dev-only export environment (PyTorch lives only here) ----------------
+scripts/dev/.venv/
+scripts/dev/models/
+scripts/dev/MotionBERT/
+scripts/dev/VideoPose3D/
+scripts/dev/*.onnx
+scripts/dev/_*
+
+# --- Outputs and previews -------------------------------------------------
+outputs/
+*.bvh
+*.kp2d.npz
+*.compare.json
+*.compare.json.cfg.json
+*.diagnostics.zip
+*_preview.mp4
+*_preview_f*.png
+compare_report.json
+compare_report.md
+
+# --- Real clips: user footage, keep out of git ---------------------------
+# Drop clips in samples/real/ for local runs; only the README is tracked.
+samples/real/*
+!samples/real/README.md
+!samples/real/.gitkeep
+
+# --- Samples: generated / stale outputs (keep the source test clips) ------
+# Test clips themselves (synthetic_walk.mp4, walk_*.mp4, demo.mp4) are small
+# and useful for the speed tests; generated outputs next to them are not.
+samples/**/*.bvh
+samples/**/*.kp2d.npz
+samples/**/*.job.json
+samples/**/*_preview*.mp4
+samples/**/*_preview*.png
+samples/static_for_speed_only/
+
+# --- Release bundle --------------------------------------------------------
+Light_Mocap.zip
+*_release.zip
+
+# --- Local job / debug scratch --------------------------------------------
+*.job.json
+*.part
+_*
+.tmp/
+tmp/

@@ -1,0 +1,219 @@
+"""Software 3D skeleton view (QPainter, no OpenGL/GPU).
+
+Draws the FK skeleton from a parsed BVH (or joint positions), a floor grid, a
+root path trail and a world-axes triad, with orbit (drag), zoom (wheel) and a
+reset.  Left-drag orbits, right-drag pans, wheel zooms.
+
+Positions are the project's y-up world axes (x right, y up, z depth).  The
+default view looks from the front (+z towards the viewer, i.e. the same side
+as the video when the person faces the camera).
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QWidget
+
+BONES = [
+    ("pelvis", "spine"), ("spine", "thorax"), ("thorax", "neck"), ("neck", "head"),
+    ("head", "head_top"),
+    ("pelvis", "l_hip"), ("l_hip", "l_knee"), ("l_knee", "l_ankle"), ("l_ankle", "l_heel"),
+    ("l_ankle", "l_toe"),
+    ("pelvis", "r_hip"), ("r_hip", "r_knee"), ("r_knee", "r_ankle"), ("r_ankle", "r_heel"),
+    ("r_ankle", "r_toe"),
+    ("thorax", "l_shoulder"), ("l_shoulder", "l_elbow"), ("l_elbow", "l_wrist"),
+    ("l_wrist", "hand_l"),
+    ("thorax", "r_shoulder"), ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist"),
+    ("r_wrist", "hand_r"),
+]
+
+
+class SkeletonView(QWidget):
+    frameClicked = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(280, 240)
+        self.setMouseTracking(False)
+        self._names: list[str] = []
+        self._idx: dict[str, int] = {}
+        self._pos: np.ndarray | None = None      # (T, J, 3) metres (display units)
+        self._root_trail: np.ndarray | None = None   # (T, 3)
+        self._frame = 0
+        self._yaw = 0.0        # degrees, 0 = front view (looking along -z)
+        self._pitch = 0.0      # degrees, positive looks from above
+        self._zoom = 1.0
+        self._pan = (0.0, 0.0)
+        self._center = np.zeros(3)
+        self._radius = 1.0
+        self._last_mouse = None
+        self._drag_mode = None
+
+    # ---- data -------------------------------------------------------------
+    def set_skeleton(self, names: list[str], positions: np.ndarray | None,
+                     root_trail: np.ndarray | None = None) -> None:
+        self._names = list(names)
+        self._idx = {n: i for i, n in enumerate(self._names)}
+        self._pos = None if positions is None else np.asarray(positions, dtype=float)
+        self._root_trail = None if root_trail is None else np.asarray(root_trail, dtype=float)
+        if self._pos is not None and len(self._pos):
+            allp = self._pos.reshape(-1, 3)
+            allp = allp[np.isfinite(allp).all(axis=1)]
+            if len(allp):
+                self._center = 0.5 * (allp.min(axis=0) + allp.max(axis=0))
+                # keep the floor at y = min y so the grid sits under the feet
+                self._center[1] = float(np.percentile(allp[:, 1], 2))
+                ext = allp.max(axis=0) - allp.min(axis=0)
+                self._radius = max(float(np.linalg.norm(ext)) * 0.5, 0.4)
+        self._frame = min(self._frame, max(len(self._pos) - 1, 0)) if self._pos is not None else 0
+        self.update()
+
+    def set_frame(self, t: int) -> None:
+        self._frame = int(t)
+        self.update()
+
+    def reset_view(self) -> None:
+        self._yaw = 0.0
+        self._pitch = 0.0
+        self._zoom = 1.0
+        self._pan = (0.0, 0.0)
+        self.update()
+
+    @property
+    def yaw(self) -> float:
+        return self._yaw
+
+    @property
+    def pitch(self) -> float:
+        return self._pitch
+
+    # ---- projection -------------------------------------------------------
+    def _rot(self, p: np.ndarray) -> np.ndarray:
+        yaw = math.radians(self._yaw)
+        pitch = math.radians(self._pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        # yaw about Y
+        x = p[..., 0] * cy + p[..., 2] * sy
+        z = -p[..., 0] * sy + p[..., 2] * cy
+        y = p[..., 1]
+        # pitch about X
+        y2 = y * cp - z * sp
+        z2 = y * sp + z * cp
+        return np.stack([x, y2, z2], axis=-1)
+
+    def _project(self, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return (screen x, screen y) in pixels and depth z (for sorting)."""
+        w, h = max(self.width(), 1), max(self.height(), 1)
+        q = self._rot(p - self._center)
+        # camera: view from +z looking towards -z; screen y = -y (y up)
+        scale = (0.48 * min(w, h)) / max(self._radius, 1e-6) * self._zoom
+        sx = w * 0.5 + q[..., 0] * scale + self._pan[0]
+        sy = h * 0.55 - q[..., 1] * scale + self._pan[1]
+        return np.stack([sx, sy], axis=-1), q[..., 2]
+
+    # ---- painting ---------------------------------------------------------
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p: QPainter) -> None:
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#1e2228"))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # floor grid at the floor level (y = center y), 3 m x 3 m, 0.5 m cells;
+        # in compact mode (compare tiles) it is skipped so the figure fills
+        # the tile instead of the 3 m floor
+        floor_y = self._center[1]
+        half = 1.5
+        n = 6
+        if getattr(self, "_compact", False):
+            n = -1
+        grid_col = QColor("#39424e")
+        pen = QPen(grid_col, 1)
+        p.setPen(pen)
+        for i in range(-n, n + 1):
+            t = i * half / n
+            for a, b in (((t, floor_y, -half), (t, floor_y, half)),
+                         ((-half, floor_y, t), (half, floor_y, t))):
+                seg, _ = self._project(np.array([a, b], dtype=float))
+                p.drawLine(QPointF(*seg[0]), QPointF(*seg[1]))
+        # world axes triad at the origin of the floor
+        if not getattr(self, "_compact", False):
+            tri = np.array([[0, 0, 0], [0.35, 0, 0], [0, 0.35, 0], [0, 0, 0.35]], dtype=float)
+            tri[:, 1] += floor_y
+            sp, _ = self._project(tri)
+            for k, col in ((1, "#e05a5a"), (2, "#6fcf6f"), (3, "#5aa2e0")):
+                p.setPen(QPen(QColor(col), 2))
+                p.drawLine(QPointF(*sp[0]), QPointF(*sp[k]))
+        # root trail (only drawn when the root actually travels)
+        if self._root_trail is not None and len(self._root_trail) > 1:
+            trail = self._root_trail
+            if float(np.ptp(trail[:, 0])) + float(np.ptp(trail[:, 2])) > 0.01:
+                sp, _ = self._project(trail)
+                p.setPen(QPen(QColor("#8a7bd8"), 2))
+                poly = QPolygonF([QPointF(float(x), float(y)) for x, y in sp])
+                p.drawPolyline(poly)
+                p.setBrush(QColor("#c8bcff"))
+                p.setPen(Qt.PenStyle.NoPen)
+                r = 4
+                p.drawEllipse(QPointF(float(sp[-1, 0]), float(sp[-1, 1])), r, r)
+        if self._pos is None or not len(self._names) or self._frame >= len(self._pos):
+            p.setPen(QColor("#9aa4b2"))
+            p.drawText(12, 22, "no skeleton yet - run a clip")
+            return
+        q = self._pos[self._frame]
+        screen, depth = self._project(q)
+        segs = []
+        for a, b in BONES:
+            if a in self._idx and b in self._idx:
+                ia, ib = self._idx[a], self._idx[b]
+                segs.append((0.5 * (depth[ia] + depth[ib]), ia, ib))
+        segs.sort()  # far first (z smaller = farther after rotation? draw far first)
+        for _, ia, ib in segs:
+            p.setPen(QPen(QColor("#4f9cf0"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(*screen[ia]), QPointF(*screen[ib]))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#e05a5a"))
+        for j in range(len(screen)):
+            p.drawEllipse(QPointF(*screen[j]), 3.5, 3.5)
+        if not getattr(self, "_compact", False):
+            p.setPen(QColor("#9aa4b2"))
+            p.drawText(12, 22, f"frame {self._frame}  yaw {self._yaw:.0f}  pitch {self._pitch:.0f}  "
+                               f"zoom {self._zoom:.1f}")
+
+    # ---- interaction ------------------------------------------------------
+    def mousePressEvent(self, event):  # noqa: N802
+        self._last_mouse = event.position()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_mode = "orbit"
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._drag_mode = "pan"
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._last_mouse is None:
+            return
+        d = event.position() - self._last_mouse
+        self._last_mouse = event.position()
+        if self._drag_mode == "orbit":
+            self._yaw = (self._yaw + d.x() * 0.5) % 360.0
+            self._pitch = max(-89.0, min(89.0, self._pitch + d.y() * 0.5))
+            self.update()
+        elif self._drag_mode == "pan":
+            self._pan = (self._pan[0] + d.x(), self._pan[1] + d.y())
+            self.update()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        self._drag_mode = None
+        self._last_mouse = None
+
+    def wheelEvent(self, event):  # noqa: N802
+        steps = event.angleDelta().y() / 120.0
+        self._zoom = max(0.15, min(12.0, self._zoom * (1.15 ** steps)))
+        self.update()

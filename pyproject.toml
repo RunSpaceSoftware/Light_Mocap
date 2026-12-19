@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "light-mocap"
+version = "0.1.0"
+description = "Offline markerless motion capture: video -> 3D skeleton -> BVH"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "PyYAML",
+    "psutil",
+    "mediapipe",
+    "onnxruntime",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-qt", "openvino>=2025.1"]
+gui = ["PySide6-Essentials>=6.6"]
+
+[project.scripts]
+mocap = "mocap.cli:main"
+mocap-gui = "mocap.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["mocap*"]
+
+[tool.setuptools.package-data]
+mocap = ["config.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
