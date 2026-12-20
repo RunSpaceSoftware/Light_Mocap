@@ -66,6 +66,11 @@ DEFAULTS = {
         "spine": {"max_tilt_deg": 55, "upright_warn_deg": 45},
         "max_bend_plane_step_deg": 70,
     },
+    "self_collision": {
+        "enabled": False, "passes": 3, "smooth_frames": 3, "margin_m": 0.0,
+        "max_push_m": 0.35, "torso_radius_m": 0.13, "head_radius_m": 0.11,
+        "arm_radius_m": 0.045, "hand_radius_m": 0.05, "leg_radius_m": 0.07,
+    },
 }
 
 
@@ -80,7 +85,13 @@ def _merge(base: dict, over: dict | None) -> dict:
 
 
 def cfg_m4(cfg: dict | None) -> dict:
-    return _merge(DEFAULTS, (cfg or {}).get("m4"))
+    out = _merge(DEFAULTS, (cfg or {}).get("m4"))
+    # nested self_collision block: merge its own keys (deep copy so the
+    # caller's config is never mutated)
+    sc = dict(DEFAULTS.get("self_collision") or {})
+    sc.update((((cfg or {}).get("m4") or {}).get("self_collision") or {}))
+    out["self_collision"] = sc
+    return out
 
 
 # ----------------------------------------------------------------- helpers
@@ -628,4 +639,13 @@ def apply_m4(positions: np.ndarray, cfg: dict, skel, fps: float,
         "max": round(float(v_fin[contact].max()), 4) if contact.any() else 0.0,
     }
     report["floor_y"] = 0.0
+    report["self_collision"] = None
+    sc_cfg = m4.get("self_collision") or {}
+    if sc_cfg.get("enabled", False):
+        # final pass on the adjusted targets: floor/limits/anti-skate may have
+        # brought a limb back into the torso
+        from .self_collision import resolve as _resolve_sc
+
+        P, sc_rep = _resolve_sc(P, skel, {"m4": {"self_collision": sc_cfg}})
+        report["self_collision"] = sc_rep
     return P, report

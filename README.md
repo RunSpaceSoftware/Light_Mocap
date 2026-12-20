@@ -373,6 +373,14 @@ output, bench limits). Paths inside it resolve against the project root.
 
 ## Blender import (Gate 1 check)
 
+The BVH rest skeleton is now a **canonical T-pose** scaled to the subject's
+median bone lengths (`output.bvh.rest_pose: tpose`, default; `frame0` keeps
+the old frame-0 rest directions). The posed motion is identical either way
+(verified: posed FK max difference 1.4e-6 m on the real street clip), only the
+rest pose and local Euler values change. T-pose rest means the imported
+armature stands in a T-pose and retargets onto a normal T-pose character
+without twisted limbs.
+
 1. File > Import > Motion Capture (.bvh)... (add-on "Import-Export: Motion
    Capture" is enabled by default; if you drag the file into the viewport it
    uses the default settings).
@@ -381,6 +389,50 @@ output, bench limits). Paths inside it resolve against the project root.
 3. Press Space. The figure should stand upright (rotate the armature 90 deg
    about X if your scene is Z-up) and the limbs visibly swing; the root stays
    near the origin plus the approximate root path (see above).
+
+### Check the import numerically (`scripts/blender_check_bvh.py`)
+
+Our round-trip test uses our own reader, so it cannot catch an importer
+convention mismatch. Run this in your Blender and send me the JSON:
+
+```powershell
+blender --background --python scripts/blender_check_bvh.py -- tmp/calibration/tpose.bvh tpose_blender.json --expected tmp/calibration/tpose.expected.json
+blender --background --python scripts/blender_check_bvh.py -- out/dance.bvh dance_blender.json --expected tmp/calibration/swing.expected.json
+```
+
+The script imports with the standard Blender BVH importer, evaluates every
+pose bone's world head position at the chosen frames, compares with the
+expected JSON (calibration set written by `mocap calibrate-bvh --out tmp/calibration`)
+under both the as-written and the Y-up -> Z-up alignment, reports per-joint
+max/mean error, the best alignment, and the left/right mirror check of the
+imported rest armature. Without `--expected` it still writes Blender's raw
+pose-bone world positions so we can compare them to `mocap check-bvh <file>.bvh`.
+
+**Unverified here:** Blender is not installed in this environment, so the
+actual import, the script's bpy calls and the alignment result are unchecked
+until you run it. `mocap check-bvh` covers the independent pure-Python FK
+(second parser, agrees to 0.0 m on the calibration set).
+
+### Retarget to a standard T-pose character (Blender)
+
+1. Import the BVH (above). The armature rest pose is the T-pose; bone lengths
+   follow the subject (metres, 1 unit = 1 m).
+2. Select your character's armature, then the imported armature, and use
+   Pose Mode > Constraints > Add > Copy Rotation (or a Constraint set /
+   `Retarget` add-on), mapping each BVH joint to the character bone of the same
+   role (`pelvis`, `spine`, `thorax`, `neck`, `head`, `l_shoulder` ... `l_wrist`,
+   `l_hip` ... `l_ankle`, `l_heel`, `l_toe`, fingers `l_thumb_mcp` ...).
+   `mocap/retarget.py` / the `.retarget.json` beside a `.glb` contains the
+   name maps for Mixamo / Rigify / Unity Humanoid / Unreal.
+3. For wrists and feet add Copy Rotation with World Space -> World Space; for
+   the pelvis also Copy Location from the BVH root so the approximate root
+   path drives the character.
+4. If the character's rest pose is a T-pose with palms down and arms along
+   +-X like ours, no rest-offset correction is needed; otherwise enable the
+   constraint's "Offset" or use the retarget add-on's rest-pose alignment.
+5. Because the rest pose is now a true T-pose, a Mixamo/Rigify/Mixamo-style
+   humanoid does not need the body rotated by hand; only the scene Z-up
+   conversion (armature rotation X +90) applies.
 
 ## Face blendshapes in Blender (`.face.json` -> shape keys)
 

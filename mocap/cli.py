@@ -181,7 +181,62 @@ def build_parser() -> argparse.ArgumentParser:
     gb.add_argument("--backends", help="comma-separated compare backends")
     gb.add_argument("--json", help="also write the numbers as JSON here")
     gb.set_defaults(func=cmd_gui_bench)
+
+    cb = sub.add_parser("calibrate-bvh", help="write the calibration BVH set + expected positions")
+    cb.add_argument("--out", default="tmp/calibration", help="output folder")
+    cb.set_defaults(func=cmd_calibrate_bvh)
+
+    chk = sub.add_parser("check-bvh", help="independent FK check of a BVH (second parser)")
+    chk.add_argument("bvh")
+    chk.add_argument("--expected", help="expected positions JSON (calibration_expected.json)")
+    chk.add_argument("--second", help="second BVH; compare posed world positions")
+    chk.add_argument("--json", help="write the report as JSON here")
+    chk.set_defaults(func=cmd_check_bvh)
+
+    sce = sub.add_parser("self-collision-check",
+                         help="report capsule self-intersections of a BVH (before/after)")
+    sce.add_argument("bvh")
+    sce.add_argument("--resolved", help="also report a resolved BVH (frame0 offsets/euler)")
+    sce.add_argument("--json", help="write the report as JSON here")
+    sce.set_defaults(func=cmd_self_collision)
     return p
+
+
+def cmd_self_collision(args) -> int:
+    """Report self-intersection statistics of a BVH's posed body joints (Y-up,
+    metres) using the capsule proxy of `mocap.self_collision`.  With
+    --resolved the second BVH is measured too (before/after)."""
+    import json as _json
+
+    from .export.bvh import fk_from_parsed, parse_bvh
+    from .self_collision import _count_pen
+
+    def measure(path):
+        d = parse_bvh(path)
+        pos = fk_from_parsed(d)
+        names = [n.lower() for n in d["names"]]
+        i = {n: k for k, n in enumerate(names)}
+        need = ["pelvis", "spine", "thorax", "neck", "head", "l_shoulder", "l_elbow", "l_wrist",
+                "r_shoulder", "r_elbow", "r_wrist", "l_hip", "l_knee", "l_ankle",
+                "r_hip", "r_knee", "r_ankle"]
+        if any(n not in i for n in need):
+            raise MocapError(f"{path}: missing body joints for the self-collision check")
+        return _count_pen(pos, i, 0.13, 0.11, 0.045, 0.07)
+
+    rep = {"bvh": str(args.bvh), "before": measure(args.bvh)}
+    if args.resolved:
+        rep["resolved"] = str(args.resolved)
+        rep["after"] = measure(args.resolved)
+    print(f"Self-collision check {args.bvh}:")
+    for tag in ("before", "after"):
+        if tag in rep:
+            b = rep[tag]
+            print(f"  {tag:6s} frames with interpenetration {b['frames']}  "
+                  f"pairs {b['by_category']}  min dist (m) {b['min_dist_m']}")
+    if args.json:
+        Path(args.json).write_text(_json.dumps(rep, indent=1), encoding="utf-8")
+        print(f"Wrote {args.json}")
+    return 0
 
 
 def cmd_gui_bench(args) -> int:
@@ -210,6 +265,44 @@ def _cmd_compare(args) -> int:
     from .compare import cmd_compare
 
     return cmd_compare(args)
+
+
+def cmd_calibrate_bvh(args) -> int:
+    """Write the calibration BVH set + expected world positions JSON."""
+    from .calibrate import write_calibration
+
+    out = Path(args.out or "tmp/calibration")
+    s = write_calibration(out)
+    print(f"Wrote calibration BVHs + expected positions to {out}")
+    for name, c in s["cases"].items():
+        print(f"  {name:<13} {c['frames']:>3} frames  {c['description']}")
+        print(f"                BVH round-trip max |error| {c['roundtrip_max_abs_m']:.2e} m")
+    print(f"  expected JSON: {out / 'calibration_expected.json'}")
+    return 0
+
+
+def cmd_check_bvh(args) -> int:
+    """Independent FK check of a BVH (separate parser path, pure Python)."""
+    from .export.independent_fk import check_bvh
+
+    rep = check_bvh(args.bvh, expected=args.expected)
+    print(f"BVH {args.bvh}: {rep['n_frames']} frames, {rep['n_joints']} joints, "
+          f"order {rep['rot_order']}")
+    if "expected_positions" in rep:
+        print(f"  vs expected: max abs error {rep['expected_positions']['max_abs_m']:.3e} m "
+              f"(n={rep['expected_positions']['frames_compared']} frames)")
+    if "bvh2" in rep:
+        print(f"  vs {rep['bvh2']}: max abs error {rep['vs_second']['max_abs_m']:.3e} m "
+              f"({rep['vs_second']['frames_compared']} frames)")
+    if rep.get("rest_state"):
+        t = rep["rest_state"]
+        print(f"  rest pose: l_elbow x {t['l_elbow_x']:+.3f}, r_elbow x {t['r_elbow_x']:+.3f} "
+              f"(left mirror of right: {t['mirror_ok']}); arms horizontal: {t['arms_horizontal']}")
+    if args.json:
+        import json as _json
+        Path(args.json).write_text(_json.dumps(rep, indent=1), encoding="utf-8")
+        print(f"Wrote {args.json}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

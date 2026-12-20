@@ -19,6 +19,7 @@ DEFAULTS: dict = {
     "smoothness": 3,               # 1..5 slider; maps to cleanup + rotation smoothing
     "root_motion": True,
     "ground_and_feet": True,       # M4: ground plane, foot contact, anti-skate, joint limits
+    "avoid_self_intersection": False,  # optional capsule self-collision resolver (m4.self_collision.enabled)
     "hands_enabled": False,        # hands + fingers tracking (tracking.hands.enabled)
     "face_enabled": False,         # head orientation + face blendshapes (experimental)
     "fov_deg": 60.0,
@@ -151,7 +152,9 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     rm["fov_deg"] = float(s["fov_deg"])
     rm["body_height_m"] = float(s["body_height_m"])
     rm["mode"] = "approx" if s["root_motion"] else "off"
-    c.setdefault("m4", {})["enabled"] = bool(s["ground_and_feet"])
+    m4 = c.setdefault("m4", {})
+    m4["enabled"] = bool(s["ground_and_feet"])
+    m4.setdefault("self_collision", {})["enabled"] = bool(s["avoid_self_intersection"])
     tr = c.setdefault("tracking", {})
     tr.setdefault("hands", {})["enabled"] = bool(s["hands_enabled"])
     tr.setdefault("face", {})["enabled"] = bool(s["face_enabled"])
@@ -180,6 +183,7 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
         "skeleton_fit.smooth.polyorder": SMOOTH_PRESETS[int(s["smoothness"])]["polyorder"],
         "root_motion.mode": "approx" if s["root_motion"] else "off",
         "m4.enabled": bool(s["ground_and_feet"]),
+        "m4.self_collision.enabled": bool(s["avoid_self_intersection"]),
         "tracking.hands.enabled": bool(s["hands_enabled"]),
         "tracking.face.enabled": bool(s["face_enabled"]),
         "output.fps": int(s["output_fps"]) or "clip fps",

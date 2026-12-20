@@ -2,6 +2,112 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part A: BVH rest pose T-pose, calibration set, independent FK, Blender check, self-collision resolver
+
+Problem reported by the user: the exported BVH "looks wrong in Blender, the
+model passed through itself".  Hypotheses checked with evidence:
+
+1. **Rest pose takes bone directions from frame 0, not a T-pose — CONFIRMED.**
+   `mocap/export/bvh.py` writes OFFSETs straight from the fit's rest offsets,
+   which are the fitted rest skeleton's *parent-relative* vectors.  The fit's
+   rest skeleton (from `fit_rotations`) uses the frame-0 bone directions (the
+   median bone lengths, but directions that follow the first detected pose).
+   Measured on `tmp/gate/dance_street_hands.bvh` and on
+   `samples/synthetic_walk.bvh`: `l_elbow` OFFSET `[0.056, -0.216, -0.029]`
+   (arm hanging down/back), `r_elbow` `[-0.047, -0.164, 0.13]`, `r_ankle`
+   `[0.106, -0.316, -0.133]` — an arbitrary first-frame pose, not a T-pose.
+   The left/right convention itself was fine (`l_hip.x +0.113`,
+   `r_hip.x -0.113`, left = +X).  Retargeting a non-T-pose rest skeleton onto a
+   T-pose character's rig twists/offsets the limbs, and the Blender importer
+   builds its rest armature from those OFFSETs, so the character starts in a
+   dancer pose and can look like it passes through itself.
+2. **Axis / units / mirror / bone-orientation mismatch with Blender's
+   importer — NOT yet confirmed or rejected (Blender not installed here).**
+   The BVH is written Y-up (+X left, +Z forward), metres, ZXY channels, root
+   with Xposition/Yposition/Zposition; `mocap check-bvh` confirms the independent
+   FK matches.  Blender is Z-up and its importer applies its own conversion.
+   `scripts/blender_check_bvh.py` must be run by the user in their Blender:
+   `blender --background --python scripts/blender_check_bvh.py -- file.bvh out.json --expected file.expected.json`.
+   It imports with the standard Blender BVH importer, evaluates pose-bone world
+   head positions at chosen frames, compares against our FK / expected JSON
+   under both alignments (as-is and Y-up -> Z-up), reports per-joint max error,
+   the rest-skeleton left/right mirror check, and the best alignment.  Until
+   that JSON exists, cross-DCC import remains **unverified**.
+3. **Finger joints / 64-joint hierarchy / End Sites / scale — partly checked.**
+   With fingers on, the writer emits 64 joints (24 body + 40 finger joints),
+   depth-first order, an End Site on every leaf; the independent parser
+   (`mocap/export/independent_fk.py`) reproduces the same hierarchy, parents
+   and parents-before-children order on all calibration files.  Scale is metres
+   (1 unit = 1 m, root translation in metres).  Whether the user's Blender
+   imports leaf/End Site bones as expected is part of the Blender check.
+4. **Genuine self-interpenetration with no collision handling — CONFIRMED
+   (present) and now optionally handled.**  The pipeline had no self-collision
+   handling; on the two real clips, using the capsule proxy (torso radius
+   0.13 m, head 0.11 m, arm 0.045 m, leg 0.07 m; pelvis->spine and
+   spine->neck capsules, neck->head head capsule, arm/leg chains, leg-leg
+   crossing at 2*0.07 m), **every frame** of both clips had at least one
+   penetrating pair at the 3D target level:
+
+   | clip | frames (before) | pairs before (arm_torso / leg_torso / legs_cross) | frames (after) | pairs after | extra joint motion |
+   |---|---|---|---|---|---|
+   | dance_street | 457/457 | 1134 / 1828 / 45 (BVH level) | 199/457 (BVH), 131 (targets) | 364 / 0 / 0 | mean 11.8 cm, max 19.0 cm per frame |
+   | dance_urban | 337/337 | 769 / 1348 / 5 | 144/337 (BVH), 97 (targets) | 266 / 0 / 0 | mean 11.4 cm, max 13.6 cm per frame |
+
+   (before/after pairs at BVH level via `mocap self-collision-check <bvh>`;
+   target-level numbers in `tmp/gate/self_collision_real.json`; the counts
+   differ slightly because the fitter re-fits targets to fixed bone lengths.)
+   The remaining `arm_torso` pairs after resolution are upper arms whose
+   capsule is still near the chest capsule at the shoulder socket (a shoulder
+   attaches at the torso, so a radius sum of 0.175 m is close to the natural
+   shoulder-to-chest distance); the resolver pushes the whole limb rigidly,
+   keeps bone lengths, smooths the correction over 3 frames, and is limited to
+   `max_push_m 0.35`.  **Because it moves the targets by ~11-12 cm on average
+   per frame, it is OFF by default** (`m4.self_collision.enabled: false`);
+   GUI toggle "Avoid self-intersection" (Quality tab row "Self-intersection").
+   Validate visually on more clips before turning it on.
+
+### T-pose rest export (`output.bvh.rest_pose`, default `tpose`)
+
+`mocap/export/rest.py` builds a canonical T-pose rest skeleton (same median
+bone lengths, canonical directions: arms +-X horizontal, legs down, feet +Z,
+spine/head +Y, fingers along the arm with palm down) and recomputes every
+frame's local rotations so the **posed world positions are identical**:
+`W'[t,j]` is the minimal rotation taking the T-pose offset direction to the
+posed legacy bone direction `W[t,j] @ O[j]`, `L'[t,j] = W'[t,parent]^T W'[t,j]`,
+root local rotation kept.  Measured on the street hands BVH: posed FK max
+difference 1.4e-6 m (float32 write precision), same on both synthetic and
+real exports (`rest_pose_report.posed_fk_max_abs_m`); bone lengths unchanged.
+The legacy behaviour is kept as `rest_pose: frame0` (option).  `check-bvh`
+rest-state on the T-pose export: left elbow +0.22 m on +X, right elbow -0.24 m
+on -X, `mirror_ok` True (opposite sides), `arms_horizontal` True;
+`symmetric_lengths` is a separate flag and is False for a real subject (their
+left/right upper arms differ by ~1.5 cm).  On the old frame-0 export,
+`arms_horizontal` is False (arms hang in frame 0's direction).  Real-clip
+T-pose vs frame-0 export, independent FK: max posed difference 3.9e-6 m on
+`synthetic_walk` (`tmp/smoke_pA.bvh` vs `tmp/smoke_pA_f0.bvh`).
+
+### Calibration set + independent FK
+
+`mocap calibrate-bvh --out DIR` writes 6 BVHs + `<case>.expected.json` +
+`calibration_expected.json`: `tpose`, `arm_forward` (left arm 90° forward),
+`knee_bent` (right knee 90°), `spine_twist` (45°), `head_yaw` (45°), `swing`
+(60-frame combined motion).  Expected positions are built by an independent FK
+implementation (`calibrate.fk_independent`, single-axis rotations in channel
+order) and checked against the BVH text via `parse_bvh`/`fk_from_parsed`:
+max |error| 0.0 m on 5 cases, 5e-7 m on `swing`.  `mocap check-bvh` uses a
+second, self-contained parser + FK (`mocap/export/independent_fk.py`: own
+tokenizer, own axis matrices, channels right-multiplied in file order,
+root translation absolute) — agrees with our own FK to 0.0 m on all 6
+calibration BVHs and with every expected JSON to < 1e-5 m.  Sanity values:
+T-pose `l_elbow.x +0.43 / r_elbow.x -0.43`, `arm_forward l_wrist.z 0.68`,
+`knee_bent r_ankle.z -0.42`, `spine_twist l_shoulder [0.113, 0.46, -0.113]`,
+`head_yaw head_top [0, 0.75, 0]`.
+
+Unverified: Blender import (user must run `scripts/blender_check_bvh.py`),
+the visual look of the self-collision resolver, and retargeting in
+Mixamo/Unity/Unreal.  Import/retarget instructions are in README (Added
+Section "Importing the BVH into Blender").
+
 ## Step 8 — Hands/face: fair A/B, bidirectional propagation, fists, glTF, validation, stress (Gate: 2 real clips + 1 synthetic stress clip, **provisional**)
 
 Two real clips again (`dance_street` 457 @30, `dance_urban` 337 @30, 1080x1920

@@ -522,6 +522,14 @@ class MainWindow(QMainWindow):
                              "(root + leg IK) and joint limits (knees, elbows, spine). "
                              "Off = export the raw fitted targets.")
         _add_row(f, "", self.w_m4)
+        self.w_self_collision = QCheckBox("Avoid self-intersection")
+        self.w_self_collision.setToolTip(
+            "Optional capsule self-collision resolver (m4.self_collision): pushes arms/legs "
+            "out of the torso and head and stops the legs crossing, on the body targets before "
+            "the rotation fit. Off by default: on the two real clips it reduced penetrating "
+            "frames (street 457 -> 135, urban 337 -> 97) at the cost of ~11-12 cm mean target "
+            "displacement per frame; validate visually before enabling.")
+        _add_row(f, "", self.w_self_collision)
         self.w_hands = QCheckBox("Hands and fingers")
         self.w_hands.setToolTip("Track both hands (MediaPipe HandLandmarker on full-resolution crops) "
                                 "and fit 3-segment fingers; adds ~60-75 finger joints to the BVH "
@@ -692,6 +700,7 @@ class MainWindow(QMainWindow):
             ("feet", "Feet / ground", "M4: floor at Y=0 (low percentile of the lowest foot point), foot-contact frames (clearance <= contact.height_m and 3D speed <= contact.max_speed_ms), planted feet"),
             ("skate", "Anti-skate", "M4: horizontal foot speed on plant frames before -> after the anti-skate lock; target < 2 cm/s"),
             ("limits", "Joint limits", "M4: knee/elbow ranges after the clamps, damped limb flips, torso lean"),
+            ("self_collision", "Self-intersection", "Optional capsule self-collision resolver (m4.self_collision): frames with interpenetration before -> after, extra joint motion"),
             ("hands", "Hands", "Hand tracking (tracking.hands): detection rate per hand from body-pose wrist assignment, mean MediaPipe confidence, and fit fidelity of the finger fit to the hand landmarks (NOT accuracy)"),
             ("face", "Head / face", "Head/face tracking (tracking.face): detection rate, frames without a face or turned beyond the yaw/pitch limits, and head rotation twist; blendshapes are exported next to the BVH"),
         ):
@@ -836,6 +845,7 @@ class MainWindow(QMainWindow):
         self.w_smooth.setValue(int(s["smoothness"]))
         self.w_root.setChecked(bool(s["root_motion"]))
         self.w_m4.setChecked(bool(s.get("ground_and_feet", True)))
+        self.w_self_collision.setChecked(bool(s.get("avoid_self_intersection", False)))
         self.w_hands.setChecked(bool(s.get("hands_enabled", False)))
         self.w_face.setChecked(bool(s.get("face_enabled", False)))
         self._update_tracking_status()
@@ -858,6 +868,7 @@ class MainWindow(QMainWindow):
         s["smoothness"] = int(self.w_smooth.value())
         s["root_motion"] = bool(self.w_root.isChecked())
         s["ground_and_feet"] = bool(self.w_m4.isChecked())
+        s["avoid_self_intersection"] = bool(self.w_self_collision.isChecked())
         s["hands_enabled"] = bool(self.w_hands.isChecked())
         s["face_enabled"] = bool(self.w_face.isChecked())
         s["fov_deg"] = float(self.w_fov.value())
@@ -1957,6 +1968,16 @@ class MainWindow(QMainWindow):
                 ("; ".join(parts) + f"; flips damped {lim.get('bend_plane_flips_damped', 0)}; "
                  f"torso tilt max {up.get('max_tilt_deg', 0):.1f} deg (clamped {up.get('clamped_frames', 0)})")
                 if parts else "-")
+            sc = m4.get("self_collision") or {}
+            if sc.get("enabled") and ql.get("self_collision") is not None:
+                b, a = sc.get("before") or {}, sc.get("after") or {}
+                em = sc.get("extra_joint_motion_cm") or {}
+                ql["self_collision"].setText(
+                    f"frames with interpenetration {b.get('frames', 0)} -> {a.get('frames', 0)}; "
+                    f"limbs moved on {sc.get('frames_moved', 0)} frames, mean {em.get('mean_overall', 0):.1f} cm "
+                    f"(max {em.get('max', 0):.1f} cm)")
+            elif ql.get("self_collision") is not None:
+                ql["self_collision"].setText("off (Avoid self-intersection unchecked)")
         elif m4:
             ql["feet"].setText("off (Ground and feet unchecked)")
             ql["skate"].setText("off")

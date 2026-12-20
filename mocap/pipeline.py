@@ -106,6 +106,7 @@ class RunResult:
     face_tracks: dict | None = None              # face rotation/blendshape arrays
     face_report: dict = field(default_factory=dict)     # JSON-safe face summary
     gltf_report: dict = field(default_factory=dict)     # glTF export info (last export)
+    rest_pose_report: dict = field(default_factory=dict)  # BVH rest pose used (tpose | frame0)
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -704,13 +705,56 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     if fit.hand_report.get("fingers") and fit.hand_report.get("joints"):
         write_names = fit.hand_report["joints"]
         write_parents = fit.hand_report["parents"]
+    # rest pose: canonical T-pose (default) or the legacy frame-0 bone
+    # directions.  The T-pose keeps the posed world positions identical
+    # (local rotations are recomputed relative to the new rest).
+    rest_pose = str((out.get("bvh") or {}).get("rest_pose", "tpose")).lower()
+    w_offsets, w_euler = fit.offsets, fit.euler
+    result.rest_pose_report = {"rest_pose": rest_pose}
+    if rest_pose == "tpose":
+        from .export.rest import rotate_local_to_rest, tpose_offsets
+        from .skeleton.hand_model import default_hand_local
+
+        w_offsets = tpose_offsets(fit.offsets, list(write_names), list(write_parents),
+                                  hand_fn=lambda side: default_hand_local(side, 0.0))
+        w_euler = rotate_local_to_rest(fit.euler, fit.offsets, w_offsets,
+                                       list(write_parents), skel.channels)
+        result.rest_pose_report["bone_lengths_unchanged"] = bool(
+            np.allclose(np.linalg.norm(w_offsets, axis=1), np.linalg.norm(fit.offsets, axis=1),
+                        atol=1e-9))
+    elif rest_pose != "frame0":
+        raise ValueError(f"unknown output.bvh.rest_pose '{rest_pose}' (tpose | frame0)")
     write_bvh(
-        str(out_path), fit.offsets, fit.euler, write_parents, write_names,
+        str(out_path), w_offsets, w_euler, write_parents, write_names,
         fps=out.get("fps") or result.fps, root_translation=fit.root_translation,
         scale=out.get("scale", 1.0), channels=skel.channels,
         root_motion=out.get("root_motion", True),
         axis_convention=out.get("axis_convention", "Y-up"),
     )
+    # zero fit change: the posed world positions of the T-pose export must
+    # equal the legacy frame-0 export (same local rotations modulo the
+    # constant rest swing)
+    if rest_pose == "tpose":
+        from .export.bvh import fk_from_parsed, parse_bvh
+
+        d_new = parse_bvh(str(out_path))
+        p_new = fk_from_parsed(d_new)
+        from .export.rest import tpose_offsets as _tp
+
+        # legacy world positions from the fit's own offsets/euler
+        from .skeleton.rotations import euler_to_matrix
+
+        _R = euler_to_matrix(fit.euler, skel.channels)
+        _W = np.zeros_like(_R)
+        _P = np.zeros((_R.shape[0], len(write_parents), 3))
+        _root = fit.root_translation if fit.root_translation is not None else np.zeros((_R.shape[0], 3))
+        for _j, _p in enumerate(write_parents):
+            _W[:, _j] = _R[:, _j] if _p < 0 else _W[:, _p] @ _R[:, _j]
+            _off_w = np.einsum("tij,j->ti", _W[:, _j], fit.offsets[_j])
+            _P[:, _j] = _root + _off_w if _p < 0 else _P[:, _p] + _off_w
+        _same = p_new.shape == _P.shape
+        _err = float(np.abs(p_new - _P).max()) if _same else float("inf")
+        result.rest_pose_report["posed_fk_max_abs_m"] = _err
     gcfg = out.get("gltf") or {}
     if gcfg.get("enabled", False):
         from .export.gltf import write_gltf

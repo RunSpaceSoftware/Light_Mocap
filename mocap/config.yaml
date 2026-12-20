@@ -425,12 +425,35 @@ m4:
     # side): a bend-plane normal that turns more than this between frames is
     # damped (never allowed to flip)
     max_bend_plane_step_deg: 70
+  # optional self-intersection resolver (mocap/self_collision.py): capsule
+  # proxies push arms/legs out of the torso/head and stop the legs crossing,
+  # on the body targets BEFORE the rotation fit.  Default off: it moved 11-12 cm
+  # mean per frame on the 2 real clips with a big reduction in penetrating pairs
+  # (street 457 -> 135 frames, urban 337 -> 97 frames; report in
+  # docs/DECISIONS.md Step 9) and needs visual validation on more clips.
+  # GUI toggle "Avoid self-intersection".
+  self_collision:
+    enabled: false
+    passes: 3
+    smooth_frames: 3
+    margin_m: 0.0
+    max_push_m: 0.35
+    torso_radius_m: 0.13
+    head_radius_m: 0.11
+    arm_radius_m: 0.045
+    hand_radius_m: 0.05
+    leg_radius_m: 0.07
 
 output:
   fps: 30
   scale: 1.0               # metres -> unit conversion applied on export
   root_motion: true        # write the root path (approx estimate) in Xposition/Yposition/Zposition
   keyframes: true          # write keyframes at cuts (linear interpolation = source 3D)
+  bvh:
+    # rest-pose skeleton of the BVH: "tpose" = canonical T-pose scaled to the
+    # subject's median bone lengths (rotations recomputed relative to it;
+    # posed positions unchanged) or "frame0" = legacy, frame-0 bone directions
+    rest_pose: tpose
   gltf:
     enabled: false         # also write <bvh>.glb + <bvh>.retarget.json next to the BVH
     face: true             # include the 52 face blendshapes as morph-target animation
