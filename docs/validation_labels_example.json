@@ -1,0 +1,23 @@
+{
+  "_comment": "Fill in the confirmed start/end seconds (from validation_out/hands_preview.png or your own timestamps). gesture/expression names: hands = open_palm, fist, peace, thumbs_up, pointing, count_1..count_5; face = mouth_open, smile, blink, brows_up, look_left, look_right. side is optional ('l' or 'r'; the script picks the side with more detections when omitted). Then run: python scripts/validate_hands_face.py --labels docs/validation_labels_example.json --out validation_out",
+  "hands": [
+    {"gesture": "open_palm", "start_s": 0.0, "end_s": 2.0, "side": "r"},
+    {"gesture": "fist", "start_s": 2.5, "end_s": 4.5, "side": "r"},
+    {"gesture": "peace", "start_s": 5.0, "end_s": 7.0, "side": "r"},
+    {"gesture": "thumbs_up", "start_s": 7.5, "end_s": 9.5, "side": "r"},
+    {"gesture": "count_1", "start_s": 10.0, "end_s": 11.0, "side": "r"},
+    {"gesture": "count_2", "start_s": 11.2, "end_s": 12.2, "side": "r"},
+    {"gesture": "count_3", "start_s": 12.4, "end_s": 13.4, "side": "r"},
+    {"gesture": "count_4", "start_s": 13.6, "end_s": 14.6, "side": "r"},
+    {"gesture": "count_5", "start_s": 14.8, "end_s": 15.8, "side": "r"},
+    {"gesture": "pointing", "start_s": 16.2, "end_s": 18.0, "side": "r"}
+  ],
+  "face": [
+    {"expression": "mouth_open", "start_s": 0.0, "end_s": 2.0},
+    {"expression": "smile", "start_s": 2.5, "end_s": 5.0},
+    {"expression": "blink", "start_s": 5.5, "end_s": 6.5},
+    {"expression": "brows_up", "start_s": 7.0, "end_s": 9.0},
+    {"expression": "look_left", "start_s": 9.5, "end_s": 11.5},
+    {"expression": "look_right", "start_s": 12.0, "end_s": 14.0}
+  ]
+}

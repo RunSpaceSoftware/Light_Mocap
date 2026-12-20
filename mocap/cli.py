@@ -32,6 +32,8 @@ def cmd_run(args) -> int:
     if not src.is_file():
         print(f"error: video file not found: {src}", file=sys.stderr)
         return 2
+    if getattr(args, "gltf", False):
+        cfg.setdefault("output", {}).setdefault("gltf", {})["enabled"] = True
     out = Path(args.out) if args.out else src.with_suffix(".bvh")
     t0 = time.perf_counter()
     progress = _make_progress(sys.stderr.isatty())
@@ -139,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="process a video and write a BVH")
     run.add_argument("video")
     run.add_argument("-o", "--out", help="output BVH path (default: next to the video)")
+    run.add_argument("--gltf", action="store_true",
+                     help="also write .glb (skeleton + face morph targets) and .retarget.json")
     run.add_argument("--config", help="config.yaml path")
     run.set_defaults(func=cmd_run)
 

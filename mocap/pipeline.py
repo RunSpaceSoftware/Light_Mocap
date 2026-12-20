@@ -105,6 +105,7 @@ class RunResult:
     hand_report: dict = field(default_factory=dict)     # JSON-safe hand summary
     face_tracks: dict | None = None              # face rotation/blendshape arrays
     face_report: dict = field(default_factory=dict)     # JSON-safe face summary
+    gltf_report: dict = field(default_factory=dict)     # glTF export info (last export)
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -427,9 +428,18 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
             "r": kp2d[:, idx_body["r_wrist"]].astype(np.float64),
         }
         fs = full_size or (info.width, info.height)
+        prop_report = {"enabled": False}
+        hcfg = (cfg.get("tracking") or {}).get("hands") or {}
+        if (hcfg.get("propagation") or {}).get("enabled", False) and len(raw_hands) == n_frames:
+            from .tracking.hands import propagate_hands
+
+            t_prop = time.perf_counter()
+            raw_hands, prop_report = propagate_hands(video, raw_hands, n_frames, cfg, fs, fps)
+            times.hands += time.perf_counter() - t_prop
         hand_tracks = postprocess_hand(raw_hands, n_frames, cfg, fps,
                                        (info.out_width, info.out_height), fs, body_wrist)
         hand_report = dict(hand_tracks["report"])
+        hand_report["propagation"] = prop_report
         trk = trackers.get("hands")
         if trk is not None:
             hand_report.update({
@@ -443,7 +453,6 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                 "full_res": [int(fs[0]), int(fs[1])],
             })
         # hand length / forearm length sanity warning (both from 3D tracks)
-        hcfg = (cfg.get("tracking") or {}).get("hands") or {}
         wr = hcfg.get("warn_hand_forearm_ratio") or [0.5, 1.0]
         ratios = {}
         for side in ("l", "r"):
@@ -666,7 +675,9 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     if result.face_tracks is not None and face_cfg.get("enabled", False):
         from .skeleton.head_fit import apply_face
 
+        t_ff = time.perf_counter()
         fit, head_rep = apply_face(fit, result.face_tracks, cfg, skel)
+        result.stage_times.face += time.perf_counter() - t_ff
         result.face_report = dict(result.face_report or {})
         result.face_report["head_fit"] = head_rep
         if face_cfg.get("export", True):
@@ -678,8 +689,10 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     if result.hand_tracks is not None and hand_cfg.get("enabled", False):
         from .skeleton.hand_fit import apply_hands
 
+        t_hf = time.perf_counter()
         fit, hand_rep = apply_hands(fit, result.hand_tracks, cfg, result.fps,
                                     skel_cfg, skel)
+        result.stage_times.hands += time.perf_counter() - t_hf
         result.hand_report = dict(result.hand_report or {})
         result.hand_report["fit"] = hand_rep
     result.fit = fit
@@ -698,6 +711,21 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         root_motion=out.get("root_motion", True),
         axis_convention=out.get("axis_convention", "Y-up"),
     )
+    gcfg = out.get("gltf") or {}
+    if gcfg.get("enabled", False):
+        from .export.gltf import write_gltf
+        from .retarget import write_retarget_maps
+
+        glb_path = Path(out_path).with_suffix(".glb")
+        ft = result.face_tracks if gcfg.get("face", True) else None
+        ginfo = write_gltf(fit, list(write_names), list(write_parents), glb_path,
+                           fps=float(out.get("fps") or result.fps),
+                           face_tracks=ft, channels=skel.channels)
+        if gcfg.get("retarget_maps", True):
+            rp = Path(out_path).with_suffix(".retarget.json")
+            write_retarget_maps(rp, list(write_names))
+            ginfo["retarget_map"] = str(rp)
+        result.gltf_report = ginfo
     if stage:
         stage("export", 1.0)
     return Path(out_path)

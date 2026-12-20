@@ -2,6 +2,189 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 8 — Hands/face: fair A/B, bidirectional propagation, fists, glTF, validation, stress (Gate: 2 real clips + 1 synthetic stress clip, **provisional**)
+
+Two real clips again (`dance_street` 457 @30, `dance_urban` 337 @30, 1080x1920
+source, 540x960 output) plus a generated 5-minute 1080p stress clip
+(`tmp/stress/stress_5min_1080p.mp4`, not a real clip).  No ground truth on the
+real clips: all hand numbers are **detection rate** and **flicker** (mean
+frame-to-frame finger-bone direction change in degrees, lower = steadier),
+never accuracy.  The validation clips `hands_gestures.mp4` /
+`face_expressions.mp4` were **not** in `samples/real/` at gate time, so no
+gesture agreement or face detectability numbers exist yet (tooling below).
+
+### 1. Step 1 — A/B flicker on the INTERSECTION of detected frames
+
+Harness `tmp/ab_inter.py` (+ `tmp/ab_inter_pair.py`), data
+`tmp/ab/inter_raw.npz`, `tmp/ab/intersection.json`.  Variants run over the
+same crops; each variant detected a different set of frames, so flicker is now
+measured on the frames **all 9 variants** detected (a "consecutive pair" is
+two consecutive frames both inside the intersection — not necessarily adjacent
+source frames).
+
+| clip | side | intersection | a | b | c | c25 | c25v | r4 | t25 | q | h |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| street | L | 146/381 (38.3%) | 10.31 | 8.46 | 11.67 | 11.62 | 11.26 | 35.61 | 34.54 | 31.24 | 16.55 |
+| street | R | 32/381 (8.4%) | 15.57 | 25.14 | 18.41 | 20.05 | 18.35 | 33.19 | 43.09 | 37.05 | 16.42 |
+| urban | L | 164/281 (58.4%) | 10.01 | 7.55 | 7.00 | 7.00 | 6.56 | 21.69 | 17.88 | 22.89 | 7.16 |
+| urban | R | 144/281 (51.2%) | 16.70 | 9.89 | 11.36 | 11.48 | 10.29 | 25.69 | 28.76 | 38.77 | 11.10 |
+
+(values: mean flicker° inside the intersection; detection rate inside the
+intersection is 100% by construction, overall detection is in the Step 7
+table).  Pairwise vs c25 (each variant scored on the frames it shares with
+c25, `intersection.json: pairwise_vs_c25`): c25 still wins.  On every pair the
+variants with high detection (b/c/c25/c25v) stay within ~1° of c25; the
+rotated/retry/predicted-centre variants (r4/t25/q) stay 2.4-5.6x worse on the
+same frames (street L 31-36° vs 10.9-11.8°), and RTMPose h is worse than c25
+on every pair except street L/R where it detects far fewer frames (h keeps
+only the easy ones).  Implication: the Step 7 flicker numbers were not an
+artefact of detection sets; c25 remains the choice.  Intersections are small
+(street R: 32/381), so the absolute values are provisional.
+
+### 2. Step 2 — Offline bidirectional hand propagation (`mocap/tracking/hands.py: propagate_hands`, `tracking.hands.propagation`
+
+enabled: true; A/B `tmp/ab_prop.py` -> `tmp/ab/prop_ab.json`)
+
+Starts from high-confidence plausible detections (seeds, score >= 0.85),
+walks every gap <= 45 frames forward from the left seed and backward from the
+right seed.  Each missing frame is re-detected by a stateless IMAGE
+HandLandmarker on a tight crop centred on the **previous accepted hand
+landmarks** (ROI side = max(landmark bbox, 0.8 x hand size) x 2, not the body
+wrist).  A hit is kept only if it agrees with the neighbouring real detection:
+wrist step <= 0.45 hand sizes, distance to the linearly interpolated gap-end
+wrist <= 0.6 hand sizes (when both ends are real), chain-length ratio
+0.7-1.3, mean direction change of the 15 finger bones <= 45 deg, shape
+plausible, score >= 0.5.  Forward and backward candidates are merged (higher
+score wins).  Only the first `fwd_frames` (16) frames after a seed and the
+last `bwd_frames` (8) before a seed are buffered (JPEG, <= 120 MB), decoded
+one at a time; the first stress run buffered 11k frames of a 5-minute clip
+(still under the cap) and this cap was added for time.
+
+| clip | side | det before -> after | non-real share | flicker on the old detected set (intersection) | flicker on the new frames | ROI calls / accepted |
+|---|---|---|---|---|---|---|
+| street | L | 81.8% -> 82.5% (+3) | 22.1% -> 21.0% | 11.14° -> 11.11° | n/a (0 adjacent pairs) | 90 / 26 (both sides) |
+| street | R | 49.2% -> 54.3% (+23) | 59.1% -> 53.4% | 20.05° -> 19.39° | 12.27° | |
+| urban | L | 95.3% -> 96.1% (+3) | 5.3% -> 4.5% | 6.53° -> 6.49° | 7.95° | 8 / 3 (both sides) |
+| urban | R | 99.1% -> 99.1% | 1.8% -> 1.8% | 10.01° -> 10.01° | n/a | |
+
+Urban detection and flicker did not get worse, so propagation is accepted.
+Cost: +1.1 s street (15.6 vs 14.5 s), +3.2 s urban (11.5 vs 8.3 s) in the A/B
+runs.  **The street R target (>= 70%) is still not met** (54.3%).  Why: 21 of
+the 44 gaps on street R hit no re-detection at all and the rest are rejected
+by wrist/size/shape continuity — the hand is blurred by motion, crossed by the
+other arm, or below the model's resolution on street footage, so a re-crop of
+the same pixels cannot find it.  Footage that would move the number: higher
+resolution / closer framing (hands > 100 px), less motion blur (higher
+shutter speed or fps), hands not occluded at the crossings the target clip
+contains.
+
+### 3. Step 3 — Fist / curl check (2D finger geometry, `hand_curl_metrics`, `tracking.hands.fist`, `fist_flex_deg: 65`)
+
+Per finger: bend = sum of the two phalanx bend angles (degrees), chord =
+|tip - MCP| / sum of the three segment lengths.  A finger is **curled** when
+bend >= 90 deg AND chord <= 0.80, **extended** when bend <= 50 deg AND chord
+>= 0.85, else partial.  A hand is a **fist** when >= 4 of index/middle/ring/
+pinky are curled (the thumb is not counted).  MediaPipe's 3D hand world
+landmarks were tried first and gave 85-90% "fists" (useless); the 2D
+landmark geometry separates open (bend 0-30, chord ~1.0) from fists (bend
+150-180, chord 0.2-0.6) cleanly.
+
+Fist-aware gaps (`postprocess_hand`): if a detected neighbour of a missing
+frame is a fist, the gap still predicts by interpolation (so a return is
+continuous) but the **fade target is the fist rest pose** (`fist_flex_deg`)
+instead of the relaxed open hand, the clip-end extrapolation does not carry
+the open-shape velocity, and `fist` is reported per frame (GUI strip,
+reports).  Before/after on `dance_street` (`tmp/step3_fist_ab.py` ->
+`tmp/gate/street_fist_before_after.png` / `.json`): 42 non-tracked frames
+change; left 5 gap frames (mean 16.4 px, max 25.2 px at frame 219 faded),
+right 37 gap frames (mean 19.8 px, max 37.9 px at frames 233/267/297/407);
+fist-detected frames street L 141 / R 124, fist-output L 161 / R 266 (of 457).
+The preview shows a hand behind the body (frames 233/267/297/407) now
+predicted as a curled hand instead of an open palm, and the left hand at
+frames 217-220 (fist held near the chest) kept as a fist through the gap.
+Limits: the fist check sees only 2D geometry; a fist whose 2D projection
+looks open (hand facing the camera) is missed, and a detected fist that is
+actually noise still counts.
+
+### 4. Step 4 — Validation clips (BLOCKED: files not provided)
+
+`samples/real/hands_gestures.mp4` and `samples/real/face_expressions.mp4`
+were not present when the gate was assembled.  `scripts/validate_hands_face.py`
+is ready: without labels it runs the pipeline and writes
+`validation_out/hands_preview.png` (timestamped frames to confirm segments)
+and lists candidate segments; with `--labels` (format in
+`docs/validation_labels_example.json`) it reports, for hands, detection rate,
+per-finger flexion (bend°, chord), extended/curled fraction per finger,
+template agreement per labelled gesture and a confusion-style compensated
+table (rows labelled, columns classified; open_palm == count_5 and pointing ==
+count_1 in finger states alone, stated in the report); for face it reports
+jawOpen / mouthSmile / eyeBlink / browInnerUp (plus eye gaze and yaw) per
+labelled window against a baseline, with `validation_out/face_response.png`
+and a detectable / not-detectable call.  Run:
+`python scripts/validate_hands_face.py --labels docs/validation_labels_example.json --out validation_out`.
+
+### 5. Step 5 — glTF (.glb), retarget maps, stress test
+
+glTF 2.0 binary export (`mocap/export/gltf.py`, `output.gltf.enabled` or
+`mocap run --gltf`): 64 joint nodes when fingers are on (24 body +
+hand_l/r + 40 finger joints), each node's translation is R_local @ offset
+(BVH FK: pos[j] = pos[parent] + R_world[j] @ offset[j]) and rotation is the
+local quaternion, LINEAR samplers at fps.  A skinned marker mesh (one small
+octahedron per joint) is included so Blender/Unity see an armature.  Face:
+placeholder head ellipsoid with 52 ARKit morph targets named after the
+blendshapes and a `weights` animation channel (some targets are hand-shaped,
+others zero — replace the mesh with a real character head for a visible
+face).  `mocap/retarget.py` writes `<bvh>.retarget.json` with maps for
+Mixamo, Rigify, Unity Humanoid and Unreal (body + 3 phalanges per finger;
+hand_l/hand_r, heels and finger tips listed as unmapped; axis notes per
+target).  Round trip (`tmp/gltf_check.py` -> `tmp/gate/gltf/roundtrip.json`):
+read back both clips' `.glb`, FK from the node hierarchy + animation vs the
+BVH: position error mean 0.000 mm, p95 0.000 mm, max 0.0001 mm; rotation
+error 0.000°; morph weight error 0.0 (457 / 337 frames), names match;
+file 1.08 MB (street, 457 frames, 64 joints, 52 morphs) and 0.84 MB (urban).
+Blender itself is **not installed**, so the Blender import and retargeting
+in Mixamo/Rigify/Unity/Unreal are **unverified**; README has the steps.
+
+Stress test (`tmp/stress_run.py`, `tmp/stress/stress_summary.json`): 5-min
+1080p (1920x1080 @30, 9000 frames, 44.8 MB) built from both dance clips
+(seven 5-6 s fully black "person left" intervals at 28-33, 122-127, 212-218 s
+and two 8 s "second person enters" intervals with a second dancer overlaid
+on the left at 60-68 and 180-188 s; synthetic composition, not a real
+multi-person capture).  Hands + face + fingers + propagation on:
+
+| 5-min 1080p, 9000 frames, hands+face+fingers | value |
+|---|---|
+| pipeline (decode → fit) | 291.5 s |
+| BVH export (fit + 64-joint hand fit + write) | 158.5 s |
+| total | 450.0 s = 1.50x realtime |
+| stage times | pose 94.7 s, hands 212.8 s (tracking ~172 s, propagation 40.8 s, hand fit ~52 s of which most is per-frame Python loops in `hand_fit`), face 58.8 s, model load 0.75 s |
+| pose rate | 95.0 FPS (i5-12400, MediaPipe full, 960 px) |
+| peak RAM | guard 619 MB, sampled RSS 629 MB (limit 4000 MB; no stage > 1.5 GB) |
+| body detection | 8514/9000 frames = 94.6% (the 486 missing are the 7 black intervals + the frames where the second dancer was the more confident pose) |
+| hands | L detection 70.4%, R 35.5%; propagation 341 ROI calls, 66 accepted (11 both) |
+| face | 94.3% tracked, 510 hidden (the black intervals), 120 turned away, 48 held, 18 faded |
+| BVH | 18.0 MB |
+
+Limits in the stress run: the output frame is 960x540 (the 1920 wide frame is
+scaled to max_side 960), face/hand are still tracked on the full-resolution
+frame.  Behaviour: when the person is blacked out the body is undetected,
+hands fade within predict_frames + fade_frames to relaxed and the face holds /
+fades; on return the body re-detects on the first frame (no jump; wrist
+position matches the pre-leave position inside the repeated clip).  With the
+second person on screen MediaPipe returns one pose (the confident one — by
+confidence the primary dancer keeps it; no identity switch was seen: wrist
+positions at entry/exit shift < 16 px, the face stays tracked ~96%), the
+second dancer is ignored, and nothing crashes.  **Single-person selection /
+identity is not implemented**: a second person is simply not tracked, and if
+they are more confident than the primary the pose (and crops) follow them.
+
+### 6. Not changed / known limits
+
+- Street R detection 54.3% (< 70% target), non-real share 53.4% (> 15%).
+- Validation clips missing: no gesture agreement / face detectability numbers.
+- Blender / Mixamo / Rigify / Unity / Unreal import unverified here.
+- glTF placeholder meshes (markers, head ellipsoid) are visuals only.
+
 ## Step 7 — Hands: detection + robustness, face visibility (Gate: 2 real clips, **provisional**)
 
 Two real clips again (`dance_street` 457 @30, `dance_urban` 337 @30, 1080x1920

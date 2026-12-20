@@ -239,7 +239,27 @@ output, bench limits). Paths inside it resolve against the project root.
   (interpolated between neighbouring detections, linear extrapolation clamped
   to 0.25 x hand size at the clip ends) -> longer gaps fade to the relaxed
   rest hand (`faded` -> `relaxed`) and return with a 4-frame `blend_in`
-  (quaternion SLERP from rest).  No frozen "hold" state any more.  Fitting
+  (quaternion SLERP from rest).  No frozen "hold" state any more.  Step 8
+  additions (all measured, see `docs/DECISIONS.md` Step 8):
+  (1) **offline bidirectional propagation** (`tracking.hands.propagation`,
+  `enabled: true`): from high-confidence seeds (score >= 0.85) walk gaps
+  <= `max_gap` 45 frames forward and `fwd_frames` 16 / backward `bwd_frames` 8
+  on a tight crop centred on the previous/next accepted hand landmarks
+  (stateless IMAGE landmarker, ROI 2x max(landmark bbox, 0.8 hand size)); a
+  hit is kept only when it agrees with the neighbour on wrist step (<= 0.45
+  hand sizes), distance to the interpolated gap-end wrist (<= 0.6), hand
+  size ratio (0.7-1.3), finger-bone direction change (<= 45 deg), shape
+  plausibility and score >= 0.5.  Result on the two clips: street L 81.8 ->
+  82.5%, street R 49.2 -> 54.3% (non-real share 59.1 -> 53.4%), urban L
+  95.3 -> 96.1%, urban R 99.1%; flicker unchanged or lower on the shared
+  frames; +1-3 s.  (2) **fist / curl check** (`hand_curl_metrics`, from 2D
+  landmarks: bend = sum of phalanx bend angles, chord = |tip-MCP| / segment
+  sum; curled = bend >= 90 deg AND chord <= 0.80, extended = bend <= 50 AND
+  chord >= 0.85; fist = >= 4 of index/middle/ring/pinky curled): if a detected
+  neighbour of a gap is a fist, the gap's fade target is the fist rest pose
+  (`fist_flex_deg` 65) instead of the relaxed open hand.  Before/after on
+  `dance_street`: 42 non-tracked frames change (up to 37.9 px at the hand),
+  fist output L 161 / R 266 frames.  Fitting
   (`mocap/skeleton/hand_fit.py`): palm-plane wrist orientation (twist about
   the forearm axis, position-preserving) and with `fingers: true` 40 finger
   joints (`<side>_<finger>_<segment>`, 20 per hand; anatomical limits from
@@ -252,13 +272,16 @@ output, bench limits). Paths inside it resolve against the project root.
   wrist palm twist.  Body-only runs (toggle off) never change.  On the two
   real clips (provisional, 2 clips, no ground truth, fit fidelity and
   detection rate only): with the chosen settings (`mode: per_hand_video`,
-  `min_confidence: 0.25`) hand detection L 81.8% / R 49.2% on `dance_street`
-  and L 95.3% / R 99.1% on `dance_urban` (baseline single landmarker:
-  72.2/45.7 and 96.1/97.6 at threshold 0.5).  Targets were >= 85% per hand on
-  `dance_urban`-like footage (met: 95.3/99.1) and >= 70% per hand on
-  `dance_street` (L met 81.8%, R **not met** 49.2%) and < 15% of frames
+  `min_confidence: 0.25`, propagation on) hand detection L 82.5% / R 54.3% on
+  `dance_street` and L 96.1% / R 99.1% on `dance_urban` (before step 8:
+  81.8/49.2 and 95.3/99.1; baseline single landmarker: 72.2/45.7 and
+  96.1/97.6 at threshold 0.5).  Targets were >= 85% per hand on
+  `dance_urban`-like footage (met) and >= 70% per hand on `dance_street`
+  (L met 82.5%, R **not met** 54.3%) and < 15% of frames
   held/faded/relaxed (urban met; street L met, street R **not met**:
-  predicted 37.9% + blend 8.3% + faded 9.2% + relaxed 3.7%).  Finger fit
+  predicted 35.0% + blend 7.7% + faded 8.5% + relaxed 2.2%).  An intersection
+  re-analysis of the Step 7 A/B table showed the chosen setting still wins
+  when every variant is scored on the same detected frames.  Finger fit
   fidelity 3.2-4.0 cm.  Finger tracking from one camera is noisy and limited
   by hand pixel size (hands are 114-158 px here): fists, blur, hands behind
   the body, hands crossing each other / near the face fail and become
@@ -388,12 +411,60 @@ onto a mesh:
    `--no-create-missing` only drives a pre-made ARKit shape-key set).
 4. Set the scene frame rate to the clip fps (30) and press Space. The shape
    keys play back the expression curves; the head rotation comes from the BVH.
-5. glTF export with morph targets is planned for the glTF milestone (not yet
-   implemented).
+5. glTF export with morph targets: use `mocap run clip.mp4 --gltf` and import
+   the `.glb` (see "glTF (.glb) export" below); `scripts/blender_apply_face.py`
+   stays the way to key the blendshapes onto an existing character mesh.
 
 Blender is not installed in this environment, so the in-Blender run is
 **unchecked**; the script's name matching, file parsing and keyframing logic
 are covered with a fake `bpy` in `tests/test_hands_face.py`.
+
+## glTF (.glb) export, retarget maps, validation, stress test (Step 8)
+
+- **`.glb`** (`mocap/export/gltf.py`; `output.gltf.enabled: true` or
+  `mocap run clip.mp4 --gltf`): glTF 2.0 binary with one node per joint (64
+  with fingers on, 24 body-only), local rotation + translation
+  (`R_local @ offset`, the BVH FK convention) animation at the clip fps, a
+  skinned marker mesh (one octahedron per joint so an armature/skeleton is
+  imported), and — when the face stage ran — a placeholder head ellipsoid
+  with the 52 ARKit blendshapes as morph targets and a `weights` animation
+  channel.  Only some morph deltas are shaped (jawOpen, mouthSmile, eyeBlink,
+  browInnerUp, ...); replace the mesh with a real character head for a visible
+  face — the animation data (the weights) is what transfers.  Read-back
+  check `mocap.export.gltf.verify_glb` on both real clips: FK position error
+  max 0.0001 mm, rotation error 0.000 deg, morph weight error 0.0 (see
+  `tmp/gate/gltf/roundtrip.json`).
+- **Retarget maps** (`mocap/retarget.py`, written next to the .glb as
+  `<name>.retarget.json`): Mixamo (`mixamorig:*`), Rigify metarig deform
+  bones, Unity Humanoid (`HumanBodyBones`), Unreal mannequin names, body +
+  three phalanges per finger, with unmapped helpers (`hand_l/hand_r`, heels,
+  finger tips) and axis notes.  The target rig's own retargeter still does
+  the axis alignment.
+- **Blender steps (.glb)**: `File > Import > glTF 2.0` the `.glb`; it arrives
+  as an armature (`pelvis` ... `r_pinky_tip`) plus a `skeleton_markers` mesh
+  parented to it, and (with face data) a `face_head` mesh with 52 shape keys
+  whose weights are animated.  For Mixamo/Rigify/Unity/Unreal use
+  `<name>.retarget.json` as the bone map in their retargeter (Blender:
+  Rigify/auto-rig or a Copy Rotation constraint per mapped pair; Mixamo:
+  upload the BVH and map `mixamorig:` names; Unity: Humanoid avatar
+  auto-map by name; Unreal: IK Retargeter with the map).  **Blender, Mixamo,
+  Unity and Unreal are not installed here: the imports and retargets are
+  unverified**; only the own `.glb` read-back and the map contents are tested.
+- **Validation clips** (`scripts/validate_hands_face.py`): put
+  `samples/real/hands_gestures.mp4` and `samples/real/face_expressions.mp4`
+  in place, run `python scripts/validate_hands_face.py --out validation_out`
+  (lists candidate segments + `hands_preview.png`), confirm the timestamps in
+  a labels JSON (format in `docs/validation_labels_example.json`) and rerun
+  with `--labels`.  Outputs per-gesture finger flexion, extended/curled
+  pattern agreement and a confusion-style table (agreement with labelled
+  gestures), and face response plots (jawOpen, mouthSmile, eyeBlink,
+  browInnerUp, gaze/yaw) with detectable/not-detectable calls.  **The two
+  clips were not present at Step 8 gate time, so no results exist yet.**
+- **Stress test** (5 min 1080p, 9000 frames, synthetic composition of the
+  two real clips with black "person left" intervals and an overlaid second
+  dancer; `tmp/stress/stress_summary.json`): see `docs/DECISIONS.md` Step 8
+  §5 for time, peak RAM and the leave/return/two-person behaviour (single
+  person only; a second person is ignored unless they are more confident).
 
 ## Recording tips (also the basis for the in-app help)
 

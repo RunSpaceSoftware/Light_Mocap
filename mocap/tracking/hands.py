@@ -130,6 +130,95 @@ def _segments_cross(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) 
     return (o1 * o2 < 0) and (o3 * o4 < 0)
 
 
+CURL_FINGERS = {
+    "thumb": (1, 2, 3, 4),
+    "index": (5, 6, 7, 8),
+    "middle": (9, 10, 11, 12),
+    "ring": (13, 14, 15, 16),
+    "pinky": (17, 18, 19, 20),
+}
+CURL_FINGERS_ORDER = ("thumb", "index", "middle", "ring", "pinky")
+
+
+def _bend_deg(a: np.ndarray, b: np.ndarray) -> float:
+    """Angle between two 2D/3D direction vectors, degrees."""
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-9 or nb < 1e-9:
+        return 0.0
+    c = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+    return float(np.degrees(np.arccos(c)))
+
+
+def hand_curl_metrics(pts: np.ndarray, hcfg: dict | None = None) -> dict:
+    """Fist / curled-finger geometry of a 21-landmark hand in 2D pixels
+    (relative geometry only; 2D phalanx directions are much steadier than
+    MediaPipe's hand world landmarks on fingers).
+
+    Per finger (thumb, index, middle, ring, pinky):
+      bend_deg  = sum of the bend angles between the 3 phalanx segments
+                  (0 = straight finger, ~180 = tightly curled)
+      chord     = |tip - mcp| / (sum of the 3 segment lengths)
+                  (1 = straight, ~0.3-0.6 = curled)
+    Finger state: "curled" when bend >= fist.curl_bend_deg AND chord <=
+    fist.curl_chord; "extended" when bend <= fist.ext_bend_deg AND chord >=
+    fist.ext_chord; otherwise "partial".  `fist` is True when at least
+    fist.min_fingers of the four fingers (index, middle, ring, pinky; the
+    thumb is excluded from the count) are curled.  Thresholds come from
+    tracking.hands.fist in config.yaml.  Returns bend/chord per finger,
+    state per finger, curled/extended lists, `curl_score` (mean 0..1
+    closedness) and `fist`."""
+    cfg = (hcfg or {}).get("fist", {}) or {}
+    curl_chord = float(cfg.get("curl_chord", 0.80))
+    curl_bend = float(cfg.get("curl_bend_deg", 90.0))
+    ext_chord = float(cfg.get("ext_chord", 0.85))
+    ext_bend = float(cfg.get("ext_bend_deg", 50.0))
+    min_fingers = int(cfg.get("min_fingers", 4))
+    p = np.asarray(pts, dtype=np.float64)
+    out = {"bend_deg": {}, "chord": {}, "state": {}, "curled": [], "extended": [],
+           "fist": False, "curl_score": 0.0, "n_curled": 0}
+    if p.ndim != 2 or p.shape[0] < 21 or p.shape[1] < 2 or not np.isfinite(p[:21, :2]).all():
+        return out
+    curled = []
+    extended = []
+    bend_all = {}
+    chord_all = {}
+    state_all = {}
+    scores = []
+    for finger in CURL_FINGERS_ORDER:
+        a, b, c, d = (p[i] for i in CURL_FINGERS[finger])
+        v1, v2, v3 = b - a, c - b, d - c
+        l1, l2, l3 = (float(np.linalg.norm(v)) for v in (v1, v2, v3))
+        bend = _bend_deg(v1, v2) + _bend_deg(v2, v3)
+        total = l1 + l2 + l3
+        chord = float(np.linalg.norm(d - a)) / total if total > 1e-9 else 1.0
+        bend_all[finger] = bend
+        chord_all[finger] = chord
+        if bend >= curl_bend and chord <= curl_chord:
+            st = "curled"
+            curled.append(finger)
+        elif bend <= ext_bend and chord >= ext_chord:
+            st = "extended"
+            extended.append(finger)
+        else:
+            st = "partial"
+        state_all[finger] = st
+        # closedness: 0 extended .. 1 curled
+        c_score = float(np.clip((1.0 - chord) / max(1.0 - curl_chord, 1e-3), 0.0, 1.0))
+        b_score = float(np.clip(bend / max(curl_bend * 1.5, 1.0), 0.0, 1.0))
+        scores.append(0.6 * c_score + 0.4 * b_score)
+    main_curled = sum(1 for f in ("index", "middle", "ring", "pinky") if f in curled)
+    out["bend_deg"] = bend_all
+    out["chord"] = chord_all
+    out["state"] = state_all
+    out["curled"] = curled
+    out["extended"] = extended
+    out["n_curled"] = main_curled
+    out["curl_score"] = float(np.mean(scores)) if scores else 0.0
+    out["fist"] = bool(main_curled >= min_fingers)
+    return out
+
+
 def hand_plausibility(pts_full: np.ndarray, hand_size: float,
                       world_rel: np.ndarray | None = None,
                       hcfg: dict | None = None) -> tuple[bool, list[str]]:
@@ -385,9 +474,11 @@ class HandTracker:
                 self.rejected += 1
                 return None
             self.flagged += 1
+        curl = hand_curl_metrics(pts_full, self.cfg)
         return {"pts_full": pts_full, "world_cam": hit.get("world"),
                 "score": score, "label": hit.get("label", ""),
-                "plausible": bool(ok), "reasons": reasons}
+                "plausible": bool(ok), "reasons": reasons,
+                "fist": bool(curl["fist"]), "curl": curl}
 
     def _try_orientations(self, full_bgr, cx, cy, side_px, hs, side, timestamp,
                           angles, predicted_center: bool) -> dict | None:
@@ -473,6 +564,359 @@ class HandTracker:
         self._rtm = None
 
 
+# ------------------------------------------------------------------ propagation
+_PROP_BONES = ((5, 6), (6, 7), (7, 8), (9, 10), (10, 11), (11, 12), (13, 14),
+               (14, 15), (15, 16), (17, 18), (18, 19), (19, 20), (1, 2), (2, 3), (3, 4))
+
+
+def _bone_dirs(pts: np.ndarray) -> np.ndarray:
+    """Unit 2D direction of the 15 finger bones (21,2|3) -> (15,2)."""
+    p = np.asarray(pts, dtype=np.float64)
+    if p.ndim == 2 and p.shape[1] > 2:
+        p = p[:, :2]
+    out = np.zeros((len(_PROP_BONES), 2), dtype=np.float64)
+    for k, (a, b) in enumerate(_PROP_BONES):
+        v = p[b] - p[a]
+        n = float(np.linalg.norm(v))
+        if n > 1e-9:
+            out[k] = v / n
+    return out
+
+
+def _shape_diff_deg(pts_a: np.ndarray, pts_b: np.ndarray) -> float:
+    """Mean direction change (degrees) of the 15 finger bones between two
+    hands; translation/scale invariant."""
+    da = _bone_dirs(pts_a)
+    db = _bone_dirs(pts_b)
+    dots = np.clip(np.sum(da * db, axis=1), -1.0, 1.0)
+    return float(np.degrees(np.arccos(dots)).mean())
+
+
+def _chain_len(pts: np.ndarray) -> float:
+    p = np.asarray(pts, dtype=np.float64)
+    return float(np.linalg.norm(p[9] - p[0]) + np.linalg.norm(p[10] - p[9])
+                 + np.linalg.norm(p[11] - p[10]) + np.linalg.norm(p[12] - p[11]))
+
+
+def _buffer_gap_frames(video_path, wanted: set[int], cfg: dict, max_mb: float):
+    """Second streaming decode pass: buffer only the missing frames we may
+    re-detect as JPEG (bounded memory, ~0.15-0.3 MB per 1080p frame).  Returns
+    (dict index->BGR, stats).  Full-resolution frames are needed because the
+    ROI crops are tiny; the pass never keeps more than one decoded frame at a
+    time beyond the buffered JPEGs."""
+    import cv2
+    from ..io import video_reader
+    import time as _time
+
+    t0 = _time.perf_counter()
+    store: dict[int, bytes] = {}
+    total = 0
+    cap_bytes = int(max_mb * 1024 * 1024)
+    truncated = 0
+    last = max(wanted) if wanted else -1
+    if wanted:
+        st = video_reader.stream_video(
+            video_path, max_side=int(cfg["video"].get("max_side", 960)),
+            queue_size=int(cfg["video"].get("queue_size", 8)),
+            target_fps=cfg["video"].get("constant_fps"), keep_full=True)
+        for fr in st:
+            if fr.index > last:
+                break
+            if fr.index in wanted:
+                full = fr.full_image if fr.full_image is not None else fr.image
+                ok, buf = cv2.imencode(".jpg", full, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                if ok and total + len(buf) <= cap_bytes:
+                    store[fr.index] = bytes(buf.tobytes())
+                    total += len(buf)
+                else:
+                    truncated += 1
+    return store, {"frames": len(store), "mb": round(total / 1e6, 1),
+                   "truncated": int(truncated), "time_s": round(_time.perf_counter() - t0, 2)}
+
+
+def propagate_hands(video_path, raw: list, n_frames: int, cfg: dict, full_size,
+                    fps: float = 30.0) -> tuple[list, dict]:
+    """Offline bidirectional ROI propagation of hand detections across gaps.
+
+    Starts from high-confidence, plausible detections (seeds) and walks
+    forward (and backward) through each gap.  For every missing frame the crop
+    is centred on the previous/next accepted hand landmarks (a hand-landmark
+    ROI, not the body wrist), the model re-detects on that tight crop, and the
+    result is kept only when it agrees with the neighbouring detection on:
+      - wrist position continuity (step and linear interpolation between the
+        gap boundaries, x hand size),
+      - hand size (wrist->middle-tip chain length ratio),
+      - finger shape (mean direction change of the 15 finger bones),
+      - shape plausibility and score.
+    Forward and backward candidates are merged (higher score wins).  Returns
+    (new_raw, report); raw is modified copies of the per-frame dicts only where
+    a propagated detection was accepted (`propagated`: "fwd"/"bwd"/"both")."""
+    import time as _time
+    hcfg = (cfg.get("tracking") or {}).get("hands") or {}
+    pc = hcfg.get("propagation") or {}
+    report = {"enabled": bool(pc.get("enabled", False)), "l": {}, "r": {}}
+    if not pc.get("enabled", False):
+        return raw, report
+    t0 = _time.perf_counter()
+    max_gap = int(pc.get("max_gap", 45))
+    seed_conf = float(pc.get("seed_conf", 0.85))
+    roi_scale = float(pc.get("roi_scale", 2.0))
+    min_roi_ratio = float(pc.get("min_roi_hand_ratio", 0.8))
+    max_wrist = float(pc.get("max_wrist_jump", 0.45))
+    interp_wrist = float(pc.get("interp_wrist_jump", 0.6))
+    size_lo, size_hi = (float(x) for x in pc.get("size_ratio", (0.7, 1.3)))
+    max_shape = float(pc.get("max_finger_angle_deg", 45.0))
+    min_score = float(pc.get("min_score", 0.5))
+    world_axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, 1, 2)))
+    raw = [dict(r) if isinstance(r, dict) else {} for r in raw]
+    recs = {s: [raw[t].get(s) if isinstance(raw[t], dict) else None for t in range(n_frames)]
+            for s in ("l", "r")}
+
+    def is_seed(r):
+        return (r is not None and float(r.get("score", 0.0)) >= seed_conf
+                and bool(r.get("plausible", True)))
+
+    # plan gaps per side: only the frames near the seed can pass the wrist /
+    # plausibility checks, so buffer only the first `fwd_len` frames after the
+    # left seed and the last `bwd_len` frames before the right seed (bounds the
+    # buffered bytes on long videos: the 5-minute stress clip buffered 11k
+    # frames before this cap)
+    fwd_len = max(1, int(pc.get("fwd_frames", 16)))
+    bwd_len = max(1, int(pc.get("bwd_frames", 8)))
+    plans = {}
+    wanted: set[int] = set()
+    for side in ("l", "r"):
+        rs = recs[side]
+        real = [r is not None for r in rs]
+        gaps = []
+        t = 0
+        while t < n_frames:
+            if real[t]:
+                t += 1
+                continue
+            a = t
+            while t < n_frames and not real[t]:
+                t += 1
+            b = t - 1
+            if b - a + 1 > max_gap:
+                continue
+            left = a - 1 if a > 0 and real[a - 1] else None
+            right = b + 1 if b + 1 < n_frames and real[b + 1] else None
+            fwd_ok = left is not None and is_seed(rs[left])
+            bwd_ok = right is not None and is_seed(rs[right])
+            if not fwd_ok and not bwd_ok:
+                continue
+            gaps.append({"a": a, "b": b, "left": left, "right": right,
+                         "fwd_ok": fwd_ok, "bwd_ok": bwd_ok})
+            if fwd_ok:
+                for f in range(a, min(b, a + fwd_len - 1) + 1):
+                    wanted.add(f)
+            if bwd_ok:
+                for f in range(max(a, b - bwd_len + 1), b + 1):
+                    wanted.add(f)
+        plans[side] = gaps
+
+    store, buf_stats = _buffer_gap_frames(
+        video_path, wanted, cfg, float(pc.get("buffer_mb", 120)))
+    # tiny LRU of full-res decoded frames (<= 2 frames, ~12 MB at 1080p):
+    # never keep a whole decode cache in memory (HARD RULE 3)
+    dec_cache: dict[int, np.ndarray] = {}
+
+    def frame_at(t: int):
+        if t in dec_cache:
+            return dec_cache[t]
+        import cv2
+        buf = store.get(t)
+        if buf is None:
+            return None
+        img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
+        while len(dec_cache) >= 2:
+            dec_cache.pop(next(iter(dec_cache)))
+        dec_cache[t] = img
+        return img
+
+    # one stateless IMAGE landmarker for ROI re-detection
+    from ..config import resolve
+    from pathlib import Path
+    import mediapipe as mp
+    from mediapipe.tasks.python import BaseOptions
+    from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
+
+    model_path = Path(resolve(cfg, hcfg.get("model", "models/hand_landmarker.task")))
+    if not model_path.is_file():
+        raise MissingModelError(
+            f"Hand model not found: '{model_path}'. "
+            "Run: python scripts/download_models.py --only hands")
+    lm = HandLandmarker.create_from_options(HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path),
+                                 cpu_num_threads=int(pc.get("threads", 4))),
+        running_mode=RunningMode.IMAGE, num_hands=1,
+        min_hand_detection_confidence=float(pc.get("min_confidence", hcfg.get("min_confidence", 0.25))),
+        min_hand_presence_confidence=float(pc.get("min_confidence", hcfg.get("min_confidence", 0.25))),
+        min_tracking_confidence=float(pc.get("min_confidence", hcfg.get("min_confidence", 0.25))),
+    ))
+
+    calls = 0
+
+    def try_frame(frame, ref_rec, side, t, all_recs, left, right, t_from, t_to, direction):
+        nonlocal calls
+        if frame is None:
+            return None, "no_frame"
+        ref = np.asarray(ref_rec["pts_full"], dtype=np.float64)
+        hs = float(ref_rec["hand_size"])
+        x0, y0 = ref[:, 0].min(), ref[:, 1].min()
+        x1, y1 = ref[:, 0].max(), ref[:, 1].max()
+        side_px = max(float(x1 - x0), float(y1 - y0), min_roi_ratio * hs) * roi_scale
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        crop = CropView(frame, cx, cy, side_px, 0.0)
+        calls += 1
+        rgb = np.ascontiguousarray(crop.image[:, :, ::-1])
+        res = lm.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+        if not res.hand_landmarks:
+            return None, "miss"
+        hl = res.hand_landmarks[0]
+        ch, cw = crop.image.shape[:2]
+        pts_crop = np.array([(lm_.x * cw, lm_.y * ch) for lm_ in hl], dtype=np.float64)
+        pts = crop.to_full(pts_crop)
+        if not np.isfinite(pts).all():
+            return None, "invalid"
+        world_cam = None
+        world_rel = None
+        if getattr(res, "hand_world_landmarks", None) and res.hand_world_landmarks:
+            world_cam = np.array([(lm_.x, lm_.y, lm_.z)
+                                  for lm_ in res.hand_world_landmarks[0]], dtype=np.float64)
+            w = _axis_convert(world_cam, world_axes)
+            world_rel = w - w[0]
+        score = 0.5
+        label = ""
+        if getattr(res, "handedness", None) and res.handedness:
+            score = float(res.handedness[0][0].score)
+            label = str(res.handedness[0][0].category_name)
+        if score < min_score:
+            return None, "score"
+        # size continuity
+        chain_new = _chain_len(pts)
+        chain_ref = _chain_len(ref)
+        if chain_ref <= 1e-9 or chain_new <= 1e-9:
+            return None, "size"
+        ratio = chain_new / chain_ref
+        if ratio < size_lo or ratio > size_hi:
+            return None, "size"
+        hs_new = hs * ratio
+        # wrist continuity: step from the reference accepted frame, and linear
+        # interpolation between the gap boundaries when both are real
+        wr_new = pts[0]
+        tol_ref = max_wrist * hs
+        if float(np.linalg.norm(wr_new - ref[0])) > tol_ref:
+            return None, "wrist"
+        if left is not None and right is not None and all_recs[left] is not None and all_recs[right] is not None:
+            u = (t - left) / float(max(right - left, 1))
+            wr_l = np.asarray(all_recs[left]["pts_full"], dtype=np.float64)[0]
+            wr_r = np.asarray(all_recs[right]["pts_full"], dtype=np.float64)[0]
+            expected = (1.0 - u) * wr_l + u * wr_r
+            if float(np.linalg.norm(wr_new - expected)) > interp_wrist * hs:
+                return None, "wrist_interp"
+        # finger shape continuity with the reference neighbour
+        if _shape_diff_deg(pts, ref) > max_shape:
+            return None, "shape"
+        # plausibility
+        ok, reasons = hand_plausibility(pts, hs_new, world_rel, hcfg)
+        if not ok:
+            return None, "plausible"
+        curl = hand_curl_metrics(pts, hcfg)
+        rec = {"pts_full": pts, "world_cam": world_cam, "score": score, "label": label,
+               "plausible": True, "reasons": reasons, "fist": bool(curl["fist"]),
+               "curl": curl, "hand_size": hs_new, "crop_side": float(crop.side),
+               "crop_box": [float(crop.origin[0]), float(crop.origin[1]), float(crop.side)],
+               "redetect": False, "angle": 0.0, "center_predicted": True,
+               "propagated": direction, "prop_score": score,
+               "prop_seed_score": float(ref_rec.get("score", 0.0)),
+               "prop_gap": [int(left if left is not None else -1),
+                            int(right if right is not None else -1)],
+               "prop_from": int(t_from), "prop_to": int(t_to)}
+        return rec, "ok"
+
+    top_stats = {"gaps": 0, "gap_frames": 0, "roi_calls": 0, "accepted": 0,
+                 "fwd": 0, "bwd": 0, "both": 0, "rejected": {}}
+
+    for side in ("l", "r"):
+        rs = recs[side]
+        side_stats = {"gaps": len(plans[side]), "gap_frames": 0, "fwd_candidates": 0,
+                      "bwd_candidates": 0, "accepted": 0, "fwd": 0, "bwd": 0, "both": 0,
+                      "rejected": {}}
+        for gp in plans[side]:
+            a, b, left, right = gp["a"], gp["b"], gp["left"], gp["right"]
+            side_stats["gap_frames"] += b - a + 1
+            top_stats["gap_frames"] += b - a + 1
+            fwd: dict[int, dict] = {}
+            bwd: dict[int, dict] = {}
+            if gp["fwd_ok"]:
+                prev_idx = left
+                prev_rec = rs[left]
+                for t in range(a, min(b, a + fwd_len - 1) + 1):
+                    rec, why = try_frame(frame_at(t), prev_rec, side, t, rs, left, right,
+                                         left, right, "fwd")
+                    if rec is not None:
+                        fwd[t] = rec
+                        prev_idx = t
+                        prev_rec = rec
+                        side_stats["fwd_candidates"] += 1
+                    else:
+                        side_stats["rejected"]["fwd_" + why] = side_stats["rejected"].get("fwd_" + why, 0) + 1
+                        break  # chain broken: stop forward walk
+            if gp["bwd_ok"]:
+                next_idx = right
+                next_rec = rs[right]
+                for t in range(b, max(a, b - bwd_len + 1) - 1, -1):
+                    rec, why = try_frame(frame_at(t), next_rec, side, t, rs, left, right,
+                                         right, left, "bwd")
+                    if rec is not None:
+                        bwd[t] = rec
+                        next_idx = t
+                        next_rec = rec
+                        side_stats["bwd_candidates"] += 1
+                    else:
+                        side_stats["rejected"]["bwd_" + why] = side_stats["rejected"].get("bwd_" + why, 0) + 1
+                        break
+            for t in range(a, b + 1):
+                rf, rb = fwd.get(t), bwd.get(t)
+                if rf is None and rb is None:
+                    continue
+                if rf is not None and rb is not None:
+                    # both validated individually: prefer the higher score
+                    chosen = rf if rf["score"] >= rb["score"] else rb
+                    chosen = dict(chosen)
+                    chosen["propagated"] = "both"
+                    side_stats["both"] += 1
+                else:
+                    chosen = rf if rf is not None else rb
+                    side_stats["fwd" if rf is not None else "bwd"] += 1
+                raw[t][side] = chosen
+                rs[t] = chosen
+                side_stats["accepted"] += 1
+
+        report[side] = side_stats
+        for k in ("gaps", "gap_frames"):
+            top_stats[k] = top_stats.get(k, 0) + side_stats[k]
+        top_stats["accepted"] += side_stats["accepted"]
+        top_stats["both"] += side_stats["both"]
+        top_stats["fwd"] += side_stats["fwd"]
+        top_stats["bwd"] += side_stats["bwd"]
+    lm.close()
+    top_stats["roi_calls"] = int(calls)
+    top_stats["buffer"] = buf_stats
+    top_stats["time_s"] = round(_time.perf_counter() - t0, 2)
+    top_stats["params"] = {"max_gap": max_gap, "seed_conf": seed_conf,
+                           "roi_scale": roi_scale, "max_wrist_jump": max_wrist,
+                           "interp_wrist_jump": interp_wrist,
+                           "size_ratio": [size_lo, size_hi],
+                           "max_finger_angle_deg": max_shape,
+                           "min_score": min_score}
+    report.update(top_stats)
+    report["enabled"] = True
+    return raw, report
+
+
 # ------------------------------------------------------------------ temporal
 def _norm_hand_size(records: list[dict | None]) -> float:
     sizes = [r["hand_size"] for r in records if r is not None]
@@ -531,6 +975,8 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
         state = np.zeros(n_frames, dtype=np.int8)
         weight = np.zeros(n_frames, dtype=np.float64)
         relaxed = default_hand_local(side, flex)
+        fist_flex = float(hcfg.get("fist_flex_deg", 65.0))
+        relaxed_fist = default_hand_local(side, fist_flex)
         wrist2d = body_wrist_out.get(side)
         if wrist2d is None:
             wrist2d = np.zeros((n_frames, 2))
@@ -545,6 +991,10 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
         detected_world = np.zeros((n_frames, HAND_JOINTS, 3), dtype=np.float64)
         relaxed_rel2d = relaxed[:, :2] * scale2d * np.array([1.0, -1.0])
         relaxed_pose = (relaxed_rel2d, relaxed)
+        fist_rel2d = relaxed_fist[:, :2] * scale2d * np.array([1.0, -1.0])
+        fist_pose = (fist_rel2d, relaxed_fist)
+        fist_detected = np.zeros(n_frames, dtype=bool)
+        fist_out = np.zeros(n_frames, dtype=bool)
         for t in range(n_frames):
             r = recs[t]
             if r is None:
@@ -552,6 +1002,10 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
             pfull = np.asarray(r["pts_full"], dtype=np.float64)
             p2d = pfull * np.array([sx, sy])
             detected_rel2d[t] = p2d - wrist2d[t]
+            curl_t = r.get("curl")
+            if curl_t is None:
+                curl_t = hand_curl_metrics(pfull, hcfg)
+            fist_detected[t] = bool(r.get("fist", curl_t.get("fist", False)))
             wc = r.get("world_cam")
             if wc is not None:
                 ww = _axis_convert(wc, world_axes)
@@ -586,7 +1040,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
             elif len(prev_idx):
                 a = int(prev_idx[-1])
                 pa = (detected_rel2d[a], detected_world[a])
-                if len(prev_idx) > 1:
+                if len(prev_idx) > 1 and not fist_detected[a]:
                     a2 = int(prev_idx[-2])
                     v = ((detected_rel2d[a] - detected_rel2d[a2]) * (t - a) / max(a - a2, 1),
                          (detected_world[a] - detected_world[a2]) * (t - a) / max(a - a2, 1))
@@ -596,6 +1050,8 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                         v = (v[0] * (cap / n2), v[1] * (cap / n2))
                     pose = (pa[0] + v[0], pa[1] + v[1])
                 else:
+                    # single neighbour or a fist at the clip end: keep the
+                    # fist shape (follows the body wrist, no shape drift)
                     pose = pa
             else:
                 b = int(next_idx[0])
@@ -623,24 +1079,33 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                     w = a
                 last_good = new_pose
                 gap = 0
+                fist_out[t] = fist_detected[t]
             else:
                 gap += 1
+                pi = det_ts[det_ts < t]
+                ni = det_ts[det_ts > t]
+                fist_near = bool((len(pi) and fist_detected[int(pi[-1])])
+                                 or (len(ni) and fist_detected[int(ni[0])]))
+                target = fist_pose if (fist_near and last_good is not None) else relaxed_pose
                 if last_good is not None and gap <= predict_frames:
                     disp = predict_at(t)
                     st = STATE_PREDICTED
                     w = max(0.3, 1.0 - 0.07 * gap)
+                    fist_out[t] = fist_near
                 elif last_good is not None and gap <= predict_frames + fade_frames:
                     k = gap - predict_frames
                     a = k / float(fade_frames)
                     base = predict_at(t)
-                    disp = ((1 - a) * base[0] + a * relaxed_pose[0],
-                            (1 - a) * base[1] + a * relaxed_pose[1])
+                    disp = ((1 - a) * base[0] + a * target[0],
+                            (1 - a) * base[1] + a * target[1])
                     st = STATE_FADED
                     w = max(0.0, 1.0 - a)
+                    fist_out[t] = fist_near
                 else:
                     disp = relaxed_pose
                     st = STATE_RELAXED
                     w = 0.0
+                    fist_out[t] = False
             last_disp = disp
             state[t] = st
             weight[t] = w
@@ -648,7 +1113,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                 pts2d[t] = wrist2d[t] + disp[0]
                 world_rel[t] = disp[1]
             else:
-                world_rel[t] = relaxed
+                world_rel[t] = disp[1]
         n_det = int(detected.sum())
         out_frames = int(np.isin(state, (STATE_TRACKED, STATE_PREDICTED, STATE_BLEND)).sum())
         st_counts = {STATE_NAMES[k]: int((state == k).sum()) for k in range(len(STATE_NAMES))}
@@ -665,11 +1130,13 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
             "handedness_labels": labels,
             "handedness_label_mismatch": int(label_mismatch),
             "hand_size_px": float(hand_size_full),
+            "fist_detected_frames": int(fist_detected.sum()),
+            "fist_output_frames": int(fist_out.sum()),
         }
         result[side] = {
             "state": state, "detected": detected, "score": score,
             "score_detected": score_raw, "pts2d": pts2d, "world_rel": world_rel,
-            "weight": weight,
+            "weight": weight, "fist": fist_out, "fist_detected": fist_detected,
         }
     report = {
         "backend": cfg.get("tracking", {}).get("hands", {}).get("backend", "mediapipe"),

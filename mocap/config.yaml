@@ -102,6 +102,40 @@ tracking:
     blend_frames: 4            # ease a returning hand in over this many frames (no pop)
     fade_frames: 6             # fade to the relaxed pose after the predicted gap
     relaxed_flex_deg: 15       # finger flexion of the relaxed pose used when not tracked
+    # fist / curl check (2D finger geometry, no model): a finger is curled
+    # when bend >= curl_bend_deg AND tip-to-MCP chord / segment sum <=
+    # curl_chord; extended when bend <= ext_bend_deg AND chord >= ext_chord;
+    # a hand is a fist when >= min_fingers of index/middle/ring/pinky are
+    # curled (thumb not counted).  Fist neighbours make a short gap predict /
+    # fade toward a fist instead of an open hand.
+    fist:
+      curl_bend_deg: 90
+      curl_chord: 0.80
+      ext_bend_deg: 50
+      ext_chord: 0.85
+      min_fingers: 4
+    fist_flex_deg: 65          # flexion of the fist fallback pose (all finger joints)
+    # offline bidirectional propagation across gaps: start from high-confidence
+    # detections, re-detect on tight hand-landmark ROI crops forwards and
+    # backwards, keep only results that agree with the neighbouring detection
+    # on wrist position + interpolation, hand size and finger shape (A/B in
+    # docs/DECISIONS.md; enabled after it beat the baseline on both clips)
+    propagation:
+      enabled: true
+      max_gap: 45              # only propagate across gaps up to this many frames
+      fwd_frames: 16           # max frames walked forward from the left seed
+      bwd_frames: 8            # max frames walked backward from the right seed
+      seed_conf: 0.85          # seed / neighbour real detection score
+      min_score: 0.5           # minimum handedness score of a propagated hit
+      min_confidence: 0.25     # IMAGE landmarker threshold on the ROI crop
+      roi_scale: 2.0           # ROI side = max(landmark bbox, min_roi_hand_ratio * hs) * roi_scale
+      min_roi_hand_ratio: 0.8
+      max_wrist_jump: 0.45     # max wrist step from the reference frame, x hand size
+      interp_wrist_jump: 0.6   # max distance to the interpolated gap-boundary wrist, x hand size
+      size_ratio: [0.7, 1.3]   # accepted hand chain length ratio vs reference
+      max_finger_angle_deg: 45 # max mean finger-bone direction change vs reference
+      buffer_mb: 120           # max JPEG bytes buffered for gap frames
+      threads: 4
     # anatomical limits (degrees); flexion is positive towards the palm
     limits:
       finger_mcp_flex: [-20, 90]
@@ -397,6 +431,10 @@ output:
   scale: 1.0               # metres -> unit conversion applied on export
   root_motion: true        # write the root path (approx estimate) in Xposition/Yposition/Zposition
   keyframes: true          # write keyframes at cuts (linear interpolation = source 3D)
+  gltf:
+    enabled: false         # also write <bvh>.glb + <bvh>.retarget.json next to the BVH
+    face: true             # include the 52 face blendshapes as morph-target animation
+    retarget_maps: true    # write Mixamo / Rigify / Unity Humanoid / Unreal maps JSON
 
 bench:
   threads: 4               # intra-op threads ("use all cores" = 0)

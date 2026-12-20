@@ -1096,3 +1096,287 @@ def test_blender_face_script_helpers_and_apply(tmp_path, monkeypatch):
     assert ns.create_missing is True
     ns2 = mod.parse_args(["--face", str(fp), "--no-create-missing"])
     assert ns2.create_missing is False
+
+
+# ------------------------------------------------------- step 8: fists / curl
+def _synthetic_hand_px(flex_deg: float, side: str = "r") -> np.ndarray:
+    """default_hand_local projected to 2D pixels around (200, 200)."""
+    h = default_hand_local(side, flex_deg)
+    return h[:, :2] * 1000.0 + np.array([200.0, 200.0])
+
+
+def _hand_rec(pts_full: np.ndarray, side: str = "r", fist: bool | None = None) -> dict:
+    from mocap.tracking.hands import hand_curl_metrics
+
+    cfg = load_config()["tracking"]["hands"]
+    m = hand_curl_metrics(pts_full, cfg)
+    return {"pts_full": pts_full, "world_cam": None, "score": 0.95,
+            "label": "Right" if side == "r" else "Left", "hand_size": 85.0,
+            "plausible": True, "fist": bool(m["fist"]) if fist is None else fist,
+            "curl": m}
+
+
+def test_curl_metrics_open_fist_and_partial():
+    from mocap.tracking.hands import hand_curl_metrics
+
+    hcfg = load_config()["tracking"]["hands"]
+    open_m = hand_curl_metrics(_synthetic_hand_px(0.0), hcfg)
+    assert open_m["fist"] is False
+    assert open_m["n_curled"] == 0
+    assert set(open_m["extended"]) == {"thumb", "index", "middle", "ring", "pinky"}
+    assert all(v == "extended" for v in open_m["state"].values())
+    fist_m = hand_curl_metrics(_synthetic_hand_px(65.0), hcfg)
+    assert fist_m["fist"] is True
+    assert fist_m["n_curled"] == 4
+    for f in ("index", "middle", "ring", "pinky"):
+        assert fist_m["state"][f] == "curled"
+        assert fist_m["bend_deg"][f] >= 90.0
+        assert fist_m["chord"][f] <= 0.8
+    # relaxed flex (15 deg) is not a fist
+    rel_m = hand_curl_metrics(_synthetic_hand_px(15.0), hcfg)
+    assert rel_m["fist"] is False
+    # degenerate / non-finite input is handled without raising
+    bad = hand_curl_metrics(np.full((21, 2), np.nan), hcfg)
+    assert bad["fist"] is False and bad["curled"] == []
+
+
+def test_fist_aware_gap_predicts_and_fades_toward_fist():
+    import copy
+    from mocap.tracking.hands import postprocess_hand
+
+    n = 12
+    raw_on = [{} for _ in range(n)]
+    raw_off = [{} for _ in range(n)]
+    p_open = _synthetic_hand_px(0.0)
+    p_fist = _synthetic_hand_px(70.0)
+    # detections: frame 0 open, frame 5 fist; gaps 1..4 and 6..11
+    for raw, check in ((raw_on, True), (raw_off, False)):
+        raw[0] = {"r": _hand_rec(p_open, "r", fist=False)}
+        raw[5] = {"r": _hand_rec(p_fist, "r", fist=check)}
+    cfg = load_config()
+    cfg = copy.deepcopy(cfg)
+    cfg["tracking"]["hands"].update({"predict_frames": 2, "fade_frames": 3,
+                                     "blend_frames": 1, "fist_flex_deg": 65.0})
+    bw = {"l": np.zeros((n, 2)), "r": np.zeros((n, 2))}
+    out_on = postprocess_hand(raw_on, n, cfg, 30.0, (400, 400), (400, 400), bw)
+    out_off = postprocess_hand(raw_off, n, cfg, 30.0, (400, 400), (400, 400), bw)
+    tr_on, tr_off = out_on["r"], out_off["r"]
+    assert tr_on["state"][7] == STATE_PREDICTED
+    assert bool(tr_on["fist"][7]) is True
+    assert bool(tr_off["fist"][7]) is False
+    # clip-end prediction after a fist keeps the fist shape (no open drift)
+    fist_shape = tr_on["pts2d"][5] - np.zeros((21, 2))  # wrist at (0,0) in this setup? compare relative
+    rel_on = tr_on["pts2d"][7] - tr_on["pts2d"][7][0]
+    rel_fist = p_fist[:, :2] - p_fist[0, :2]
+    assert np.allclose(rel_on, rel_fist, atol=0.5)
+    rel_off = tr_off["pts2d"][7] - tr_off["pts2d"][7][0]
+    assert float(np.linalg.norm(rel_off - rel_fist)) > 1.0
+    # long gap after the fist: fade target is the fist pose (not relaxed open)
+    assert tr_on["state"][10] == STATE_FADED or tr_on["state"][10] == STATE_RELAXED
+    rel10_on = tr_on["pts2d"][10] - tr_on["pts2d"][10][0]
+    rel10_off = tr_off["pts2d"][10] - tr_off["pts2d"][10][0]
+    assert float(np.linalg.norm(rel10_on - rel_fist)) < float(np.linalg.norm(rel10_off - rel_fist))
+    # after predict+fade (gap > 5) the hand falls back to relaxed open
+    assert tr_on["state"][11] == STATE_RELAXED and bool(tr_on["fist"][11]) is False
+    assert out_on["report"]["r"]["fist_detected_frames"] == 1
+    assert out_on["report"]["r"]["fist_output_frames"] >= 3
+
+
+def test_propagation_disabled_and_shape_metric():
+    import copy
+    from mocap.tracking.hands import _shape_diff_deg, propagate_hands
+
+    cfg = copy.deepcopy(load_config())
+    cfg["tracking"]["hands"]["propagation"]["enabled"] = False
+    raw = [{"l": None, "r": None} for _ in range(4)]
+    out, rep = propagate_hands("missing.mp4", raw, 4, cfg, (100, 100))
+    assert out is raw and rep["enabled"] is False
+    p0 = _synthetic_hand_px(0.0)
+    p1 = _synthetic_hand_px(70.0)
+    assert _shape_diff_deg(p0, p0) < 1e-6
+    assert _shape_diff_deg(p0, p1) > 20.0
+
+
+# --------------------------------------------------------- step 8: glTF export
+def test_gltf_export_roundtrip_and_morph_weights(tmp_path):
+    from types import SimpleNamespace
+
+    from mocap.export.gltf import ARKIT_52, read_glb, verify_glb, write_gltf
+
+    T = 6
+    offsets = np.array([[0.0, 0.0, 0.0], [0.0, 0.8, 0.0], [0.2, 0.3, 0.0]])
+    parents = [-1, 0, 1]
+    names = ["root", "mid", "tip"]
+    rng = np.random.default_rng(3)
+    euler = rng.uniform(-0.4, 0.4, size=(T, 3, 3))
+    root_tr = np.stack([np.linspace(0, 1, T), np.zeros(T), np.zeros(T)], axis=1)
+    fit = SimpleNamespace(offsets=offsets, euler=euler, root_translation=root_tr)
+    bs = rng.uniform(0, 1, size=(T, len(ARKIT_52)))
+    face_tracks = {"blendshapes": bs, "blendshape_names": list(ARKIT_52)}
+    glb = tmp_path / "rig.glb"
+    info = write_gltf(fit, names, parents, glb, fps=30.0, face_tracks=face_tracks)
+    assert glb.is_file() and info["joints"] == 3
+    assert info["face"]["morph_targets"] == 52
+    gl = read_glb(glb)
+    js = gl["json"]
+    assert js["asset"]["version"] == "2.0"
+    assert js["skins"][0]["joints"] == [0, 1, 2]
+    assert len(js["animations"]) == 1
+    # 3 joints x (rotation + translation) + 1 face weights channel
+    assert len(js["animations"][0]["channels"]) == 7
+    face_mesh = [m for m in js["meshes"] if m["name"] == "face_head"][0]
+    assert len(face_mesh["primitives"][0]["targets"]) == 52
+    assert face_mesh["extras"]["targetNames"] == list(ARKIT_52)
+    # write matching BVH + face JSON and check the read-back error
+    bvh = tmp_path / "rig.bvh"
+    write_bvh(str(bvh), offsets, euler, parents, names, fps=30.0,
+              root_translation=root_tr, channels="ZXY")
+    face_json = tmp_path / "rig.face.json"
+    face_json.write_text(json.dumps({"blendshapes": bs.tolist(),
+                                     "blendshape_names": list(ARKIT_52)}), encoding="utf-8")
+    rt = verify_glb(glb, bvh, face_json)
+    assert rt["frames_compared"] == T
+    assert rt["position_error_mm"]["max"] < 0.01
+    assert rt["rotation_error_deg"]["max"] < 0.01
+    assert rt["face_weight_error"]["max_abs"] < 1e-6
+    assert rt["face_weight_error"]["names_match"] is True
+    assert rt["n_morph_targets"] == 52
+
+
+def test_retarget_maps_cover_targets_and_fingers():
+    from mocap.retarget import build_retarget_maps
+
+    base = list(load_config()["skeleton"]["joints"])
+    finger_names = [d[0] for d in all_finger_joints()]
+    maps = build_retarget_maps(base + finger_names)["maps"]
+    for t in ("mixamo", "rigify", "unity_humanoid", "unreal"):
+        assert t in maps
+        assert maps[t]["joints"].get("pelvis")
+        assert "hand_l" in maps[t]["unmapped_source"]
+    assert maps["mixamo"]["joints"]["l_index_mcp"] == "mixamorig:LeftHandIndex1"
+    assert maps["rigify"]["joints"]["l_index_mcp"] == "index.01.L"
+    assert maps["unity_humanoid"]["joints"]["l_index_mcp"] == "Left Index Proximal"
+    assert maps["unreal"]["joints"]["l_index_mcp"] == "index_01_l"
+    # finger tips are leaves with no target bone
+    assert "l_index_tip" in maps["mixamo"]["unmapped_source"]
+
+
+# --------------------------------------------------- step 8: validation tooling
+def test_validation_gesture_classifier_and_face_signals():
+    import importlib.util
+
+    from mocap.export.gltf import ARKIT_52
+
+    spec = importlib.util.spec_from_file_location(
+        "validate_hands_face", Path(__file__).resolve().parents[1] /
+        "scripts" / "validate_hands_face.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ext = {f: "extended" for f in mod.FINGERS}
+    fist = {f: "curled" for f in mod.FINGERS}
+    peace = {"thumb": "partial", "index": "extended", "middle": "extended",
+             "ring": "curled", "pinky": "curled"}
+    assert mod.classify_gesture(ext)[0] == "open_palm"
+    assert "count_5" in mod.classify_gesture(ext)[1]
+    assert mod.classify_gesture(fist)[0] == "fist"
+    assert mod.classify_gesture(peace)[0] == "peace"
+    assert mod.template_violations(peace, mod.TEMPLATES["peace"]) == (0, 4)
+    assert mod.classify_gesture({"thumb": "partial", "index": "extended",
+                                 "middle": "partial", "ring": "curled",
+                                 "pinky": "curled"})[0] == "unclear"
+    assert mod.norm_gesture("peace_sign") == "peace"
+    assert mod.norm_expression("jaw_open") == "mouth_open"
+
+    bs = np.zeros((5, len(ARKIT_52)))
+    bs[:, ARKIT_52.index("jawOpen")] = [0.1, 0.2, 0.8, 0.2, 0.1]
+    bs[:, ARKIT_52.index("mouthSmileLeft")] = [0, 0.1, 0.4, 0.1, 0]
+    bs[:, ARKIT_52.index("mouthSmileRight")] = [0, 0.1, 0.4, 0.1, 0]
+    sig = mod.face_signals({"blendshapes": bs, "blendshape_names": list(ARKIT_52),
+                            "yaw": np.array([0, 0, 15, 0, 0], dtype=float)})
+    assert np.allclose(sig["jawOpen"], [0.1, 0.2, 0.8, 0.2, 0.1])
+    assert np.allclose(sig["mouthSmile"], [0, 0.1, 0.4, 0.1, 0])
+    assert sig["yaw"][2] == 15
+
+
+def test_fist_neighbour_gap_uses_fist_rest_pose():
+    import copy
+    from mocap.tracking.hands import postprocess_hand
+
+    n = 20
+    raw = [{} for _ in range(n)]
+    p_fist = _synthetic_hand_px(70.0)
+    raw[2] = {"r": _hand_rec(p_fist, "r", fist=True)}
+    cfg = copy.deepcopy(load_config())
+    cfg["tracking"]["hands"].update({"predict_frames": 8, "fade_frames": 6, "blend_frames": 4})
+    bw = {"l": np.zeros((n, 2)), "r": np.zeros((n, 2))}
+    out = postprocess_hand(raw, n, cfg, 30.0, (400, 400), (400, 400), bw)
+    tr = out["r"]
+    # gap of 13 frames after the fist: predicted 8, faded 5, then the clip
+    # end extrapolates the last detection (fist) instead of relaxing to open
+    assert tr["state"][10] == STATE_PREDICTED
+    assert tr["state"][15] == STATE_FADED
+    rel15 = tr["pts2d"][15] - tr["pts2d"][15][0]
+    rel_fist = p_fist - p_fist[0]
+    # the faded hand stays closer to the fist shape than to the relaxed open
+    from mocap.skeleton.hand_model import default_hand_local
+    open_rel = default_hand_local("r", 15.0)[:, :2]
+    open_rel = open_rel / np.linalg.norm(open_rel[9]) * np.linalg.norm(rel_fist[9])
+    assert np.linalg.norm(rel15 - rel_fist) < np.linalg.norm(rel15 - open_rel)
+    # states before any detection are relaxed (no backward fill without a seed)
+    assert tr["state"][0] == STATE_RELAXED
+
+
+def test_long_hand_gap_propagation_is_bounded():
+    """The propagation buffer only takes the frames near the seeds, so a long
+    gap (a person leaving the frame) does not buffer the whole video."""
+    import copy
+    import mocap.tracking.hands as hm
+
+    cfg = copy.deepcopy(load_config())
+    cfg["tracking"]["hands"]["propagation"].update({"enabled": True, "max_gap": 45,
+                                                    "fwd_frames": 3, "bwd_frames": 2})
+    n = 60
+    p = _synthetic_hand_px(0.0)
+    rec = _hand_rec(p, "r")
+    raw = [{"l": None, "r": None} for _ in range(n)]
+    raw[5] = {"l": None, "r": rec}
+    raw[40] = {"l": None, "r": rec}
+    # gap frames 6..39: only frames 6,7,8 (fwd) and 38,39 (bwd) should be wanted
+    seen: dict = {}
+
+    def fake_buffer(video_path, wanted, cfg_, max_mb):
+        seen["wanted"] = sorted(wanted)
+        return {}, {"frames": 0, "mb": 0.0, "truncated": 0, "time_s": 0.0}
+
+    orig = hm._buffer_gap_frames
+    hm._buffer_gap_frames = fake_buffer
+
+    class _FakeLM:
+        def detect(self, img):
+            raise AssertionError("no detection expected: no frames buffered")
+
+        def close(self):
+            pass
+
+    class _Opts:
+        def __init__(self, **kw):
+            pass
+
+    orig_lm = None
+    try:
+        import mediapipe
+        from mediapipe.tasks.python.vision import HandLandmarker
+        orig_lm = HandLandmarker.create_from_options
+        HandLandmarker.create_from_options = staticmethod(lambda opts: _FakeLM())
+        out, rep = hm.propagate_hands("missing.mp4", raw, n, cfg, (100, 100))
+    finally:
+        hm._buffer_gap_frames = orig
+        if orig_lm is not None:
+            from mediapipe.tasks.python.vision import HandLandmarker
+            HandLandmarker.create_from_options = staticmethod(orig_lm)
+    # gap 6..39 limited to 6,7,8 (fwd 3) and 38,39 (bwd 2); the clip-start gap
+    # 0..4 limited to the 2 frames before the seed (3, 4); the clip-end gap
+    # 41..59 limited to 3 frames after the seed (41, 42, 43)
+    assert seen["wanted"] == [3, 4, 6, 7, 8, 38, 39, 41, 42, 43]
+    assert rep["enabled"] is True and rep["accepted"] == 0
