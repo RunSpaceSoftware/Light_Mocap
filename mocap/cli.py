@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+
 import time
 from pathlib import Path
+
+import numpy as np
 
 from . import __version__
 from .config import load_config, resolve
@@ -193,6 +196,15 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--json", help="write the report as JSON here")
     chk.set_defaults(func=cmd_check_bvh)
 
+    hd = sub.add_parser("hands-diag", help="hand diagnostics: twist, palm sign, foreshortening, steps, plots, worst 20 frames")
+    hd.add_argument("video", nargs="?", help="video clip (hands tracking forced on)")
+    hd.add_argument("--from-npz", help="diagnose a saved capture npz (instead of running the video)")
+    hd.add_argument("--out", default="validation_out/hands_diag", help="output folder")
+    hd.add_argument("--config", help="config.yaml path")
+    hd.add_argument("--jump-deg", type=float, default=20.0, help="rotation step (deg/frame) counted as a jump")
+    hd.add_argument("--save-npz", help="also save the hand tracks + fitted skeleton to this npz")
+    hd.set_defaults(func=cmd_hands_diag)
+
     sce = sub.add_parser("self-collision-check",
                          help="report capsule self-intersections of a BVH (before/after)")
     sce.add_argument("bvh")
@@ -200,6 +212,68 @@ def build_parser() -> argparse.ArgumentParser:
     sce.add_argument("--json", help="write the report as JSON here")
     sce.set_defaults(func=cmd_self_collision)
     return p
+
+
+def cmd_hands_diag(args) -> int:
+    """Per-frame hand diagnostics (wrist twist, palm sign, palm-to-camera angle,
+    finger foreshortening, score/state, rotation steps), plots and worst-20
+    frames."""
+    import json as _json
+
+    from .hand_diag import diagnose_capture, plot_capture, report_json
+
+    out = Path(args.out or "validation_out/hands_diag")
+    out.mkdir(parents=True, exist_ok=True)
+    if args.from_npz:
+        arr = np.load(args.from_npz)
+        stem = Path(args.from_npz).stem
+        fps = float(arr["fps"]) if "fps" in arr else 30.0
+    else:
+        if not args.video:
+            raise MocapError("hands-diag needs a video or --from-npz <file>.npz")
+        vid = Path(args.video)
+        cfg = load_config(args.config) if args.config else load_config()
+        cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = True
+        from .pipeline import export_bvh, run_pipeline
+
+        res = run_pipeline(vid, cfg)
+        export_bvh(res, cfg, out / (vid.stem + ".bvh"))
+        arr = {"fps": np.array(res.fps), "width": np.array(res.width), "height": np.array(res.height)}
+        for side in ("l", "r"):
+            tr = res.hand_tracks[side]
+            for k in ("state", "detected", "score", "score_detected", "pts2d", "world_rel", "weight", "fist"):
+                if k in tr:
+                    arr[f"{side}_{k}"] = np.asarray(tr[k])
+        arr["euler"] = np.asarray(res.fit.euler)
+        arr["offsets"] = np.asarray(res.fit.offsets)
+        arr["positions"] = np.asarray(res.fit.positions)
+        arr["names"] = np.array(list(res.fit.hand_report.get("joints") or []))
+        arr["parents"] = np.array(list(res.fit.hand_report.get("parents") or []))
+        fps = float(res.fps)
+        stem = vid.stem
+        if args.save_npz:
+            np.savez_compressed(args.save_npz, **arr)
+            print(f"Saved capture {args.save_npz}")
+        # extra report: hand fit fidelity and wrist clamp counts
+        rep = res.hand_report or {}
+        rep_path = out / f"{stem}_hand_report.json"
+        rep_path.write_text(_json.dumps(rep, indent=1), encoding="utf-8")
+    diag = diagnose_capture(arr, {}, jump_deg=float(args.jump_deg))
+    plots = plot_capture(diag, out, stem=stem, fps=fps)
+    js = report_json(diag)
+    (out / f"{stem}_diag.json").write_text(_json.dumps(js, indent=1), encoding="utf-8")
+    worst_path = out / f"{stem}_worst20.json"
+    worst_path.write_text(_json.dumps({s: diag[s]["summary"]["worst20"] for s in ("l", "r")}, indent=1), encoding="utf-8")
+    for side in ("l", "r"):
+        sm = diag[side]["summary"]
+        print(f"{stem} hand {side.upper()}: detected {sm['detected_frames']}/{diag[side]['n_frames']}, "
+              f"twist wrap flips {sm['twist_wrap_flips']}, palm sign flips {sm['palm_sign_flips']}, "
+              f"jump frames (>{sm['jump_deg']:.0f} deg) {sm['jump_frames']}, "
+              f"max |twist| {sm['max_twist_abs_deg']:.1f} deg, "
+              f"wrist step max {sm['wrist_step_max_deg']:.1f}, finger step max {sm['finger_step_max_deg']:.1f} deg, "
+              f"flicker {sm['flicker_deg']:.2f} deg")
+    print(f"Wrote {out}: plots {plots['l']}, {plots['r']}; diag JSON; worst 20 -> {worst_path}")
+    return 0
 
 
 def cmd_self_collision(args) -> int:

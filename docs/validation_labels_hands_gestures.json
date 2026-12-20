@@ -1,0 +1,27 @@
+{
+  "_comment": "Labels template for samples/real/hands_gestures.mp4 (NOT recorded yet; every time below is a placeholder). Record the clip in this order, holding each pose steadily for about 2 seconds, then confirm/adjust the start/end seconds from validation_out/hands_preview.png (gesture segments) and validation_out/hands_diag/*.png (rotation / foreshortening / crossing segments). Gesture segments are scored by: python scripts/validate_hands_face.py --hands samples/real/hands_gestures.mp4 --labels docs/validation_labels_hands_gestures.json --out validation_out . The dynamic events ([wrist_rotation], [fingers_at_camera], [hands_crossing]) are scored by: python scripts/validate_hands_dynamics.py --labels docs/validation_labels_hands_gestures.json --out validation_out . Do not claim accuracy from this clip: it is one person, one camera, agreement with your labels only.",
+  "clip": "samples/real/hands_gestures.mp4",
+  "hands": [
+    {"gesture": "open_palm", "start_s": 0.0, "end_s": 2.0, "side": "r"},
+    {"gesture": "fist", "start_s": 2.5, "end_s": 4.5, "side": "r"},
+    {"gesture": "peace", "start_s": 5.0, "end_s": 7.0, "side": "r"},
+    {"gesture": "thumbs_up", "start_s": 7.5, "end_s": 9.5, "side": "r"},
+    {"gesture": "count_1", "start_s": 10.0, "end_s": 11.0, "side": "r"},
+    {"gesture": "count_2", "start_s": 11.2, "end_s": 12.2, "side": "r"},
+    {"gesture": "count_3", "start_s": 12.4, "end_s": 13.4, "side": "r"},
+    {"gesture": "count_4", "start_s": 13.6, "end_s": 14.6, "side": "r"},
+    {"gesture": "count_5", "start_s": 14.8, "end_s": 15.8, "side": "r"},
+    {"gesture": "pointing", "start_s": 16.2, "end_s": 18.0, "side": "r"}
+  ],
+  "events": [
+    {"kind": "wrist_rotation", "name": "palm_up_to_palm_down_slow", "side": "r",
+     "start_s": 18.5, "end_s": 24.5,
+     "expect": "monotonic twist sweep about the forearm (palm up -> palm down), no twist wrap flip, no palm sign flip, wrist step <= cap"},
+    {"kind": "fingers_at_camera", "name": "fingers_pointing_at_camera", "side": "r",
+     "start_s": 25.0, "end_s": 30.0,
+     "expect": "forearm along the view axis; foreshortened frames flagged, finger swing rate limited, no bend-plane flip, curl stays plausible"},
+    {"kind": "hands_crossing", "name": "hands_cross_in_front", "side": "both",
+     "start_s": 30.5, "end_s": 36.0,
+     "expect": "left/right identity follows the body wrist (not the hand model label); report detection and gaps per side, no wrist jump above cap"}
+  ]
+}

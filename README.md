@@ -259,33 +259,53 @@ output, bench limits). Paths inside it resolve against the project root.
   neighbour of a gap is a fist, the gap's fade target is the fist rest pose
   (`fist_flex_deg` 65) instead of the relaxed open hand.  Before/after on
   `dance_street`: 42 non-tracked frames change (up to 37.9 px at the hand),
-  fist output L 161 / R 266 frames.  Fitting
-  (`mocap/skeleton/hand_fit.py`): palm-plane wrist orientation (twist about
-  the forearm axis, position-preserving) and with `fingers: true` 40 finger
-  joints (`<side>_<finger>_<segment>`, 20 per hand; anatomical limits from
-  `tracking.hands.limits`; flex/abduct in the hand frame, twist zero,
-  clamped) smoothed in quaternion space: Savitzky-Golay window 7 (`smooth`)
-  only inside contiguous active runs, then a 30 deg/frame local step cap,
-  then the return SLERP, so a returning hand does not snap.  -> BVH with 64
-  joints (24 body + 40 fingers; channel order ZXY unchanged, one motion row
-  per frame).  `fingers: false` keeps the 24-joint skeleton with only the
-  wrist palm twist.  Body-only runs (toggle off) never change.  On the two
-  real clips (provisional, 2 clips, no ground truth, fit fidelity and
-  detection rate only): with the chosen settings (`mode: per_hand_video`,
-  `min_confidence: 0.25`, propagation on) hand detection L 82.5% / R 54.3% on
-  `dance_street` and L 96.1% / R 99.1% on `dance_urban` (before step 8:
-  81.8/49.2 and 95.3/99.1; baseline single landmarker: 72.2/45.7 and
-  96.1/97.6 at threshold 0.5).  Targets were >= 85% per hand on
-  `dance_urban`-like footage (met) and >= 70% per hand on `dance_street`
-  (L met 82.5%, R **not met** 54.3%) and < 15% of frames
-  held/faded/relaxed (urban met; street L met, street R **not met**:
-  predicted 35.0% + blend 7.7% + faded 8.5% + relaxed 2.2%).  An intersection
-  re-analysis of the Step 7 A/B table showed the chosen setting still wins
-  when every variant is scored on the same detected frames.  Finger fit
-  fidelity 3.2-4.0 cm.  Finger tracking from one camera is noisy and limited
+  fist output L 161 / R 266 frames.  FiFitting
+  (mocap/skeleton/hand_fit.py + mocap/skeleton/wrist_fit.py): Step 9 Part
+  B anatomical wrist model.  Per frame the measured hand frame F and the
+  body-pose forearm frame G give L = G^T F = Rz(dev) Rx(flex) Ry(twist):
+  twist +-90 deg, flex +-80 deg, deviation -30..+20 deg.  The palm-normal
+  sign ambiguity is resolved per frame by temporal continuity (previous
+  accepted twist, gap reset 10 frames) + body prior (back of the hand faces
+  outward -> palm normal towards the body, weight 0.35) + anatomy penalty;
+  frames whose winner is still beyond 90 + 20 deg are orientation outliers
+  (discarded, not clamped).  Low-confidence frames (palm edge-on |n.z| <
+  0.25; fingers foreshortened ratio < 0.45; predicted/blend/faded weight <
+  1; outliers) are interpolated from the confident frames of the same active
+  run (0 = body-pose wrist), the twist is median-filtered (5-frame window,
+  30 deg), angles are Savitzky-Golay smoothed, and the local hand rotation is
+  quaternion-smoothed and step-capped (wrist 20 deg/frame, fingers 20, 12 on
+  foreshortened frames; pairwise cap = min of the two frames).  Foreshortening
+  ratio = mean 2D/3D finger chain (px/m) divided by the in-plane scale
+  estimated from palm segments (largest 2D/3D ratio) -> independent of
+  camera distance.  Fingers are fitted from MediaPipe's metric
+  hand_world_landmarks (one camera, hand-relative, not 2D-lifted); 2D
+  landmarks are used for curl, foreshortening and overlays.  40 finger joints
+  (<side>_<finger>_<segment>; anatomical limits from 	racking.hands.limits;
+  flex/abduct clamped; open-hand flex cap 35 deg when 2D chord >= 0.85; 3D
+  SLERP hold with alpha 0.5 on foreshortened frames) smoothed in quaternion
+  space (Savitzky-Golay window 7, smooth.max_step_deg now 20) inside active
+  runs only, then the return SLERP.  -> BVH with 64 joints (24 body + 40
+  fingers; channel order ZXY, one motion row per frame).  ingers: false
+  keeps the 24-joint skeleton with the constrained wrist twist.  Body-only
+  runs never change.  On the two real clips (provisional, no ground truth;
+  fit fidelity, detection rate, diagnostics only): detection unchanged by
+  Part B (street L 82.5% / R 54.3%, urban L 96.1% / R 99.1%); palm sign flips
+  0 (the raw measured normal flips 39/37/20/45 times per hand, all resolved),
+  twist wrap flips 4 -> 0 and 2 -> 0 on the right hands, max |twist| 176 ->
+  91 deg, jump frames (> 20 deg/frame) 198/297/49/122 -> 0, wrist step max
+  30 -> 10.3-20 deg, finger step max 30 -> 20 (12 on foreshortened frames),
+  finger-bone flicker 11.3/14.5/6.6/9.7 -> 8.1/10.6/5.5/7.9 deg, no
+  bend-plane flips, hand fit fidelity 3.1-4.1 cm -> 5.0-6.7 cm (clamping
+  to anatomically plausible orientations).  Diagnostics:
+  mocap hands-diag <video> --out DIR [--save-npz f.npz] (plots + worst-20
+  frames), scripts/validate_hands_dynamics.py --labels
+  docs/validation_labels_hands_gestures.json for the controlled clip
+  (not recorded yet).  Finger tracking from one camera is noisy and limited
   by hand pixel size (hands are 114-158 px here): fists, blur, hands behind
   the body, hands crossing each other / near the face fail and become
-  predicted or relaxed.  The GUI draws raw hand landmarks on the video:
+  predicted or relaxed; single-camera 3D depth is weak (fingers pointing at
+  the camera cannot be judged from a real clip yet).
+  The GUI draws raw hand landmarks on the video:
   solid for real detections, dashed (other colours) for predicted / blend /
   faded / relaxed, and a state strip under the timeline.
 - **Head and face** (`tracking.face.*`, default off; GUI "Head and face"):

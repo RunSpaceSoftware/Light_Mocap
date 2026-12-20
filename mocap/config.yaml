@@ -150,7 +150,33 @@ tracking:
     smooth:
       window: 7
       polyorder: 2
-      max_step_deg: 30          # hard cap on the per-frame step of a finger joint (degrees)
+      max_step_deg: 20          # hard cap on the per-frame step of a finger joint (was 30; 20 deg/frame at 30 fps)
+    # wrist / palm orientation model (mocap/skeleton/wrist_fit.py): the
+    # measured hand frame is decomposed relative to the body-pose forearm
+    # as Rz(dev) Rx(flex) Ry(twist); the palm-normal sign is chosen by temporal
+    # continuity + body prior, the angles are limited anatomically, low-
+    # confidence frames (edge-on palm, foreshortened fingers, predicted/faded)
+    # are interpolated, the twist is median-filtered and smoothed in quaternion
+    # space, and every step is capped
+    wrist:
+      max_twist_deg: 90          # pronation/supination about the forearm, both sides
+      max_flex_deg: 80           # wrist flexion/extension about the lateral axis
+      radial_deviation_deg: 20   # +deviation (toward the thumb side)
+      ulnar_deviation_deg: 30    # -deviation (toward the pinky side)
+      conflict_margin_deg: 20    # |twist| beyond max_twist + this = outlier (discarded)
+      edge_on_min: 0.25          # |palm normal . camera axis| below this = low confidence
+      foreshorten_min: 0.45      # 2D/3D finger ratio below this = low confidence
+      median_window: 5           # running median window for twist outliers
+      median_outlier_deg: 30     # twist further than this from the running median is replaced by it
+      max_step_deg: 20           # hard cap on the per-frame wrist step (was 45 for the twist alone)
+      prior_weight: 0.35         # weight of the body prior vs temporal continuity (sign choice)
+      anatomy_weight: 1.0        # weight of the anatomical range in the sign choice
+      smooth_window: 5
+      smooth_polyorder: 2
+      foreshorten_step_deg: 12   # lower per-frame cap on foreshortened frames (wrist + fingers)
+      open_chord: 0.85           # 2D curl chord at/above this = clearly extended finger
+      open_flex_cap_deg: 35      # flexion limit for a clearly extended (open) finger
+      hold_alpha: 0.5            # foreshortened frames: blend toward the previous finger bend
     warn_hand_forearm_ratio: [0.5, 1.0]   # measured hand length / forearm length outside this warns
   face:
     enabled: false             # GUI: "Head and face" (off by default, optional model)

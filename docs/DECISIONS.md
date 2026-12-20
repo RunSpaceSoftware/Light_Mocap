@@ -2,6 +2,145 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part B: Hand orientation (wrist twist/flex/dev, palm sign, foreshortening), diagnostics, synthetic regressions
+
+Problem reported by the user: hands jump, twist randomly and fingers point at
+the camera.  Rule followed: diagnostics first, then the fix, then before/after
+on the same two real clips.  All numbers below are from
+mocap/hand_diag.py on saved captures (	mp/ab/hands_before_*.npz =
+committed Step 8 fit; 	mp/ab/hands_after_*.npz = Part B fit), gate plots in
+	mp/gate/hands_diag/{before,after}/; diagnostics are recomputed from the
+FITTED skeleton (euler + positions), the raw measured hand frame is kept as
+*_raw.
+
+**Which 3D hand data is used.**  Fingers are fitted from MediaPipe's
+hand_world_landmarks (metric, hand-relative 3D landmarks from the single
+camera, converted once to world axes); they are NOT 2D-lifted.  The 2D
+landmarks are used only for curl (hand_curl_metrics), the foreshortening
+ratio, and overlays.  Single-camera caveat: hand-relative depth is estimated
+by the hand model, so fingers pointing at the camera are the least reliable
+case; that is what the hold / step cap / foreshortened flag are for, and it
+cannot be validated on a real clip until samples/real/hands_gestures.mp4
+exists.
+
+### Diagnostics (mocap/hand_diag.py, mocap hands-diag <video> --out DIR [--save-npz f.npz])
+
+Per hand, per frame: wrist twist (swing-twist decomposition of G^T F about the
+forearm axis, 0 = body-pose wrist frame), palm-normal sign (vs the outward
+body-pose direction), |palm normal . camera axis| and palm-normal angle to the
+camera axis, 2D finger foreshortening ratio (new definition: mean 2D/3D
+finger chain px/m divided by the in-plane scale from the largest palm-segment
+2D/3D ratio, so it does not depend on camera distance; fingers along the view
+axis give a small ratio), detection score and state code, per-frame rotation
+step of the wrist and of each finger joint (from euler), and the flicker
+metric (mean frame-to-frame direction change of the 20 finger bones on
+consecutive active frames, same definition as Step 8).  Outputs: one 6-panel
+plot per hand (twist with the +-90 limits, palm sign / edge-on, palm-normal to
+camera, foreshortening with the 0.45 threshold, score/state, steps with the
+20 deg line), a JSON summary, and the worst 20 frames by step with the top
+3 finger joints at each.
+
+### What the diagnostics showed before the fix
+
+| clip | hand | palm sign flips on the raw measured normal | twist wrap flips | jump frames (> 20 deg/frame) | max abs twist | frames outside +-90 | wrist step max | finger step max | flicker deg |
+|---|---|---|---|---|---|---|---|---|---|
+| dance_street | L | 39 | 0 | 198 | 103.5 | 3 | 30.0 | 30.0 | 11.32 |
+| dance_street | R | 37 | 4 | 297 | 176.1 | 27 | 30.0 | 30.0 | 14.47 |
+| dance_urban | L | 20 | 0 | 49 | 79.1 | 0 | 30.0 | 30.0 | 6.61 |
+| dance_urban | R | 45 | 2 | 122 | 160.4 | 8 | 30.0 | 30.0 | 9.69 |
+
+(edge-on frames, |raw palm normal . z| < 0.25: 73 / 181 / 57 / 75;
+foreshortened frames, ratio < 0.45: 77 / 47 / 55 / 86; worst 20 lists in
+	mp/gate/hands_diag/before/*_diag.json; the worst frames were finger DIP /
+tip joints at the 30 deg cap and wrists at 30 deg.)  The old fit had no
+anatomical limits and no palm-sign continuity: the free twist followed the
+measured normal through 176 deg wraps and the finger step cap was 30 deg
+(the worst 20 frames were mostly finger joints pinned at that cap).
+
+### Fix (mocap/skeleton/wrist_fit.py, mocap/skeleton/hand_fit.py, 	racking.hands.wrist)
+
+1. L = G^T F = Rz(dev) Rx(flex) Ry(twist) relative to the body-pose forearm
+   frame G (forearm direction u from the body fit + predicted palm normal);
+   limits twist +-90, flex +-80, deviation -30..+20 (wrist_cfg DEFAULTS,
+   documented in config.yaml).
+2. Palm-normal sign ambiguity: for each active frame the two candidates
+   (twist, twist+180) are scored by temporal continuity (previous accepted
+   twist, reset after 10 inactive frames) + body prior (back of the hand faces
+   outward, palm normal towards the torso centre, weight 0.35) + anatomy
+   penalty (1.0 per degree beyond 90).  Winner beyond 90 + 20 deg = outlier
+   (dropped, not clamped).
+3. Low-confidence frames (edge-on |n.z| < 0.25, foreshortened ratio < 0.45,
+   predicted/blend/faded weight < 1, outliers) are linearly interpolated from
+   the confident frames of the same active run (0 = body-pose wrist when a run
+   has none), then the twist is median-filtered (5, 30 deg), scaled by state
+   weight, smoothed (Savitzky-Golay 5/2), turned into the local hand rotation
+   and smoothed in quaternion space (5/2 per active run) and step-capped.
+4. limit_steps caps the pairwise step at the MIN of the two frames' caps
+   (wrist 20 deg/frame, foreshortened frames 12); the finger cap
+   	racking.hands.smooth.max_step_deg was lowered 30 -> 20 deg/frame (the
+   measured worst frames were pinned at 30).  Fingers: open-hand flex cap
+   35 deg when the 2D chord >= 0.85, 3D SLERP hold (alpha 0.5) on foreshortened
+   frames, Savitzky-Golay in quaternion space, pairwise 12/20 deg cap (3D
+   bend direction preserved; no bend-plane flips measured, see below).
+
+### After (same clips, same diagnostics)
+
+| clip | hand | det frames | palm sign flips | twist wrap flips | jump frames (> 20) | max abs twist | wrist step max | finger step max | fore step max | flicker deg |
+|---|---|---|---|---|---|---|---|---|---|---|
+| dance_street | L | 377 (same) | 0 | 0 | 0 | 90.9 | 20.0 | 20.0 | 12.0 | 8.07 |
+| dance_street | R | 248 (same) | 0 | 0 | 0 | 91.0 | 20.0 | 20.0 | 12.0 | 10.59 |
+| dance_urban | L | 324 (same) | 0 | 0 | 0 | 90.1 | 10.3 | 20.0 | 12.0 | 5.47 |
+| dance_urban | R | 334 (same) | 0 | 0 | 0 | 90.6 | 20.0 | 20.0 | 12.0 | 7.85 |
+
+- Detection unchanged in all four hands (the fit does not gate detection).
+- Flicker improved on all four hands (11.3/14.5/6.6/9.7 -> 8.1/10.6/5.5/7.9).
+- 90.x is the +-90 clamp plus the 5-frame smoothing overshoot; twist wrap
+  flips 4 -> 0 (street R) and 2 -> 0 (urban R); palm sign flips 0 -> 0 (the
+  raw flips 39/37/20/45 are all resolved by continuity + prior).
+- Jump frames 198/297/49/122 -> 0 with the 20 deg threshold; worst-20 lists
+  now start at 20.0 deg (the cap itself, wrist and finger).
+- Foreshortened-frame finger step 30.0/30.0/20.2/30.0 -> 12.0 deg on all.
+- Bend-plane flips 0 -> 0 on all hands.
+- **Fit fidelity got worse** (mean fingertip/MCP distance to the detected
+  hand landmarks, cm): street L 3.93 -> 5.02, R 4.09 -> 6.48; urban L 3.11 ->
+  6.70, R 3.57 -> 5.83.  This is the price of the anatomical clamp + smoothing
+  (the measured twist beyond 90 was clamped to 90); it is fit fidelity, not
+  accuracy, and no ground truth exists for the two clips.  If the user prefers
+  the old fidelity, 	racking.hands.wrist.max_twist_deg can be raised, at the
+  cost of the twist wrap flips returning.
+- Edge-on frames measured on the fitted orientation (|fitted palm normal .
+  z| < 0.25): street L 79 -> 31, street R 181 -> 105, urban L 59 -> 102,
+  urban R 83 -> 90.  The raw measurement is unchanged (73/181/57/75).  The
+  flags used inside the fit are the raw ones; the fitted count moves because
+  the clamp/smoothing keeps the palm normal away from the camera axis less
+  often on street and more often on urban L (body-pose prior).
+
+### Synthetic regression tests (	ests/test_hand_orientation.py, 7 tests)
+
+Known wrist sweeps (twist +-100 deg crossing edge-on 6 times; +-70 deg with
+5 spikes of +165 deg; noise 4 deg), full pply_hands on a 90-frame sweep
+with fingers, and a camera-pointing hand with sharp finger curl: no twist wrap
+flips, no palm sign flips, |twist| <= 90 + 0.5, per-frame step <= 20 deg
+(wrist/finger) and <= 12 deg on foreshortened frames (pairwise), twist error
+median < 12 deg on confident frames, decompose_wrist/compose_wrist
+round-trip 1e-9, foreshortening ratio flags the camera-pointing hand, and
+diagnose_capture reports 0 jump frames on the fitted synthetic sweep.
+plot_capture smoke-tested (PNG written).
+
+### Validation clip (not recorded yet)
+
+samples/real/hands_gestures.mp4 does not exist here.  The labels template
+with placeholders is docs/validation_labels_hands_gestures.json (same
+gesture timestamps as docs/validation_labels_example.json plus three
+events: wrist_rotation palm up -> palm down slow, ingers_at_camera,
+hands_crossing).  scripts/validate_hands_dynamics.py --labels
+docs/validation_labels_hands_gestures.json --out validation_out scores those
+events from the same diagnostics (twist range/flips, foreshortened frames,
+finger step on them, bend flips, detection per side) after alidate_hands_face.py
+scores the finger-state gestures; the script also takes --from-capture npz
+so the scoring path is tested on a real clip's capture (	mp/ab/).  Agreement
+with labelled gestures is **not measured yet**.
+
 ## Step 9 — Part A: BVH rest pose T-pose, calibration set, independent FK, Blender check, self-collision resolver
 
 Problem reported by the user: the exported BVH "looks wrong in Blender, the
