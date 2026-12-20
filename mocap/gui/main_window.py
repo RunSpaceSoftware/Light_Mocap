@@ -25,7 +25,7 @@ from PySide6.QtCore import QProcess, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QSlider, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
@@ -585,13 +585,19 @@ class MainWindow(QMainWindow):
         self.w_fps.setToolTip("Output BVH frame rate; 0 = keep the clip's fps.")
         _add_row(fa, "Output frame rate", self.w_fps)
         self.w_scale = _ElidedComboBox()
-        self.w_scale.addItems(["metres (1.0)", "centimetres (0.01)"])
-        self.w_scale.setToolTip("BVH unit scale.")
-        _add_row(fa, "Output scale", self.w_scale)
+        self.w_scale.setEditable(True)
+        self.w_scale.addItems(["metres (m)", "centimetres (cm)"])
+        self.w_scale.setToolTip("Length unit of the exported files (metres x1, centimetres x0.01).")
+        _add_row(fa, "Output units", self.w_scale)
         self.w_axis = _ElidedComboBox()
+        self.w_axis.setEditable(True)
         self.w_axis.addItems(["Y-up", "Z-up"])
-        self.w_axis.setToolTip("World up axis in the exported BVH.")
+        self.w_axis.setToolTip("World up axis of the exported files (Z-up = rotated -90 deg about X).")
         _add_row(fa, "Axis convention", self.w_axis)
+        self.w_out_base = QLineEdit()
+        self.w_out_base.setPlaceholderText("video file name")
+        self.w_out_base.setToolTip("Base name of the exported files (empty = the video file name).")
+        _add_row(fa, "Output base name", self.w_out_base)
         self.w_threads = _ElidedComboBox()
         self.w_threads.addItems(["Balanced (4)", "All cores", "Custom"])
         self.w_threads.setToolTip("Worker intra-op threads (Balanced = 4).")
@@ -736,34 +742,167 @@ class MainWindow(QMainWindow):
         quality_scroll.setWidget(qw)
         self.tabs.addTab(quality_scroll, "Quality")
 
-        # Export tab
+        # Export tab: Export section (options + buttons + files written +
+        # read-back ->) above the Compare section
         ew = QWidget()
         el = QVBoxLayout(ew)
-        b = QPushButton("Export BVH for current video")
-        b.clicked.connect(self.export_current_bvh)
-        el.addWidget(b)
-        b = QPushButton("Open output folder")
-        b.clicked.connect(self.open_output_folder)
-        el.addWidget(b)
-        b = QPushButton("Compare backends (MediaPipe vs RTMPose + lifter)")
+        el.setContentsMargins(4, 4, 4, 4)
+        el.setSpacing(4)
+        exp_box = QGroupBox("Export")
+        exp_form = QFormLayout(exp_box)
+        exp_form.setContentsMargins(6, 4, 6, 4)
+        exp_form.setSpacing(3)
+        exp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        exp_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        chk = QVBoxLayout()
+        chk.setContentsMargins(0, 0, 0, 0)
+        chk.setSpacing(0)
+        chk_row = QHBoxLayout()
+        chk_row.setContentsMargins(0, 0, 0, 0)
+        chk_row.setSpacing(6)
+        self.w_exp_bvh = QCheckBox("BVH")
+        self.w_exp_glb = QCheckBox("glTF (.glb)")
+        self.w_exp_rt = QCheckBox("Retarget map")
+        self.w_exp_bvh.setToolTip("Write <base>.bvh (ZXY Euler channels, T-pose rest by default, root path)")
+        self.w_exp_glb.setToolTip("Write <base>.glb (glTF 2.0 binary: 64-joint skeleton animation + placeholder head morph targets "
+                                  "when a face run exists; read back with verify_glb and shown below)")
+        self.w_exp_rt.setToolTip("Write <base>.retarget.json (Mixamo / Rigify / Unity Humanoid / Unreal bone-name maps)")
+        for w in (self.w_exp_bvh, self.w_exp_glb, self.w_exp_rt):
+            w.setMinimumWidth(0)
+            w.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            chk_row.addWidget(w, 1)
+        chk.addLayout(chk_row)
+        _add_row(exp_form, "Formats", chk)
+        self.w_exp_rest = _ElidedComboBox()
+        self.w_exp_rest.addItems(["T-pose rest (default)", "frame 0 rest (legacy)"])
+        self.w_exp_rest.setToolTip("Rest pose of the BVH/glTF skeleton: canonical T-pose scaled to the subject's "
+                                   "median bone lengths (posed positions unchanged) or the legacy frame-0 directions.")
+        _add_row(exp_form, "Rest pose", self.w_exp_rest)
+        chk2 = QHBoxLayout()
+        chk2.setContentsMargins(0, 0, 0, 0)
+        chk2.setSpacing(6)
+        self.w_exp_fingers = QCheckBox("Include fingers")
+        self.w_exp_fingers.setToolTip("Off = 24-joint skeleton without the 40 finger joints.")
+        self.w_exp_rootmotion = QCheckBox("Root motion")
+        self.w_exp_rootmotion.setToolTip("Write the approximate root path (translation channels). Off = root at the origin.")
+        for w in (self.w_exp_fingers, self.w_exp_rootmotion):
+            w.setMinimumWidth(0)
+            w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            chk2.addWidget(w, 1)
+        _add_row(exp_form, "Include", chk2)
+        units_row = QHBoxLayout()
+        units_row.setContentsMargins(0, 0, 0, 0)
+        units_row.setSpacing(4)
+        self.w_exp_units = _ElidedComboBox()
+        self.w_exp_units.addItems(["metres (m)", "centimetres (cm)"])
+        self.w_exp_units.setToolTip("Length unit of the exported files (metres x1, centimetres x0.01).")
+        self.w_exp_axis = _ElidedComboBox()
+        self.w_exp_axis.addItems(["Y-up", "Z-up"])
+        self.w_exp_axis.setToolTip("World up axis of the exported files (Z-up = rotated -90 deg about X).")
+        units_row.addWidget(self.w_exp_units, 1)
+        units_row.addWidget(self.w_exp_axis, 1)
+        _add_row(exp_form, "Units / axis", units_row)
+        folder_row = QHBoxLayout()
+        folder_row.setContentsMargins(0, 0, 0, 0)
+        self.w_exp_folder = _ElidedLabel("(next to the video)")
+        self.w_exp_folder.setStyleSheet("color:#9fb3c8;")
+        self.w_exp_folder.setToolTip("Output folder for the export (empty = next to the video). Also the Settings > Output folder.")
+        btn_exp_folder = QPushButton("...")
+        btn_exp_folder.setFixedWidth(28)
+        btn_exp_folder.setToolTip("Pick the output folder")
+        btn_exp_folder.clicked.connect(self._on_pick_export_folder)
+        folder_row.addWidget(self.w_exp_folder, 1)
+        folder_row.addWidget(btn_exp_folder)
+        _add_row(exp_form, "Folder", folder_row)
+        self.w_exp_base = QLineEdit()
+        self.w_exp_base.setPlaceholderText("video file name")
+        self.w_exp_base.setToolTip("Base name of the exported files (empty = the video file name).")
+        _add_row(exp_form, "Base name", self.w_exp_base)
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(4)
+        self.btn_export = QPushButton("Export selected")
+        self.btn_export.setObjectName("primary")
+        self.btn_export.setToolTip("Run the current video (if needed) and write the selected files with these options.")
+        self.btn_export.clicked.connect(self.export_current_bvh)
+        self.btn_exp_open = QPushButton("Open output folder")
+        self.btn_exp_open.clicked.connect(self.open_output_folder)
+        btn_row.addWidget(self.btn_export, 1)
+        btn_row.addWidget(self.btn_exp_open, 1)
+        exp_form.addRow(btn_row)
+        el.addWidget(exp_box)
+        self.export_summary = QLabel("")
+        self.export_summary.setWordWrap(True)
+        self.export_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.export_summary.setStyleSheet("color:#c8d6e4; font-size: 11px;")
+        el.addWidget(self.export_summary)
+        self.export_files_label = QLabel("No export yet.")
+        self.export_files_label.setWordWrap(True)
+        self.export_files_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.export_files_label.setStyleSheet("font-size: 11px;")
+        exp_scroll = QScrollArea()
+        exp_scroll.setWidgetResizable(True)
+        exp_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        exp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.export_files_view = exp_scroll
+        exp_scroll.setWidget(self.export_files_label)
+        exp_scroll.setMinimumHeight(84)
+        exp_scroll.setMaximumHeight(150)
+        exp_scroll.setToolTip("Files written by the last export and the read-back check (BVH via the independent FK, "
+                              ".glb read back with verify_glb against the BVH)")
+        self.export_files_view = exp_scroll
+        exp_scroll.setWidget(self.export_files_label)
+        exp_scroll.setMinimumHeight(84)
+        exp_scroll.setMaximumHeight(150)
+        el.addWidget(QLabel("Files written and read-back check"))
+        el.addWidget(exp_scroll, 0)
+        cmp_row = QHBoxLayout()
+        cmp_row.setContentsMargins(0, 0, 0, 0)
+        cmp_row.setSpacing(4)
+        b = QPushButton("Compare backends")
+        b.setToolTip("MediaPipe vs RTMPose + lifter on the current video (fit error is fidelity, NOT accuracy)")
         b.clicked.connect(self.run_compare)
-        el.addWidget(b)
-        b = QPushButton("Open compare view (side by side, synced)")
+        cmp_row.addWidget(b, 1)
+        b = QPushButton("Compare view")
+        b.setToolTip("Side-by-side synced compare players")
         b.clicked.connect(self.show_compare_view)
-        el.addWidget(b)
+        cmp_row.addWidget(b, 1)
+        b = QPushButton("Save diagnostics")
+        b.setToolTip("Zip of metrics, BVH and settings for one clip")
+        b.clicked.connect(self.save_diagnostics)
+        cmp_row.addWidget(b, 1)
+        el.addLayout(cmp_row)
         lab_cmp = QLabel("Compare metrics: fit error is fidelity to the detector, NOT accuracy")
         lab_cmp.setWordWrap(True)
         lab_cmp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         el.addWidget(lab_cmp)
-        b = QPushButton("Save diagnostics (zip)")
-        b.clicked.connect(self.save_diagnostics)
-        el.addWidget(b)
-        el.addWidget(QLabel("Compare report"))
         self.compare_table = QTableWidget(0, 3)
         self.compare_table.setHorizontalHeaderLabels(["metric", "mediapipe", "rtmpose"])
         self.compare_table.horizontalHeader().setStretchLastSection(True)
         el.addWidget(self.compare_table, 1)
         self.tabs.addTab(ew, "Export & Compare")
+        # the Settings panel and the Export section share root motion, units,
+        # axis and folder: keep them in sync and refresh the summary line
+        self.w_root.toggled.connect(self.w_exp_rootmotion.setChecked)
+        self.w_exp_rootmotion.toggled.connect(self.w_root.setChecked)
+        for combo_s, combo_e in ((self.w_scale, self.w_exp_units), (self.w_axis, self.w_exp_axis)):
+            combo_s.currentIndexChanged.connect(combo_e.setCurrentIndex)
+            combo_e.currentIndexChanged.connect(combo_s.setCurrentIndex)
+        for w in (self.w_exp_bvh, self.w_exp_glb, self.w_exp_rt,
+                  self.w_exp_fingers, self.w_exp_rootmotion):
+            w.toggled.connect(self._update_export_summary)
+        for combo in (self.w_exp_rest, self.w_exp_units, self.w_exp_axis):
+            combo.currentIndexChanged.connect(self._update_export_summary)
+        self.w_exp_base.textChanged.connect(self._update_export_summary)
+        # keep the Settings-panel base name field and the Export-section one
+        # in sync (either can be edited)
+        def _sync_base(src, dst):
+            def _slot(text):
+                if dst.text() != text:
+                    dst.setText(text)
+            src.textChanged.connect(_slot)
+        _sync_base(self.w_exp_base, self.w_out_base)
+        _sync_base(self.w_out_base, self.w_exp_base)
         # compare table fills the tab: stretch columns, no nested scrollbars
         hdr = self.compare_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -800,6 +939,20 @@ class MainWindow(QMainWindow):
         b.clicked.connect(self._on_clear_finished)
         row.addWidget(b)
         bl.addLayout(row)
+        brow = QHBoxLayout()
+        brow.setContentsMargins(0, 0, 0, 0)
+        brow.setSpacing(6)
+        self.w_batch_glb = QCheckBox("Also export glTF (.glb)")
+        self.w_batch_glb.setToolTip("Batch queue entries export .glb + retarget map next to the BVH, same options as the "
+                                    "Export section (rest pose, fingers, root motion, units, axis, base name).")
+        self.w_batch_glb.setChecked(False)   # default off: batch writes BVH only (opt-in .glb)
+        brow.addWidget(self.w_batch_glb, 1)
+        self.batch_export_label = QLabel("")
+        self.batch_export_label.setWordWrap(True)
+        self.batch_export_label.setStyleSheet("color:#c8d6e4; font-size: 11px;")
+        self.batch_export_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        brow.addWidget(self.batch_export_label, 1)
+        bl.addLayout(brow)
         self.tabs.addTab(bw, "Batch")
 
         # Log tab
@@ -855,11 +1008,23 @@ class MainWindow(QMainWindow):
         self.w_scale.setCurrentIndex(0 if float(s["scale"]) >= 0.5 else 1)
         self.w_axis.setCurrentText(s["axis_convention"])
         self.w_out.setText(s.get("output_folder") or "(next to the video)")
+        self.w_out_base.setText(s.get("export_base_name") or "")
+        self.w_exp_bvh.setChecked(bool(s.get("export_bvh", True)))
+        self.w_exp_glb.setChecked(bool(s.get("export_glb", True)))
+        self.w_exp_rt.setChecked(bool(s.get("export_retarget_map", True)))
+        self.w_exp_rest.setCurrentIndex(1 if s.get("export_rest_pose") == "frame0" else 0)
+        self.w_exp_fingers.setChecked(bool(s.get("export_include_fingers", True)))
+        self.w_exp_rootmotion.setChecked(bool(s.get("root_motion", True)))
+        self.w_exp_units.setCurrentIndex(0 if float(s.get("scale", 1.0)) >= 0.5 else 1)
+        self.w_exp_axis.setCurrentText(s.get("axis_convention", "Y-up"))
+        self.w_exp_folder.setText(s.get("output_folder") or "(next to the video)")
+        self.w_exp_base.setText(s.get("export_base_name") or "")
         self.w_threads.setCurrentIndex({"balanced": 0, "all": 1, "custom": 2}.get(s["threads_mode"], 0))
         self.w_threads_n.setValue(int(s["threads_custom"]))
         self.w_mem.setValue(int(s["memory_limit_mb"]))
         self.settings_box.setChecked(bool(s.get("show_settings", True)))
         self.settings_scroll.setVisible(bool(s.get("show_settings", True)))
+        self._update_export_summary()
 
     def collect_settings(self) -> dict:
         s = dict(self.settings)
@@ -874,14 +1039,34 @@ class MainWindow(QMainWindow):
         s["fov_deg"] = float(self.w_fov.value())
         s["body_height_m"] = float(self.w_height.value())
         s["output_fps"] = int(self.w_fps.value())
-        s["scale"] = 1.0 if self.w_scale.currentIndex() == 0 else 0.01
-        s["axis_convention"] = self.w_axis.currentText()
-        s["output_folder"] = "" if self.w_out.text() == "(next to the video)" else self.w_out.text()
+        s["export_bvh"] = bool(self.w_exp_bvh.isChecked())
+        s["export_glb"] = bool(self.w_exp_glb.isChecked())
+        s["export_retarget_map"] = bool(self.w_exp_rt.isChecked())
+        s["export_rest_pose"] = "frame0" if self.w_exp_rest.currentIndex() == 1 else "tpose"
+        s["export_include_fingers"] = bool(self.w_exp_fingers.isChecked())
+        # the base name is edited in the Export section and in the Settings
+        # panel (w_out_base); the Export section is the primary field
+        s["export_base_name"] = (self.w_exp_base.text().strip()
+                                 if hasattr(self, "w_exp_base") else self.w_out_base.text().strip())
+        # root motion / units / axis / folder are shown in both the Settings
+        # panel and the Export section (the widgets are kept in sync)
+        s["root_motion"] = bool(self.w_root.isChecked())
+        s["scale"] = 1.0 if self.w_exp_units.currentIndex() == 0 else 0.01
+        s["axis_convention"] = self.w_exp_axis.currentText()
+        # both folder fields are read-only labels updated by their pickers
+        # (and set_export_folder); prefer whichever one was set, in the order
+        # Export section -> Settings panel (w_out) -> stored setting
+        folder_txt = self._exp_folder_text()
+        if not folder_txt:
+            w_out_txt = self.w_out.text()
+            folder_txt = "" if w_out_txt in ("", "(next to the video)") else w_out_txt
+        s["output_folder"] = folder_txt
         s["threads_mode"] = ["balanced", "all", "custom"][self.w_threads.currentIndex()]
         s["threads_custom"] = int(self.w_threads_n.value())
         s["memory_limit_mb"] = int(self.w_mem.value())
         s["show_settings"] = bool(self.settings_box.isChecked())
-        return gs.sanitize(s)
+        out = gs.sanitize(s)
+        return out
 
     def _on_settings_toggled(self, on: bool) -> None:
         self.settings_scroll.setVisible(on)
@@ -1222,10 +1407,8 @@ class MainWindow(QMainWindow):
         self._run_item(item)
 
     def _output_bvh_path(self, video: str, settings: dict) -> str:
-        p = Path(video)
-        folder = settings.get("output_folder") or ""
-        out_dir = Path(folder) if folder else p.parent
-        return str(out_dir / (p.stem + ".bvh"))
+        base = gs.output_base(settings, video)
+        return str(base.parent / (base.name + ".bvh"))
 
     def _run_item(self, item: BatchItem) -> None:
         self._job_current = item
@@ -1338,8 +1521,77 @@ class MainWindow(QMainWindow):
                          f"peak {metrics.get('peak_mb', 0):.0f} MB, "
                          f"fit {'nan' if not metrics.get('fit') else round(metrics['fit']['fit_error_cm'], 2)} cm")
         self._show_result(metrics)
+        self._fill_export_files(metrics)
         self.status.showMessage("Run finished - playing back the exported BVH", 5000)
         self._advance_queue()
+
+    def _fill_export_files(self, metrics: dict) -> None:
+        """Files written (path, size) + read-back check in the Export section."""
+        lab = getattr(self, "export_files_label", None)
+        if lab is None:
+            return
+        exp = metrics.get("export") or {}
+        files = list(exp.get("files") or [])
+        rb = exp.get("readback") or {}
+        if not files:
+            bvh = metrics.get("bvh")
+            imp = getattr(self, "import_export_report", None) or {}
+            if bvh and Path(bvh).is_file():
+                from ..pipeline import export_readback
+
+                exp = imp if imp.get("files") else {
+                    "files": [{"path": bvh, "kind": "bvh", "bytes": Path(bvh).stat().st_size,
+                                "frames": metrics.get("n_frames", 0)}],
+                }
+                files = exp["files"]
+                rb = imp.get("readback") or {}
+                for g in exp.get("files", []):
+                    if g.get("kind") == "gltf" and Path(g["path"]).is_file():
+                        from ..export.gltf import verify_glb
+
+                        try:
+                            vr = verify_glb(g["path"], bvh)
+                            pe = vr.get("position_error_mm") or {}
+                            rb["glb"] = {"ok": bool(pe) and float(pe.get("max", 0.0)) < 0.05,
+                                         "position_error_mm": pe,
+                                         "rotation_error_deg": vr.get("rotation_error_deg"),
+                                         "n_nodes": vr.get("n_nodes"), "n_frames": vr.get("n_frames"),
+                                         "n_animation_channels": vr.get("n_animation_channels"),
+                                         "n_morph_targets": vr.get("n_morph_targets")}
+                        except Exception as exc:  # noqa: BLE001
+                            rb["glb"] = {"ok": False, "error": str(exc)}
+        if not files:
+            lab.setText("No export yet.")
+            return
+        lines = []
+        for f in files:
+            p = Path(f["path"])
+            size = p.stat().st_size if p.is_file() else int(f.get("bytes", 0))
+            kb = size / 1024.0
+            size_txt = f"{kb / 1024.0:.2f} MB" if kb >= 1024 else f"{kb:.1f} kB"
+            lines.append(f"{f.get('kind', '')}: {p}  ({size_txt}, {f.get('frames', 0)} frames)")
+        b = rb.get("bvh")
+        if b:
+            if b.get("ok"):
+                rs = b.get("rest_state") or {}
+                lines.append(f"BVH read-back OK: {b.get('joints')} joints, {b.get('frames')} frames, "
+                             f"independent FK diff {float(b.get('independent_vs_own_fk_max_m', 0.0)):.1e} m, "
+                             f"rest arms horiz {rs.get('arms_horizontal')}, mirror {rs.get('mirror_ok')}")
+            else:
+                lines.append(f"BVH read-back FAILED: {b.get('error') or b}")
+        g = rb.get("glb")
+        if g:
+            if g.get("ok"):
+                pe = g.get("position_error_mm") or {}
+                re_ = g.get("rotation_error_deg") or {}
+                lines.append(f"glTF read-back OK: {g.get('n_nodes')} nodes, {g.get('n_animation_channels')} ch, "
+                             f"{g.get('n_frames')} frames, {g.get('n_morph_targets')} morphs; vs BVH pos max "
+                             f"{pe.get('max', 0):.4f} mm, rot max {re_.get('max', 0):.4f} deg")
+            else:
+                lines.append(f"glTF read-back FAILED: {g.get('error') or g}")
+        lab.setText("\n".join(lines))
+        for line in lines:
+            self._append_log("[gui] " + line)
 
     # ---------------------------------------------------------- result view
     def _show_result(self, metrics: dict) -> None:
@@ -2066,6 +2318,9 @@ class MainWindow(QMainWindow):
 
     def add_batch_files(self, files: list[str]) -> None:
         settings = self.collect_settings()
+        if not self.w_batch_glb.isChecked():
+            settings = dict(settings)
+            settings["export_glb"] = False
         existing = {it.video for it in self._batch}
         for f in files:
             if f in existing:
@@ -2122,17 +2377,98 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(50, self._run_next_pending)
 
     # ------------------------------------------------------------- export
+    def _exp_folder_text(self) -> str:
+        """Output folder currently shown in the Export section ('' = next to the video)."""
+        folder = self.w_exp_folder.text() if hasattr(self, "w_exp_folder") else ""
+        return "" if folder in ("", "(next to the video)") else folder
+
+    def export_options(self) -> dict:
+        """Export options from the Export section (same keys as pipeline.write_export)."""
+        opt = gs.export_options(self.collect_settings())
+        folder = self.w_exp_folder.text()
+        opt["output_folder"] = "" if folder in ("", "(next to the video)") else folder
+        return opt
+
+    def _update_export_summary(self, *_args) -> None:
+        """One-line preview of what 'Export selected' will write for the current video."""
+        lab = getattr(self, "export_summary", None)
+        if lab is None:
+            return
+        try:
+            st = self.collect_settings()
+            opt = gs.export_options(st)
+            opt["output_folder"] = self._exp_folder_text()
+            folder = opt["output_folder"] or (str(Path(self._current_video).parent)
+                                               if self._current_video else "(video folder)")
+            base_name = opt["base_name"] or (Path(self._current_video).stem
+                                              if self._current_video else "<video>")
+            kinds = []
+            if opt["bvh"]:
+                kinds.append(".bvh")
+            if opt["glb"]:
+                kinds.append(".glb")
+            if opt["retarget_map"] and (opt["glb"] or opt["bvh"]):
+                kinds.append(".retarget.json")
+            if not kinds:
+                kinds = [".bvh"]
+            units = "m" if float(st["scale"]) >= 0.5 else "cm"
+            lab.setText(f"Writes {base_name}{{{', '.join(kinds)}}} in {folder} | "
+                        f"{opt['rest_pose']} rest, fingers {'on' if opt['include_fingers'] else 'off'}, "
+                        f"root {'on' if opt['root_motion'] else 'off'}, {units}, {opt['axis_convention']}")
+        except Exception:  # noqa: BLE001 - the summary must never break the UI
+            pass
+
+    def _on_pick_export_folder(self) -> None:
+        cur = self.w_exp_folder.text()
+        start = cur if cur and cur != "(next to the video)" else (self.settings.get("output_folder") or "")
+        d = QFileDialog.getExistingDirectory(self, "Export folder", start)
+        if d:
+            self.w_exp_folder.setText(d)
+            self.w_out.setText(d)
+            self._update_export_summary()
+
+    def set_export_folder(self, folder: str) -> None:
+        """Set the output folder in both the Export section and the Settings panel."""
+        txt = folder or "(next to the video)"
+        self.w_exp_folder.setText(txt)
+        self.w_out.setText(txt)
+        self._update_export_summary()
+
     def export_current_bvh(self) -> None:
+        """'Export selected': run the current video (if needed) and write the
+        selected files with the Export section options; the worker read-back
+        result is shown under the files list."""
         if not self._current_video:
             QMessageBox.information(self, "Export", "No video open.")
             return
-        self.run_current()
+        if self._worker is not None:
+            QMessageBox.information(self, "Export", "A run is in progress; wait or cancel it first.")
+            return
+        opt = self.export_options()
+        missing = self._tracking_missing_models()
+        if missing:
+            self.run_current()  # shows the missing-model warning with the download command
+            return
+        st = self.collect_settings()
+        video = self._current_video
+        out_bvh = self._output_bvh_path(video, st)
+        self._save_settings()
+        item = BatchItem(video=video, out_bvh=out_bvh, settings=st)
+        self._job_log = []
+        self._append_log(f"[gui] export selected: {out_bvh} "
+                         f"(bvh={opt['bvh']}, glb={opt['glb']}, retarget={opt['retarget_map']}, "
+                         f"rest={opt['rest_pose']}, fingers={opt['include_fingers']}, "
+                         f"root={opt['root_motion']}, scale={opt['scale']}, axis={opt['axis_convention']})")
+        self._run_item(item)
 
     def _output_folder(self) -> Path | None:
         item = self._job_current or self._current_item
         if item is not None:
             return Path(item.out_bvh).parent
         if self._current_video:
+            folder = self.w_exp_folder.text()
+            if folder not in ("", "(next to the video)"):
+                return Path(folder)
             return Path(self._current_video).parent
         return None
 

@@ -41,19 +41,32 @@ def write_bvh(path: str, offsets: np.ndarray, euler: np.ndarray,
 
     axis_convention: "Y-up" writes the data as given (the project convention).
     "Z-up" rotates the whole skeleton -90 deg about X (y-up -> z-up: old +Y
-    becomes +Z, old +Z becomes -Y) by left-multiplying the root rotation and
-    rotating the root translation; every joint's local rotation is unchanged."""
+    becomes +Z, old +Z becomes -Y): the root local rotation gets R_up on the
+    left on EVERY frame (unwrapped so the Euler channels stay continuous) and
+    the root translation is rotated; every other joint's local rotation and
+    the offsets are unchanged (with rot' = R_up @ rot, rot' @ offset already
+    equals R_up @ (rot @ offset)).
+    """
     z_up = axis_convention.upper() == "Z-UP"
     if z_up:
         eu0 = np.asarray(euler, dtype=np.float64)
         R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
         eu = eu0.copy()
         if eu.shape[0] > 0:
-            from ..skeleton.rotations import euler_to_matrix, matrix_to_euler
-            R0 = euler_to_matrix(eu[0, 0], channels)
-            eu[0, 0] = matrix_to_euler(R_up @ R0, channels)
-            # unwrap could move it by 2 pi; bring it back near the old value
+            from ..skeleton.rotations import euler_to_matrix, matrix_to_euler, unwrap_euler
+            R0 = euler_to_matrix(eu[:, 0], channels)          # (T, 3, 3)
+            eu_new, fl = matrix_to_euler(R_up @ R0, channels, return_flips=True)
+            eu[:, 0] = unwrap_euler(eu_new, channels, flips=fl)
         euler = eu
+        # FK convention: pos[j] = pos[parent] + rot[j] @ offset[j] with
+        # rot[j] = rot[parent] @ local[j].  With rot'[root] = R_up @ rot[root]
+        # (every child local unchanged) the world rotations become
+        # rot'[j] = R_up @ rot[j], so rot'[j] @ offset[j] = R_up @ (rot[j] @
+        # offset[j]) with the offsets LEFT UNCHANGED.  Only the root
+        # translation is rotated: root' = R_up @ root (row vector @ R_up.T).
+        # (Rotating the offsets too would rotate the limb vectors a second
+        # time; checked by FK against the Y-up file:
+        # max |p_z - R_up p_y| = 2e-16 m on the calibration set.)
         if root_translation is not None:
             root_translation = np.asarray(root_translation, dtype=np.float64) @ R_up.T
     return _write_bvh(path, offsets, euler, parents, names, fps,

@@ -28,6 +28,13 @@ DEFAULTS: dict = {
     "scale": 1.0,                  # metres -> output unit (1.0 m, 0.01 cm)
     "axis_convention": "Y-up",     # Y-up (BVH as written) | Z-up (rotated on export)
     "output_folder": "",           # "" = next to the video
+    # Export section defaults (also used by Run and the Batch queue)
+    "export_bvh": True,           # write <base>.bvh
+    "export_glb": True,           # write <base>.glb (glTF 2.0 binary)
+    "export_retarget_map": True,  # write <base>.retarget.json
+    "export_rest_pose": "tpose",  # tpose | frame0 (output.bvh.rest_pose)
+    "export_include_fingers": True,  # False = 24-joint skeleton, no finger joints
+    "export_base_name": "",        # "" = video file name
     "threads_mode": "balanced",    # balanced (4) | all | custom
     "threads_custom": 4,
     "memory_limit_mb": 3500,
@@ -78,7 +85,38 @@ def sanitize(s: dict) -> dict:
         out["axis_convention"] = "Y-up"
     if out["lifter_provider"] not in ("auto", "cpu", "openvino_cpu", "openvino_gpu"):
         out["lifter_provider"] = "auto"
+    if out["export_rest_pose"] not in ("tpose", "frame0"):
+        out["export_rest_pose"] = "tpose"
+    if out["export_base_name"]:
+        out["export_base_name"] = Path(str(out["export_base_name"]).strip()).name
     return out
+
+
+def export_options(s: dict) -> dict:
+    """Export options (the keys of pipeline.write_export opts) from GUI settings."""
+    s = sanitize(s)
+    if not (s["export_bvh"] or s["export_glb"]):
+        s["export_bvh"] = True
+    return {
+        "bvh": bool(s["export_bvh"]),
+        "glb": bool(s["export_glb"]),
+        "retarget_map": bool(s["export_retarget_map"]),
+        "rest_pose": s["export_rest_pose"],
+        "include_fingers": bool(s["export_include_fingers"]),
+        "root_motion": bool(s["root_motion"]),
+        "scale": float(s["scale"]),
+        "axis_convention": s["axis_convention"],
+        "base_name": s["export_base_name"] or None,
+    }
+
+
+def output_base(settings: dict, video: str | Path) -> Path:
+    """Output folder + base name for a video: <output_folder>/<base>.<ext>."""
+    p = Path(video)
+    folder = settings.get("output_folder") or ""
+    out_dir = Path(folder) if folder else p.parent
+    base = settings.get("export_base_name") or p.stem
+    return out_dir / base
 
 
 def load_settings(path: str | Path | None = None) -> dict:
@@ -189,6 +227,8 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
         "output.fps": int(s["output_fps"]) or "clip fps",
         "output.scale": s["scale"],
         "output.axis_convention": s["axis_convention"],
+        "output.bvh.rest_pose": s["export_rest_pose"],
+        "export": export_options(s),
         "bench.threads": resolve_threads(s),
         "bench.memory_limit_mb": s["memory_limit_mb"],
     }}

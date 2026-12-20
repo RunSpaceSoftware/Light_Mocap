@@ -119,3 +119,36 @@ def test_continuous_euler_plain_motion_is_unchanged():
     ang = np.stack([0.2 * np.sin(t), 0.3 * t, -0.1 * np.cos(t)], -1)[:, None, :]
     out = continuous_euler(ang.copy(), "ZXY", 60.0)
     assert np.allclose(out, ang, atol=1e-12)
+
+
+def test_rest_reparam_and_zup_keep_rotation_exact_on_calibration(tmp_path):
+    """Regression (Part C): the rest-pose reparametrisation writes continuous
+    Euler channels and the Z-up transform is a rigid rotation of the Y-up FK
+    (p_z = p_y @ R_up.T), offsets unchanged.  Checked on the calibration
+    'swing' case (a real gimbal-crossing joint produced 180 deg branch jumps
+    before the flip-aware unwrap)."""
+    from mocap.calibrate import write_calibration
+    from mocap.export.bvh import fk_from_parsed, parse_bvh, write_bvh
+    from mocap.export.rest import rotate_local_to_rest, tpose_offsets
+
+    d = write_calibration(tmp_path / "calib")
+    src = parse_bvh(str(tmp_path / "calib" / "swing.bvh"))
+    names = list(src["names"])
+    par = [int(x) for x in src["parents"]]
+    tp = tpose_offsets(src["offsets"], names, par)
+    eu = rotate_local_to_rest(src["euler"], src["offsets"], tp, par, src["rot_order"])
+    out_y = tmp_path / "y.bvh"
+    out_z = tmp_path / "z.bvh"
+    write_bvh(str(out_y), tp, eu, par, names, fps=30.0, root_translation=src["root"], channels=src["rot_order"])
+    write_bvh(str(out_z), tp, eu, par, names, fps=30.0, root_translation=src["root"], channels=src["rot_order"],
+              axis_convention="Z-up")
+    py = fk_from_parsed(parse_bvh(str(out_y)))
+    pz = fk_from_parsed(parse_bvh(str(out_z)))
+    # T-pose rest reparametrisation preserves the posed positions
+    assert np.abs(py - fk_from_parsed(src)).max() < 1e-5
+    # Z-up = Y-up rotated -90 deg about X
+    R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+    assert np.abs(pz - py @ R_up.T).max() < 1e-5
+    dz = parse_bvh(str(out_z))
+    # offsets are left in the Y-up skeleton frame (they equal the Y-up ones)
+    assert np.abs(dz["offsets"] - parse_bvh(str(out_y))["offsets"]).max() < 1e-9

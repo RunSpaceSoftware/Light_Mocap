@@ -485,6 +485,16 @@ output:
     face: true             # include the 52 face blendshapes as morph-target animation
     retarget_maps: true    # write Mixamo / Rigify / Unity Humanoid / Unreal maps JSON
 
+# GUI / CLI export options (pipeline.write_export; GUI Export section maps
+# its checkboxes/choices onto these, the GUI worker passes them explicitly).
+# Any key present here overrides the matching output.* setting.
+export:
+  bvh: true                # write <base>.bvh
+  glb: false               # write <base>.glb (glTF 2.0 binary, same skeleton + root path)
+  retarget_map: true       # write <base>.retarget.json (Mixamo/Rigify/Unity/Unreal)
+  include_fingers: true    # false = 24-joint skeleton without the 40 finger joints
+  base_name: null          # null = the video file name
+
 bench:
   threads: 4               # intra-op threads ("use all cores" = 0)
   warmup_frames: 2

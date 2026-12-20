@@ -107,6 +107,7 @@ class RunResult:
     face_report: dict = field(default_factory=dict)     # JSON-safe face summary
     gltf_report: dict = field(default_factory=dict)     # glTF export info (last export)
     rest_pose_report: dict = field(default_factory=dict)  # BVH rest pose used (tpose | frame0)
+    export_report: dict = field(default_factory=dict)   # write_export report (files, read-back)
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -705,71 +706,252 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     if fit.hand_report.get("fingers") and fit.hand_report.get("joints"):
         write_names = fit.hand_report["joints"]
         write_parents = fit.hand_report["parents"]
-    # rest pose: canonical T-pose (default) or the legacy frame-0 bone
-    # directions.  The T-pose keeps the posed world positions identical
-    # (local rotations are recomputed relative to the new rest).
-    rest_pose = str((out.get("bvh") or {}).get("rest_pose", "tpose")).lower()
-    w_offsets, w_euler = fit.offsets, fit.euler
-    result.rest_pose_report = {"rest_pose": rest_pose}
-    if rest_pose == "tpose":
-        from .export.rest import rotate_local_to_rest, tpose_offsets
-        from .skeleton.hand_model import default_hand_local
-
-        w_offsets = tpose_offsets(fit.offsets, list(write_names), list(write_parents),
-                                  hand_fn=lambda side: default_hand_local(side, 0.0))
-        w_euler = rotate_local_to_rest(fit.euler, fit.offsets, w_offsets,
-                                       list(write_parents), skel.channels)
-        result.rest_pose_report["bone_lengths_unchanged"] = bool(
-            np.allclose(np.linalg.norm(w_offsets, axis=1), np.linalg.norm(fit.offsets, axis=1),
-                        atol=1e-9))
-    elif rest_pose != "frame0":
-        raise ValueError(f"unknown output.bvh.rest_pose '{rest_pose}' (tpose | frame0)")
-    write_bvh(
-        str(out_path), w_offsets, w_euler, write_parents, write_names,
-        fps=out.get("fps") or result.fps, root_translation=fit.root_translation,
-        scale=out.get("scale", 1.0), channels=skel.channels,
-        root_motion=out.get("root_motion", True),
-        axis_convention=out.get("axis_convention", "Y-up"),
-    )
-    # zero fit change: the posed world positions of the T-pose export must
-    # equal the legacy frame-0 export (same local rotations modulo the
-    # constant rest swing)
-    if rest_pose == "tpose":
-        from .export.bvh import fk_from_parsed, parse_bvh
-
-        d_new = parse_bvh(str(out_path))
-        p_new = fk_from_parsed(d_new)
-        from .export.rest import tpose_offsets as _tp
-
-        # legacy world positions from the fit's own offsets/euler
-        from .skeleton.rotations import euler_to_matrix
-
-        _R = euler_to_matrix(fit.euler, skel.channels)
-        _W = np.zeros_like(_R)
-        _P = np.zeros((_R.shape[0], len(write_parents), 3))
-        _root = fit.root_translation if fit.root_translation is not None else np.zeros((_R.shape[0], 3))
-        for _j, _p in enumerate(write_parents):
-            _W[:, _j] = _R[:, _j] if _p < 0 else _W[:, _p] @ _R[:, _j]
-            _off_w = np.einsum("tij,j->ti", _W[:, _j], fit.offsets[_j])
-            _P[:, _j] = _root + _off_w if _p < 0 else _P[:, _p] + _off_w
-        _same = p_new.shape == _P.shape
-        _err = float(np.abs(p_new - _P).max()) if _same else float("inf")
-        result.rest_pose_report["posed_fk_max_abs_m"] = _err
     gcfg = out.get("gltf") or {}
-    if gcfg.get("enabled", False):
-        from .export.gltf import write_gltf
-        from .retarget import write_retarget_maps
-
-        glb_path = Path(out_path).with_suffix(".glb")
-        ft = result.face_tracks if gcfg.get("face", True) else None
-        ginfo = write_gltf(fit, list(write_names), list(write_parents), glb_path,
-                           fps=float(out.get("fps") or result.fps),
-                           face_tracks=ft, channels=skel.channels)
-        if gcfg.get("retarget_maps", True):
-            rp = Path(out_path).with_suffix(".retarget.json")
-            write_retarget_maps(rp, list(write_names))
-            ginfo["retarget_map"] = str(rp)
-        result.gltf_report = ginfo
+    export_opts = {
+        "bvh": True,
+        "glb": bool(gcfg.get("enabled", False)),
+        "retarget_map": bool(gcfg.get("retarget_maps", True)),
+        "rest_pose": str((out.get("bvh") or {}).get("rest_pose", "tpose")).lower(),
+        "include_fingers": True,
+        "root_motion": bool(out.get("root_motion", True)),
+        "scale": float(out.get("scale", 1.0)),
+        "axis_convention": str(out.get("axis_convention", "Y-up")),
+        "base_name": None,
+    }
+    export_opts.update({k: v for k, v in (cfg.get("export") or {}).items() if k in export_opts})
+    if not (export_opts["bvh"] or export_opts["glb"]):
+        export_opts["bvh"] = True
+    report = write_export(result, fit, write_names, write_parents, skel.channels,
+                          Path(out_path), export_opts,
+                          fps=out.get("fps") or result.fps)
     if stage:
         stage("export", 1.0)
     return Path(out_path)
+
+
+def write_export(result: RunResult, fit, names: list[str], parents: list[int],
+                 channels: str, out_path: str | Path, opts: dict | None = None,
+                 fps: float | None = None, verify: bool = True) -> dict:
+    """Write the selected export files next to out_path (the BVH path name is
+    kept; base_name only changes the stem of the .glb / .retarget.json /
+    files when it differs).  opts keys: bvh, glb, retarget_map (bool), rest_pose
+    ('tpose' | 'frame0'), include_fingers (bool: False = 24-joint skeleton
+    without the finger joints), root_motion (bool), scale (m per unit: 1.0 m,
+    0.01 cm), axis_convention ('Y-up' | 'Z-up'), base_name (str | None).
+
+    Returns a report: files [{path, kind, bytes, frames}], rest_pose report,
+    gltf report, readback {bvh: {...}, glb: {...}} (independent FK check of
+    the written BVH, and verify_glb of the written .glb against it).
+    result.gltf_report / result.rest_pose_report / result.export_report
+    are set."""
+    from .export.bvh import fk_from_parsed, parse_bvh, write_bvh
+    from .export.rest import rotate_local_to_rest, tpose_offsets
+    from .skeleton.hand_model import default_hand_local
+
+    opt = {"bvh": True, "glb": False, "retarget_map": True, "rest_pose": "tpose",
+           "include_fingers": True, "root_motion": True, "scale": 1.0,
+           "axis_convention": "Y-up", "base_name": None}
+    opt.update(opts or {})
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    names = [str(n) for n in names]
+    parents = [int(p) for p in parents]
+    fps_use = float(fps if fps is not None else 30.0)
+    if not opt["include_fingers"] and len(names) > 24:
+        # drop the 40 finger joints (a finger joint's parent may be another
+        # finger joint).  The extended skeleton = 24 body joints + hand_l +
+        # hand_r + 40 finger joints (64), so the kept set is 24 + 2 = 26
+        # joints; the two hand joints stay.
+        _fingers = ("thumb", "index", "middle", "ring", "pinky")
+        keep = [i for i, n in enumerate(names)
+                if not (len(n.split("_")) == 3 and n.split("_")[0] in ("l", "r")
+                        and n.split("_")[1] in _fingers)]
+        if len(keep) != len(names):
+            remap = {old: new for new, old in enumerate(keep)}
+            names2 = [names[i] for i in keep]
+            parents2 = [remap.get(parents[i], -1) if parents[i] in remap else -1 for i in keep]
+            offsets = np.asarray(fit.offsets, dtype=np.float64)[keep]
+            euler = np.asarray(fit.euler, dtype=np.float64)[:, keep]
+        else:
+            names2, parents2, offsets, euler = names, parents, np.asarray(fit.offsets, float), np.asarray(fit.euler, float)
+    else:
+        names2, parents2 = names, parents
+        offsets = np.asarray(fit.offsets, dtype=np.float64)
+        euler = np.asarray(fit.euler, dtype=np.float64)
+    J = len(names2)
+    T = int(euler.shape[0])
+    root_tr = None if fit.root_translation is None else np.asarray(fit.root_translation, dtype=np.float64)
+    rest_pose = str(opt["rest_pose"]).lower()
+    w_offsets, w_euler = offsets, euler
+    rest_rep = {"rest_pose": rest_pose, "joints": int(J)}
+    if rest_pose == "tpose":
+        w_offsets = tpose_offsets(offsets, names2, parents2,
+                                  hand_fn=lambda side: default_hand_local(side, 0.0))
+        w_euler = rotate_local_to_rest(euler, offsets, w_offsets, parents2, channels)
+        rest_rep["bone_lengths_unchanged"] = bool(
+            np.allclose(np.linalg.norm(w_offsets, axis=1), np.linalg.norm(offsets, axis=1), atol=1e-9))
+    elif rest_pose != "frame0":
+        raise ValueError(f"unknown output.bvh.rest_pose '{rest_pose}' (tpose | frame0)")
+    if not opt["root_motion"]:
+        root_tr = np.zeros((T, 3)) if root_tr is not None else None
+    files: list[dict] = []
+    base = Path(opt["base_name"]).name if opt.get("base_name") else out_path.stem
+    if base in ("", ".", ".."):
+        base = out_path.stem
+    stem_dir = out_path.parent
+
+    def _rec(p: Path, kind: str) -> dict:
+        rec = {"path": str(p), "kind": kind, "name": p.name,
+               "bytes": int(p.stat().st_size) if p.exists() else 0, "frames": T}
+        files.append(rec)
+        return rec
+
+    bvh_path = out_path
+    glb_path = out_path.with_name(base + ".glb")
+    rt_path = out_path.with_name(base + ".retarget.json")
+    if opt["bvh"]:
+        write_bvh(
+            str(bvh_path), w_offsets, w_euler, parents2, names2,
+            fps=fps_use, root_translation=root_tr,
+            scale=float(opt["scale"]), channels=channels,
+            root_motion=bool(opt["root_motion"]),
+            axis_convention=str(opt["axis_convention"]),
+        )
+        _rec(bvh_path, "bvh")
+        if rest_pose == "tpose":
+            from .skeleton.rotations import euler_to_matrix
+
+            d_new = parse_bvh(str(bvh_path))
+            p_new = fk_from_parsed(d_new)
+            _R = euler_to_matrix(euler, channels)
+            _W = np.zeros_like(_R)
+            _P = np.zeros((_R.shape[0], J, 3))
+            _root = root_tr if root_tr is not None else np.zeros((_R.shape[0], 3))
+            for _j, _p in enumerate(parents2):
+                _W[:, _j] = _R[:, _j] if _p < 0 else _W[:, _p] @ _R[:, _j]
+                _off_w = np.einsum("tij,j->ti", _W[:, _j], offsets[_j])
+                _P[:, _j] = _root + _off_w if _p < 0 else _P[:, _p] + _off_w
+            _scale = float(opt["scale"])
+            # the BVH writer emits joints in depth-first order (children
+            # before the next sibling), so a parsed file's joint order can
+            # differ from the index order of names2; match by joint name
+            p_names = list(d_new.get("names", []))
+            if p_names and len(p_names) == J and p_new.shape == _P.shape:
+                idx_p = [p_names.index(n) for n in names2]
+                p_new = p_new[:, idx_p]
+            rest_rep["posed_fk_max_abs_m"] = (float(np.abs(p_new - _P * _scale).max())
+                                               if p_new.shape == _P.shape else float("inf"))
+    face_path = None
+    if result.face_report and result.face_report.get("files"):
+        fj = result.face_report["files"].get("json") if isinstance(result.face_report["files"], dict) else None
+        if fj and Path(fj).is_file():
+            face_path = Path(fj)
+    glb_rep: dict = {}
+    if opt["glb"] or opt["retarget_map"]:
+        from .retarget import write_retarget_maps
+        if opt["retarget_map"]:
+            write_retarget_maps(rt_path, names2)
+            _rec(rt_path, "retarget_map")
+    if opt["glb"]:
+        from .export.gltf import verify_glb, write_gltf
+
+        ft = result.face_tracks if (result.face_tracks is not None) else None
+        glb_rep = write_gltf(
+            fit, names2, parents2, glb_path, fps=fps_use, face_tracks=ft,
+            channels=channels, offsets=w_offsets, euler=w_euler,
+            root_translation=root_tr, scale=float(opt["scale"]),
+            axis_convention=str(opt["axis_convention"]))
+        if opt["retarget_map"]:
+            glb_rep["retarget_map"] = str(rt_path)
+        _rec(glb_path, "gltf")
+        result.gltf_report = glb_rep
+    readback: dict = {}
+    if verify:
+        if opt["bvh"]:
+            # read the BVH back: a second, self-contained parser + FK, whose
+            # posed positions are compared with our own parser's FK
+            try:
+                from .export.bvh import parse_bvh as _parse_bvh
+                from .export.independent_fk import fk_independent_tokens, parse_independent
+
+                d_ind = parse_independent(bvh_path)
+                fk_ind = fk_independent_tokens(d_ind)
+                pos_ind = fk_ind["positions"]
+                d_own = _parse_bvh(str(bvh_path))
+                pos_own = fk_from_parsed(d_own)
+                ind_names = list(d_ind["names"])
+                own_names = list(d_own["names"])
+                common = [n for n in ind_names if n in own_names]
+                n_cmp = min(pos_ind.shape[0], pos_own.shape[0])
+                a = pos_ind[:n_cmp][:, [ind_names.index(c) for c in common]]
+                b = pos_own[:n_cmp][:, [own_names.index(c) for c in common]]
+                diff = np.abs(a - b).max(axis=2)
+                ext = None
+                if "l_elbow" in ind_names and "r_elbow" in ind_names:
+                    i1 = ind_names.index("l_elbow")
+                    i2 = ind_names.index("r_elbow")
+                    ext = {"l_elbow_x": round(float(a[0, common.index("l_elbow"), 0] - a[0, common.index("l_shoulder"), 0]), 4)
+                           if "l_shoulder" in common else None,
+                           "r_elbow_x": round(float(a[0, common.index("r_elbow"), 0] - a[0, common.index("r_shoulder"), 0]), 4)
+                           if "r_shoulder" in common else None}
+                rest = {}
+                if "l_elbow" in ind_names and "r_elbow" in ind_names and "l_shoulder" in ind_names:
+                    li, ri = ind_names.index("l_elbow"), ind_names.index("r_elbow")
+                    ls, rs = ind_names.index("l_shoulder"), ind_names.index("r_shoulder")
+                    # rest offsets accumulated (identity rotations)
+                    off = np.asarray(d_ind["offsets"], dtype=np.float64) if "offsets" in d_ind else None
+                    if off is not None:
+                        par = d_ind["parents"]
+                        rp = np.zeros((len(ind_names), 3))
+                        for j in range(len(ind_names)):
+                            rp[j] = off[j] if par[j] < 0 else rp[par[j]] + off[j]
+                        lx = float(rp[li, 0] - rp[ls, 0])
+                        rx = float(rp[ri, 0] - rp[rs, 0])
+                        rest = {"l_elbow_x": round(lx, 4), "r_elbow_x": round(rx, 4),
+                                "mirror_ok": bool(lx > 0 and rx < 0),
+                                "arms_horizontal": bool(abs((rp[li, 1] - rp[ls, 1])) < 1e-3 * 1.0
+                                                          and abs(rp[ri, 1] - rp[rs, 1]) < 1e-3),
+                                "scale_from_root_offset": None}
+                readback["bvh"] = {
+                    "ok": bool(len(common) == len(ind_names) == len(own_names) and float(diff.max()) < 1e-5),
+                    "joints": len(ind_names), "frames": int(d_ind["n_frames"]),
+                    "rot_order": "".join(c[0].upper() for c in d_ind["channels"][0] if c.endswith("rotation")),
+                    "independent_vs_own_fk_max_m": float(diff.max()),
+                    "joints_compared": len(common), "frames_compared": int(n_cmp),
+                    "rest_state": rest, "frame0_elbow_x": ext,
+                    "own_parser_frames": int(d_own["n_frames"]),
+                }
+            except Exception as exc:  # noqa: BLE001
+                readback["bvh"] = {"ok": False, "error": str(exc)}
+        if opt["glb"]:
+            try:
+                vr = verify_glb(glb_path, bvh_path if opt["bvh"] else None,
+                                face_path if face_path is not None else None)
+                pe = vr.get("position_error_mm")
+                # without a BVH there is nothing to compare against: a
+                # glTF-only export is 'ok' when the file parses and has the
+                # expected joint/frame count
+                # (the .glb may carry the placeholder head node, so J + 1 nodes)
+                rb_ok = (bool(pe) and float(pe.get("max", 0.0)) < 0.05) if opt["bvh"] \
+                    else bool(vr.get("n_nodes") in (J, J + 1) and vr.get("n_frames") == T)
+                readback["glb"] = {
+                    "ok": rb_ok,
+                    "fps": vr.get("fps"), "n_nodes": vr.get("n_nodes"),
+                    "n_frames": vr.get("n_frames"),
+                    "n_animation_channels": vr.get("n_animation_channels"),
+                    "n_morph_targets": vr.get("n_morph_targets"),
+                    "bvh_joints": vr.get("bvh_joints"),
+                    "frames_compared": vr.get("frames_compared"),
+                    "position_error_mm": pe,
+                    "rotation_error_deg": vr.get("rotation_error_deg"),
+                    "compared_with_bvh": bool(opt["bvh"]),
+                    "face_weight_error": vr.get("face_weight_error"),
+                }
+            except Exception as exc:  # noqa: BLE001
+                readback["glb"] = {"ok": False, "error": str(exc)}
+    rep = {"files": files, "rest_pose": rest_rep, "gltf": glb_rep,
+           "readback": readback, "options": dict(opt), "joints": int(J), "frames": int(T)}
+    result.rest_pose_report = rest_rep
+    result.export_report = rep
+    return rep
+

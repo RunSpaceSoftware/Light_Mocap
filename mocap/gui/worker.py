@@ -80,10 +80,20 @@ def _absolutize(cfg: dict) -> dict:
 def _pipeline_job(req: dict) -> int:
     from ..errors import MocapError
     from ..pipeline import export_bvh, run_pipeline
+    from .settings import export_options
 
     video = req["video"]
     out_bvh = req["out_bvh"]
-    cfg = _absolutize(_config_for_worker(req.get("config_path"), req.get("project_root"), req["settings"]))
+    settings = req["settings"]
+    cfg = _absolutize(_config_for_worker(req.get("config_path"), req.get("project_root"), settings))
+    # the GUI export options (BVH / glTF / retarget map checkboxes, rest pose,
+    # fingers, root motion, units, axis, base name) are passed to the same
+    # exporter the CLI uses (cfg['export'] + output.gltf.enabled)
+    eopt = export_options(settings)
+    cfg["export"] = eopt
+    cfg.setdefault("output", {}).setdefault("gltf", {})["enabled"] = bool(eopt["glb"])
+    cfg["output"]["gltf"]["retarget_maps"] = bool(eopt["retarget_map"])
+    cfg["output"].setdefault("bvh", {})["rest_pose"] = eopt["rest_pose"]
     backend_name = req.get("backend_name")
     _emit({"type": "log", "text": f"[worker] {Path(video).name} -> {out_bvh}"})
     t0 = time.perf_counter()
@@ -101,7 +111,21 @@ def _pipeline_job(req: dict) -> int:
     try:
         res = run_pipeline(video, cfg, progress=progress, backend_name=backend_name, stage=stage)
         Path(out_bvh).parent.mkdir(parents=True, exist_ok=True)
-        export_bvh(res, cfg, out_bvh, stage=stage)
+        # export_bvh already used cfg['export'] (= GUI options); write again
+        # with the read-back verification switched on
+        if hasattr(res, "export_report") and res.export_report:
+            from ..pipeline import write_export
+            from ..skeleton.definition import from_config
+
+            skel = from_config(cfg["skeleton"])
+            names, parents = skel.joints, skel.parents
+            if res.fit.hand_report.get("fingers") and res.fit.hand_report.get("joints"):
+                names = res.fit.hand_report["joints"]
+                parents = res.fit.hand_report["parents"]
+            write_export(res, res.fit, names, parents, skel.channels, out_bvh,
+                         eopt, fps=res.fps, verify=True)
+        else:
+            export_bvh(res, cfg, out_bvh, stage=stage)
         for w in res.warnings:
             _emit({"type": "log", "text": f"warning: {w}"})
     except MocapError as exc:
@@ -176,6 +200,8 @@ def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
         "root_motion": dict(res.root_motion or {}),
         "camera_motion": dict(getattr(res, "camera_motion", None) or {}),
         "m4": dict(getattr(res, "m4", None) or {}),
+        "export": dict(getattr(res, "export_report", None) or {}) or None,
+        "gltf": dict(getattr(res, "gltf_report", None) or {}) or None,
         "fit": ({"fit_error_cm": float(fit.fit_error_cm),
                  "stretch_ratio": float(fit.stretch_ratio),
                  "per_joint_cm": fit.per_joint_cm,

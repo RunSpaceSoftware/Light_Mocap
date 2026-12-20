@@ -61,8 +61,13 @@ def _zxy_from_matrix(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]
     return z, x, y
 
 
-def matrix_to_euler(R: np.ndarray, order: str) -> np.ndarray:
-    """Inverse of euler_to_matrix for the 6 Tait-Bryan orders (distinct axes)."""
+def matrix_to_euler(R: np.ndarray, order: str, return_flips: bool = False):
+    """Inverse of euler_to_matrix for the 6 Tait-Bryan orders (distinct axes).
+
+    return_flips: also return bool (T-1, ...) marking frames where the
+    alternate branch of the same rotation was taken relative to the previous
+    frame (middle channel out of (-pi/2, pi/2) or a branch switch).  Pass it
+    to unwrap_euler(..., flips=flips)."""
     R = np.asarray(R, dtype=np.float64)
     if len(set(order)) < 3 or any(ch not in _AXIS for ch in order):
         raise ValueError(f"Euler order {order!r} is not supported (repeated axis)")
@@ -76,7 +81,23 @@ def matrix_to_euler(R: np.ndarray, order: str) -> np.ndarray:
     out[..., 0] = sign * z
     out[..., 1] = sign * x
     out[..., 2] = sign * y
-    return out
+    if not return_flips:
+        return out
+    # branch flag of the gimbal middle channel (x in [-pi/2, pi/2] always);
+    # the alternate branch of the same rotation has outer+pi, middle pi-x
+    # (or -pi-x), inner+pi.  A flip between t-1 and t happens when two
+    # consecutive frames cannot be connected with |step| < pi on the middle
+    # channel without the mirror: detect by comparing against the alternate
+    # candidate.
+    fl = np.zeros(R.shape[:-2], dtype=bool)
+    if out.shape[0] > 1:
+        alt = np.stack([out[..., 0] + np.pi,
+                        np.where(out[..., 1] >= 0, np.pi - out[..., 1], -np.pi - out[..., 1]),
+                        out[..., 2] + np.pi], axis=-1)
+        d_p = np.abs(out[1:] - out[:-1]).max(axis=-1) if out.ndim >= 2 else np.zeros(0)
+        d_a = np.abs(alt[1:] - out[:-1]).max(axis=-1)
+        fl[1:] = (d_a < d_p) & (d_p > np.pi)
+    return out, fl
 
 
 def _channels_for(order: str) -> str:
@@ -214,17 +235,47 @@ def _rotations_of(cand: np.ndarray, order: str) -> np.ndarray:
     return out
 
 
-def unwrap_euler(angles: np.ndarray, order: str = "ZXY") -> np.ndarray:
+def unwrap_euler(angles: np.ndarray, order: str = "ZXY",
+                 flips: np.ndarray | None = None) -> np.ndarray:
     """Make Euler angles continuous across frames (no 360-degree flips).
 
     angles: (T, ..., 3) in channel order.  Each channel is unwrapped only
     when the jump is clearly a 2*pi representation artefact: a step larger
     than pi that is closer to +-2*pi than to its raw value.  Near the gimbal
     lock a genuine ~pi step is kept (the angle really did turn that far).
-    """
+
+    flips: optional bool (T-1, ...) from euler_to_matrix's flips output
+    (the alternate branch of the same rotation was chosen between t-1 and t).
+    Without it a branch flip is a raw ~pi step on all three channels, which
+    near the gimbal limit looks like a genuine half turn and is NOT unwrapped;
+    the next frame then jumps back.  With it, the frame entered through the
+    alternate branch is shifted by the equivalent-triple offset
+    (outer + pi, middle -> pi - x with sign of (x - x_prev), inner + pi), so
+    the rotation is unchanged and the representation stays continuous."""
     a = np.asarray(angles, dtype=np.float64)
-    out = (a + np.pi) % (2 * np.pi) - np.pi
-    for t in range(1, out.shape[0]):
+    out = a.copy()
+    T = out.shape[0]
+    if T < 2:
+        return out
+    if flips is not None:
+        fl = np.asarray(flips, dtype=bool)
+        if fl.shape[0] == T and fl.shape[0] != T - 1:
+            fl = fl[:-1]
+        fl = fl.reshape(T - 1, -1)
+        prev_f = out[:-1].reshape(T - 1, -1, 3)
+        cur_f = out[1:].reshape(T - 1, -1, 3)
+        out_f = out.reshape(T, -1, 3)
+        ti, gi = np.nonzero(fl)
+        if ti.size:
+            prev = prev_f[ti, gi]
+            cur = cur_f[ti, gi]
+            yrs = np.empty_like(cur)
+            yrs[..., 0] = cur[..., 0] + np.pi
+            yrs[..., 2] = cur[..., 2] + np.pi
+            yrs[..., 1] = np.where(prev[..., 1] >= cur[..., 1], np.pi - cur[..., 1], -np.pi - cur[..., 1])
+            out_f[ti + 1, gi] = yrs
+    out = (out + np.pi) % (2 * np.pi) - np.pi
+    for t in range(1, T):
         d = out[t] - out[t - 1]
         jump = np.abs(d) > np.pi
         if not np.any(jump):

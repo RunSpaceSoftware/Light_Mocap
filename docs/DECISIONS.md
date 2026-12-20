@@ -2,6 +2,103 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part C: GUI export section, shared export options, BVH/glTF/retarget round-trip, Batch .glb
+
+**What changed.** The **Export & Compare** tab now has an **Export** box:
+format checkboxes (BVH, glTF (.glb), Retarget map), rest pose (T-pose rest
+default / frame 0 legacy), include fingers, root motion, units (m / cm), axis
+(Y-up / Z-up), output folder (with `...` picker), base name, and the buttons
+**Export selected** and **Open output folder**.  Under it, "Files written and
+read-back check" lists every file written (path, size, frames) plus two
+read-back lines (BVH: independent second parser + FK vs our own FK, joints,
+frames, rest-state arms-horizontal/mirror; glTF: nodes, channels, frames,
+morph targets, vs BVH position/rotation error).  The same options exist in
+the Settings panel (root motion, units, axis, base name, folder are kept in
+sync in both directions).  The Batch tab has "Also export glTF (.glb)" (off by default: batch
+entries write the BVH only unless ticked); batch items carry `export_glb`.  `mocap/config.yaml` has an `export:` block
+(bvh, glb, retarget_map, include_fingers, base_name) that `export_bvh`
+applies over `output.*`.  `mocap/pipeline.py` refactored export into
+`write_export(result, fit, names, parents, channels, out_path, opts, fps)`
+returning a report (files, rest-pose report, glTF result, read-back) and
+storing it on `result.export_report`; `RunResult.export_report` added; the
+worker puts it in `item.metrics["export"]` and the GUI fills the label from it.
+`mocap/export/bvh.py` Z-up: root rotation `R_up @ R` on every frame (unwrapped
+with the new flip-aware `unwrap_euler(..., flips=...)` from
+`matrix_to_euler(..., return_flips=True)`), root translation rotated, offsets
+LEFT UNCHANGED; `mocap/export/gltf.py` same convention; `verify_glb` detects
+the Z-up root rotation (`axis_fix_deg`) and compares after removing it;
+glTF-only export (no BVH) reports a structural read-back (nodes/frames) instead
+of a position error.  `include_fingers=False` drops the 40 finger joints (the
+24-joint body skeleton stays, hand_l/hand_r included); `root_motion=False`
+zeroes the root translation; `scale=0.01` = cm (BVH offsets + root and glTF
+translations scaled).
+
+**Measured (Gate 3, `samples/synthetic_walk.mp4`, 180 frames, 24 body joints,
+no hands/face, GUI "Export selected" through the worker process).**  Files:
+`synthetic_walk.bvh` 140,994 B (137.7 kB), `synthetic_walk.glb` 143,536 B
+(140.2 kB), `synthetic_walk.retarget.json` 4,617 B (4.5 kB), plus the kp2d
+sidecar.  BVH read-back: 24 joints, 180 frames, independent FK diff
+0.0e+00 m, rest arms horizontal True, mirror True.  glTF read-back: 25 nodes
+(24 joints + marker mesh), 48 animation channels, 180 frames, 0 morphs, vs
+BVH position error max 0.0014 mm (mean 0.0006, p95 0.0011), rotation error
+max 0.0000 deg.  Options test (same clip): frame-0 rest keeps posed FK equal
+(< 1e-4 m) with arms not horizontal; root motion off -> |root| max < 1e-9;
+root motion on -> root ptp > 1e-3; cm -> BVH root and offsets x 0.01 and glTF
+root x 0.01 (allclose 2e-6 / 1e-5); Z-up -> `p_z = p_y @ R_up.T` (< 1e-3 m),
+root z mean < -0.5, glTF still agrees with BVH (< 0.01 mm, < 0.01 deg);
+base_name renames the .glb / retarget map only (BVH path kept); BVH-only and
+glTF-only exports both report ok.  Fingers test (hands on, 64-joint skeleton):
+include_fingers=True -> 64 joints written and read back; False -> 24 joints
+with the same posed body positions (matched by joint name; the 64-joint
+skeleton orders head_top earlier than the 24-joint one).
+
+**Bugs found and fixed while measuring Part C.**  (1) `unwrap_euler` did not
+handle gimbal-branch switches: at |middle| near 90 deg the alternate triple
+(outer+pi, middle pi-x, inner+pi) is the closer representation, but the old
+unwrapper saw a ~pi step and kept it, so the next frame jumped back -> 180
+deg channel steps and wrong FK after re-parse.  Fixed with `return_flips` from
+`matrix_to_euler` + flip-aware `unwrap_euler`; the rest-pose reparametrisation
+(`rotate_local_to_rest`) now produces continuous Euler channels.  (2) Z-up
+rotated the BVH offsets as well as the root rotation -> limb vectors rotated
+twice (FK off by up to 1.4 m); offsets must stay in the Y-up skeleton frame
+because `rot' = R_up rot` already gives `R_up (rot @ offset)`.  Fixed in
+`write_bvh` and `write_gltf`; FK check `max |p_z - R_up p_y| = 2.2e-16 m` on
+the calibration set.  (3) The T-pose FK check in `write_export` and the test
+compared the parsed BVH (depth-first joint order) with the fit's index order
+-> reported 0.63 m "error"; now matched by joint name (real difference
+1.2e-6 m).  (4) `collect_settings` and `_update_export_summary` called each
+other recursively (the GUI froze at startup, and the GUI tests hung); the
+summary now builds from `collect_settings` + `gs.export_options` directly.
+(5) Settings-panel and Export-section base-name fields now sync both ways and
+`export_base_name` reads the Export-section field.  (6) glTF-only export
+reported `ok=False` because there is no BVH to compare positions against; now
+a structural check (nodes/frames) when `bvh=False`.  (7) The Batch tab
+"Also export glTF (.glb)" toggle defaulted to on, so the existing batch test
+(and any batch run) wrote `.glb` + `.retarget.json` next to `samples/`; it now
+defaults to off (batch writes the BVH unless ticked), matching the batch
+behaviour before Part C.  (8) `collect_settings` read only the Export-section
+folder label (`w_exp_folder`), which is a read-only label; existing tests set
+the Settings-panel label (`w_out`) and the GUI wrote next to the video.  Now
+the Export-section folder wins, else the Settings-panel label, else the stored
+setting.  All settings fields stay in sync through the pickers.
+
+**Tests.** `tests/test_export_gui.py` 8 tests (settings defaults/mapping;
+all formats + read-back; all options; include_fingers False; cfg `export:`
+block applied by `export_bvh`; GUI Export widgets + settings round-trip and
+1366x768 geometry; GUI "Export selected" button writes .glb and shows
+read-back; Batch queue exports .glb) + a flip-aware Z-up / rest-pose
+regression test in `tests/test_rotations.py` (calibration `swing` BVH:
+posed FK preserved < 1e-5 m, `p_z = p_y @ R_up.T` < 1e-5 m, offsets
+unchanged).  Full suite: **213 passed** (204 before Part C).
+
+**Unverified.**  The `.glb` is read back only by our own `verify_glb`; Blender
+/ Mixamo / Unity / Unreal import of the GUI-exported `.glb` (especially Z-up)
+is not verified (not installed here).  Screenshots (1366x768):
+`tmp/gate/gui/export_tab_1366x768.png` (defaults before a run),
+`export_tab_options_1366x768.png`, `export_tab_done_1366x768.png` (files +
+read-back lines after "Export selected"), `log_tab_1366x768.png`,
+`batch_tab_1366x768.png`; output files in `tmp/gate/gui/run/`.
+
 ## Step 9 — Part B: Hand orientation (wrist twist/flex/dev, palm sign, foreshortening), diagnostics, synthetic regressions
 
 Problem reported by the user: hands jump, twist randomly and fingers point at

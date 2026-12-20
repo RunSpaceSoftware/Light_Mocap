@@ -158,8 +158,8 @@ def rotate_local_to_rest(euler: np.ndarray, offsets: np.ndarray, tpose_off: np.n
         Lp[:, j] = Wp[:, j] if par < 0 else np.matmul(np.swapaxes(Wp[:, par], -1, -2), Wp[:, j])
     # continuity in time: unwrap Euler triples (per channel, mod 360) — this
     # does not change the rotation matrix, only the reported angles
-    eu_new = matrix_to_euler(Lp, channels)
-    return unwrap_euler(eu_new, channels)
+    eu_new, fl = matrix_to_euler(Lp, channels, return_flips=True)
+    return unwrap_euler(eu_new, channels, flips=fl)
 
 
 def min_rot(u: np.ndarray, v: np.ndarray) -> np.ndarray:

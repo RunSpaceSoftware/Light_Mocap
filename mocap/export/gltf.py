@@ -256,18 +256,30 @@ def _face_mesh(blend_names: list[str]):
 
 def write_gltf(fit, names: list[str], parents: list[int], out_path: str | Path,
                fps: float, face_tracks: dict | None = None,
-               channels: str = "ZXY", include_face_mesh: bool = True) -> dict:
+               channels: str = "ZXY", include_face_mesh: bool = True,
+               offsets: np.ndarray | None = None, euler: np.ndarray | None = None,
+               root_translation: np.ndarray | None = None,
+               scale: float = 1.0, axis_convention: str = "Y-up") -> dict:
     """Write a .glb (glTF 2.0 binary) from a fitted motion.  Returns a small
-    info dict (sizes, node/mesh/animation counts)."""
+    info dict (sizes, node/mesh/animation counts).
+
+    offsets / euler / 
+oot_translation override the fit's rest offsets,
+    local rotations and root path (the GUI exports the T-pose BVH rest and
+    the root-motion / units / axis options this way).  scale multiplies all
+    lengths (node translations, root translation, node rest positions).
+    axis_convention == "Z-up" rotates the whole motion -90 deg about X
+    (Y-up -> Z-up, same convention as the BVH writer): rotations only."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     names = [str(n) for n in names]
     parents = [int(p) for p in parents]
     J = len(names)
-    offsets = np.asarray(fit.offsets, dtype=np.float64)
-    euler = np.asarray(fit.euler, dtype=np.float64)
+    scale = float(scale)
+    offsets = np.asarray(fit.offsets if offsets is None else offsets, dtype=np.float64)
+    euler = np.asarray(fit.euler if euler is None else euler, dtype=np.float64)
     T = int(euler.shape[0])
-    root_tr = fit.root_translation
+    root_tr = fit.root_translation if root_translation is None else root_translation
     root_tr = (np.zeros((T, 3)) if root_tr is None
                else np.asarray(root_tr, dtype=np.float64))
     if euler.shape[1] != J or offsets.shape != (J, 3):
@@ -282,18 +294,36 @@ def write_gltf(fit, names: list[str], parents: list[int], out_path: str | Path,
         rest_pos[j] = offsets[j] if p < 0 else rest_pos[p] + offsets[j]
 
     local_R = euler_to_matrix(euler, channels)          # (T, J, 3, 3)
+    if str(axis_convention).upper() == "Z-UP" and T > 0:
+        # rotate the whole motion -90 deg about X (Y-up -> Z-up, the BVH
+        # writer's convention): the root local rotation gets R_up on the left
+        # on every frame and the root translation is rotated.  The offsets are
+        # LEFT UNCHANGED: with local'[root] = R_up @ local[root] and every
+        # child local unchanged, the world rotations become R_up @ R and
+        # local'[j] @ offset[j] (non-root node translations are local @ offset)
+        # already equals R_up @ (local[j] @ offset[j]).  Rotating the offsets
+        # too would rotate every bone twice (see bvh.write_bvh).
+        R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+        local_R = local_R.copy()
+        for j in range(J):
+            if parents[j] < 0:
+                local_R[:, j] = np.einsum("ij,tjk->tik", R_up, local_R[:, j])
+        root_tr = root_tr @ R_up.T
     quat = quat_from_matrix(local_R)                    # (T, J, 4) xyzw
     for j in range(J):
         for t in range(1, T):
             if float(np.dot(quat[t, j], quat[t - 1, j])) < 0.0:
                 quat[t, j] = -quat[t, j]
+    offsets_s = offsets * scale
+    rest_pos_s = rest_pos * scale
+    root_s = root_tr * scale
     # node translations: R_local @ offset (non-root), root path (root)
     trans = np.empty((T, J, 3), dtype=np.float64)
     for j in range(J):
         if parents[j] < 0:
-            trans[:, j] = root_tr
+            trans[:, j] = root_s
         else:
-            trans[:, j] = np.einsum("tij,j->ti", local_R[:, j], offsets[j])
+            trans[:, j] = np.einsum("tij,j->ti", local_R[:, j], offsets_s[j])
 
     g = _GLB()
     time_acc = g.add(np.arange(T, dtype=np.float64) / float(max(fps, 1e-6)), 5126,
@@ -310,20 +340,20 @@ def write_gltf(fit, names: list[str], parents: list[int], out_path: str | Path,
         if parents[j] >= 0:
             children[parents[j]].append(j)
     for j in range(J):
-        node = {"name": names[j], "translation": [float(x) for x in offsets[j]]}
+        node = {"name": names[j], "translation": [float(x) for x in offsets_s[j]]}
         if children[j]:
             node["children"] = children[j]
         nodes.append(node)
 
     # pelvis-style marker mesh, skinned
-    verts, jidx, weights, tris = _octahedron_joint_mesh(names, rest_pos, offsets, parents)
+    verts, jidx, weights, tris = _octahedron_joint_mesh(names, rest_pos_s, offsets_s, parents)
     pos_acc = g.add(verts, 5126, "VEC3", target=34962, minmax=True)
     jnt_acc = g.add(jidx, 5123, "VEC4", target=34962)
     wgt_acc = g.add(weights, 5126, "VEC4", target=34962)
     idx_acc = g.add(tris.reshape(-1), 5123, "SCALAR", target=34963)
     ibm = np.tile(np.eye(4), (J, 1, 1))
     for j in range(J):
-        ibm[j, :3, 3] = -rest_pos[j]
+        ibm[j, :3, 3] = -rest_pos_s[j]
     ibm_flat = np.stack([m.flatten(order="F") for m in ibm])
     ibm_acc = g.add(ibm_flat, 5126, "MAT4")
 
@@ -367,6 +397,8 @@ def write_gltf(fit, names: list[str], parents: list[int], out_path: str | Path,
             elif bs.shape[0] > T:
                 bs = bs[:T]
             fpos, ftris, fdeltas, target_names = _face_mesh(bs_names)
+            fpos = fpos * scale
+            fdeltas = fdeltas * scale
             fpos_acc = g.add(fpos, 5126, "VEC3", target=34962, minmax=True)
             ftri_acc = g.add(ftris.reshape(-1), 5123, "SCALAR", target=34963)
             targets = []
@@ -587,13 +619,26 @@ def verify_glb(path: str | Path, bvh_path: str | Path | None = None,
         rot_bvh = world_rotations_from_parsed(d)
         ncmp = min(T, pos_bvh.shape[0])
         pos_gl = world_pos[:ncmp][:, idx, :]
-        err = np.linalg.norm(pos_gl - pos_bvh[:ncmp], axis=-1) * 1000.0
+        # Z-up exports carry the -90 deg X rotation on the root joint only
+        # (the BVH writer does the same); world positions/rotations of the .glb
+        # are the BVH's rotated by that constant, so compare after removing it
+        # (the root-local rotation is still compared as-is)
+        Rup = np.eye(3)
+        if ncmp and len(idx) and idx[0] < n_nodes:
+            Rg0 = world_rot[0, idx[0]]
+            Rb0 = rot_bvh[0, 0]
+            cand = Rb0.T @ Rg0
+            if np.allclose(cand.T @ cand, np.eye(3), atol=1e-4) and float(np.trace(cand)) < 2.9:
+                Rup = cand
+        pos_bvh_c = pos_bvh[:ncmp] @ Rup.T
+        err = np.linalg.norm(pos_gl - pos_bvh_c, axis=-1) * 1000.0
         Rg = world_rot[:ncmp][:, idx, :, :]
-        Rb = rot_bvh[:ncmp]
+        Rb = np.einsum("ij,t...jk->t...ik", Rup.T, rot_bvh[:ncmp])
         rel = np.swapaxes(Rb, -1, -2) @ Rg
         tr = np.clip((rel[..., 0, 0] + rel[..., 1, 1] + rel[..., 2, 2] - 1.0) / 2.0, -1, 1)
         rerr = np.degrees(np.arccos(tr))
         res["bvh_joints"] = len(names)
+        res["axis_fix_deg"] = round(float(np.degrees(np.arccos(np.clip((np.trace(Rup) - 1.0) / 2.0, -1.0, 1.0)))), 3)
         res["frames_compared"] = int(ncmp)
         res["position_error_mm"] = {"mean": round(float(err.mean()), 4),
                                     "p95": round(float(np.percentile(err, 95)), 4),

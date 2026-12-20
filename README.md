@@ -491,6 +491,43 @@ Blender is not installed in this environment, so the in-Blender run is
 **unchecked**; the script's name matching, file parsing and keyframing logic
 are covered with a fake `bpy` in `tests/test_hands_face.py`.
 
+## Export section: BVH + glTF + retarget map from the GUI (Step 9 Part C)
+
+The **Export & Compare** tab has an **Export** box: format checkboxes
+(BVH / glTF (.glb) / Retarget map), rest pose (T-pose default or frame 0),
+include fingers, root motion, units (m / cm), axis (Y-up / Z-up), output
+folder and base name, with the buttons **Export selected** and **Open output
+folder**.  Below it, "Files written and read-back check" lists the files
+written (path, size, frames) and the read-back result:
+
+- BVH read-back: an independent second parser + FK compares every frame with
+  the project's own parser (`independent FK diff 0.0 m`), plus the rest-state
+  check (arms horizontal, mirror).
+- glTF read-back: `verify_glb` recomputes FK from the `.glb` nodes + animation
+  channels and compares against the BVH (position max 0.0014 mm, rotation max
+  0.000 deg on the synthetic walk; 25 nodes, 48 channels, 0 morphs without
+  face).
+
+The same options live in the Settings panel (root motion, units, axis, base
+name, folder are kept in sync).  The Batch tab has "Also export glTF (.glb)" (off by default: batch writes the
+BVH; tick it to export .glb + retarget map for the queue entries).
+CLI equivalent: `mocap run clip.mp4 --gltf` (or `output.gltf.enabled` in
+`mocap/config.yaml`); options are the `export:` block in the config and
+`output.bvh.rest_pose`.
+
+Measured on `samples/synthetic_walk.mp4` (180 frames, 24 body joints, no
+hands/face): `.bvh` 141.0 kB, `.glb` 143.5 kB, `.retarget.json` 4.6 kB;
+BVH read-back independent FK diff 0.0 m; glTF vs BVH position max 0.0014 mm,
+rotation max 0.000 deg.  `Export selected` runs the pipeline in the worker
+process (same as **Run**), then writes the selected files and shows the
+read-back lines under the file list.  Known limits: Z-up rotation is applied
+to the root joint (all frames) and the root translation; the BVH offsets are
+left in the Y-up skeleton frame (the FK convention makes that correct);
+glTF Z-up is checked against our own BVH only, **not in Blender/Unity**;
+"Root motion off" zeroes the root translation; "Include fingers off" drops
+the 40 finger joints (24-joint skeleton; the two hand joints stay); units cm
+scales the BVH offsets/root and the glTF translations by 0.01.
+
 ## glTF (.glb) export, retarget maps, validation, stress test (Step 8)
 
 - **`.glb`** (`mocap/export/gltf.py`; `output.gltf.enabled: true` or
