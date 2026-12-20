@@ -71,17 +71,36 @@ tracking:
     rtmpose_model: models/rtmpose_m_hand.onnx
     rtmpose_model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip
     rtmpose_input_size: [256, 256]      # (width, height), rtmlib convention
-    min_confidence: 0.5        # per-hand score below this = not tracked
+    # Detection mode (A/B measured on dance_street + dance_urban, see
+    # docs/DECISIONS.md Step 7): per_hand_video = one VIDEO landmarker per
+    # hand (A/B winner, lowest flicker + highest detection); per_hand_image =
+    # one stateless IMAGE landmarker per hand (lower detection); baseline = the
+    # old single shared VIDEO landmarker; rtmpose_models = the RTMPose model.
+    mode: per_hand_video        # per_hand_image | per_hand_video | baseline (A/B winner, see DECISIONS)
+    min_confidence: 0.25       # detection/presence/tracking threshold of the landmarker
+    min_confidence_validated: 0.25  # a detection that fails the shape check is only kept (flagged)
+                                    # above this score; below it, it is rejected and retried
     min_wrist_confidence: 0.3  # body wrist confidence needed to place a crop
     crop_scale: 2.5            # crop side = crop_scale x estimated hand length (full-res px)
     hand_size_forearm_ratio: 0.75   # hand length / forearm length (anatomy ~0.7-0.8)
     hand_size_body_ratio: 0.11      # fallback when the forearm is unreliable: hand length / body height
-    redetect_scale: 1.6        # on loss, retry once with a crop this much larger
+    rotate_upright: false      # rotate the crop so the hand points up (measured worse than axis-aligned)
+    orientations: [0, 90, 180, 270]   # crop rotations (degrees, relative to upright if enabled) tried in order
+    max_orientation_retries: 0       # extra orientations tried when the first one misses or fails the shape check
+                                     # (0 = off: measured higher flicker and slower, no net detection gain)
+    predict_center: false      # place the crop centre from the previous frame's hand landmarks (measured worse)
+    redetect_scale: 1.6        # baseline mode only: retry crop side multiplier
     min_separation_frac: 0.35  # two crops whose detected wrists are closer than this x hand size
                                # found the same hand: only the better one is kept
-    hold_frames: 8             # hold the last good pose for gaps up to this many frames
-    blend_frames: 4            # slerp from the held pose to the new one after a gap
-    fade_frames: 6             # fade to the relaxed pose when tracking is lost for longer
+    # shape plausibility check of every detection (replaces the high score gate)
+    plausibility:
+      size_ratio: [0.4, 2.0]        # detected hand length (wrist->middle tip chain) / estimated hand size
+      max_bone_ratio: 2.5           # finger bone length / palm length above this is garbage
+      max_self_intersections: 0     # fingertip X-crossings of non-adjacent fingers allowed
+      min_palm_side: 0.2            # |palm normal . view axis| in 3D below this = palm folded edge-on
+    predict_frames: 8          # gaps up to this many frames are interpolated (PREDICTED, offline)
+    blend_frames: 4            # ease a returning hand in over this many frames (no pop)
+    fade_frames: 6             # fade to the relaxed pose after the predicted gap
     relaxed_flex_deg: 15       # finger flexion of the relaxed pose used when not tracked
     # anatomical limits (degrees); flexion is positive towards the palm
     limits:
@@ -95,12 +114,12 @@ tracking:
       thumb_ip_flex: [-15, 80]
     # finger rotations are filtered in quaternion space (never Euler)
     smooth:
-      window: 5
+      window: 7
       polyorder: 2
-      max_step_deg: 45          # hard cap on the per-frame step of a finger joint
+      max_step_deg: 30          # hard cap on the per-frame step of a finger joint (degrees)
     warn_hand_forearm_ratio: [0.5, 1.0]   # measured hand length / forearm length outside this warns
   face:
-    enabled: false             # GUI: "Head and face (experimental)"
+    enabled: false             # GUI: "Head and face" (off by default, optional model)
     model: models/face_landmarker.task
     model_url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
     min_confidence: 0.5        # face score below this = not tracked

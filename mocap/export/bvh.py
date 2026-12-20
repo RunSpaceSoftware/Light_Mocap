@@ -167,6 +167,23 @@ def fk_from_parsed(d: dict) -> np.ndarray:
     return out
 
 
+def world_rotations_from_parsed(d: dict) -> np.ndarray:
+    """World rotation matrices of every joint, (T, J, 3, 3), same convention
+    as fk_from_parsed: rot[j] = rot[parent] @ local[j]."""
+    from ..skeleton.rotations import euler_to_matrix
+
+    eu = d["euler"]
+    local = euler_to_matrix(eu, d["rot_order"])
+    parents = np.asarray(d["parents"], dtype=int)
+    n = len(parents)
+    T = eu.shape[0]
+    out = np.zeros((T, n, 3, 3))
+    for j in range(n):
+        par = parents[j]
+        out[:, j] = local[:, j] if par < 0 else np.matmul(out[:, par], local[:, j])
+    return out
+
+
 def rotation_steps_per_joint(d: dict) -> np.ndarray:
     """Geodesic rotation step (degrees) between consecutive frames of every
     LOCAL joint rotation; shape (T, J), first frame 0."""

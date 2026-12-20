@@ -184,6 +184,12 @@ def postprocess_face(raw: list[dict | None], n_frames: int, cfg: dict, fps: floa
     max_yaw = float(fcfg.get("max_yaw_deg", 60.0))
     max_pitch = float(fcfg.get("max_pitch_deg", 40.0))
     world_axes = tuple(int(a) for a in cfg.get("skeleton", {}).get("world_axes", (0, -1, -2)))
+    out_size = cfg.get("_out_size") or (0, 0)
+    full_size = cfg.get("_full_size") or (0, 0)
+    if out_size[0] and full_size[0]:
+        sx, sy = out_size[0] / max(full_size[0], 1), out_size[1] / max(full_size[1], 1)
+    else:
+        sx = sy = 1.0
     names = list(BLENDSHAPE_NAMES)
     nb = len(names)
     rotation = np.tile(np.eye(3), (n_frames, 1, 1))
@@ -196,6 +202,7 @@ def postprocess_face(raw: list[dict | None], n_frames: int, cfg: dict, fps: floa
     detected = np.zeros(n_frames, dtype=bool)
     valid = np.zeros(n_frames, dtype=bool)
     turned = np.zeros(n_frames, dtype=bool)
+    pts2d = np.zeros((n_frames, 478, 2), dtype=np.float64)
     last_R = None
     last_bs = None
     last_ypr = (0.0, 0.0, 0.0)
@@ -205,6 +212,10 @@ def postprocess_face(raw: list[dict | None], n_frames: int, cfg: dict, fps: floa
     detected_frames = turned_away_frames = hidden_frames = 0
     for t in range(n_frames):
         rec = raw[t] if t < len(raw) else None
+        if rec is not None and rec.get("pts_full") is not None:
+            p = np.asarray(rec["pts_full"], dtype=np.float64)
+            if p.shape == (478, 2):
+                pts2d[t] = p * np.array([sx, sy])
         if rec is not None and rec.get("matrix") is not None:
             detected_frames += 1
             detected[t] = True
@@ -314,7 +325,7 @@ def postprocess_face(raw: list[dict | None], n_frames: int, cfg: dict, fps: floa
         "rotation": rotation_s, "weight": weight, "state": state,
         "yaw": yaw, "pitch": pitch, "roll": roll, "blendshapes": bs,
         "blendshape_names": names, "detected": detected, "valid": valid,
-        "turned": turned, "report": report,
+        "turned": turned, "pts2d": pts2d, "report": report,
     }
 
 

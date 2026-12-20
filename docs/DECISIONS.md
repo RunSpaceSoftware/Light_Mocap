@@ -2,6 +2,212 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 7 — Hands: detection + robustness, face visibility (Gate: 2 real clips, **provisional**)
+
+Two real clips again (`dance_street` 457 @30, `dance_urban` 337 @30, 1080x1920
+source, 540x960 output), no ground truth: all numbers are **detection rate**
+and **fit fidelity**, not accuracy.  A/B harnesses: `tmp/ab2_hands.py`,
+`tmp/ab3_hands.py` (`tmp/ab/ab_log.txt`, `ab2_log.txt`, `ab3_log.txt`,
+`ab3_raw.json`, `ab2_raw.json`); gate harness: `tmp/gate_hands_face.py` ->
+`tmp/gate/gate_summary.json` + preview sheets.
+
+### 1. Step 1 — detection A/B (same frames/crops, both clips)
+
+Flicker = mean frame-to-frame direction change of the 20 finger bones on
+consecutive **really detected** frames (degrees; lower = steadier).  Variant
+letters follow the user's list; later rounds added ablations (`c25v` etc.):
+
+| variant | street L det% / flicker° | street R | urban L | urban R | calls / wall s (street, urban) |
+|---|---|---|---|---|---|
+| a baseline: one shared VIDEO lm, 0.5 | 70.6 / 12.1 | 25.5 / 21.1 | 79.7 / 10.8 | 75.8 / 15.8 | 762/5.6, 562/3.7 |
+| b one stateless IMAGE lm per hand | 63.8 / 10.2 | 30.7 / 26.0 | 94.3 / 7.6 | 94.0 / 9.9 | 762/7.0, 562/6.0 |
+| c one VIDEO lm per hand, 0.5 | 78.2 / 11.7 | 47.0 / 19.0 | 95.0 / 7.0 | 98.9 / 11.4 | 762/4.9, 562/3.0 |
+| d upright crop + retry 0/90/180/270, 0.5 | 63.5 / 33.5 | 32.0 / 43.8 | 81.8 / 24.9 | 86.8 / 29.2 | 2348/17.8, 1153/8.8 |
+| e d + thresholds 0.25 + own validation | 69.0 / 36.4 | 39.9 / 44.1 | 86.5 / 28.0 | 88.6 / 30.6 | 2217/18.4, 1075/7.8 |
+| f e + crop centre from previous hand | 61.4 / 43.2 | 31.8 / 50.8 | 81.1 / 29.2 | 85.8 / 46.0 | 2252/17.2, 1321/9.9 |
+| g RTMPose-m hand5 (always returns) | 100 / 33.5 | 100 / 50.8 | 100 / 20.5 | 100 / 20.3 | 762/11.2, 562/8.5 |
+| c25 = c with threshold 0.25 (**chosen**) | 82.7 / 12.0 | 53.5 / 20.6 | 95.4 / 7.0 | 98.9 / 11.5 | 762/4.8, 562/3.1 |
+| c25v = c25 + rejecting implausible shapes | 71.4 / 11.5 | 32.3 / 20.9 | 76.5 / 5.8 | 73.7 / 9.8 | 762/4.9, 562/3.1 |
+
+Why the chosen one: `c25` has the best real-detection rate on both clips
+and the lowest flicker among the high-detection variants.  Upright rotation
+with 0/90/180/270 retries (d/e) is 2-3x slower (more calls), drops detection
+and raises flicker on both clips; predicted-centre crops (f) are the worst on
+flicker; IMAGE mode (b) has lower detection than per-hand VIDEO (it is kept as
+`tracking.hands.mode: per_hand_image`); RTMPose-hand gives 100% "detection"
+only because it never rejects, with much higher flicker and ~2x time per crop
+(kept as `backend: rtmpose`); rejecting implausible shapes (c25v) loses real
+detections (urban 95→77%), so the plausibility check **flags** at score >=
+`min_confidence_validated` and only rejects below it.
+
+Chosen settings (`mocap/config.yaml`): `mode: per_hand_video`,
+`min_confidence: 0.25`, `min_confidence_validated: 0.25`,
+`rotate_upright: false`, `max_orientation_retries: 0`,
+`predict_center: false`, `max_retries` off (`redetect_scale` only used by the
+`baseline` mode), `crop_scale: 2.5`, `plausibility` (`size_ratio [0.4, 2.0]`,
+`max_bone_ratio 2.5`, `max_self_intersections 0`, `min_palm_side 0.2`),
+`predict_frames: 8`, `blend_frames: 4`, `fade_frames: 6`,
+`relaxed_flex_deg: 15`, `smooth: {window: 7, polyorder: 2, max_step_deg: 30}`.
+There is no `hold_frames` for hands any more (the old frozen hold state was
+replaced by offline prediction).
+
+### 2. Step 1/2 result on the gate run (chosen config, pipeline output)
+
+Detection (gate run, duplicate-hand suppression on):
+`dance_street`: L **81.8%** / R **49.2%**; `dance_urban`: L **95.3%** / R
+**99.1%** (baseline before this step: 72.2/45.7 and 96.1/97.6 at 0.5).
+
+Per-hand states (state of each output frame; sum = 457 / 337):
+
+| clip | hand | tracked | predicted | blend_in | faded | relaxed | real tracked share | non-real share |
+|---|---|---|---|---|---|---|---|---|
+| street | L | 356 | 64 | 18 | 12 | 7 | 77.9% | 22.1% |
+| street | R | 187 | 173 | 38 | 42 | 17 | 40.9% | 59.1% |
+| urban | L | 319 | 15 | 2 | 1 | 0 | 94.7% | 5.3% |
+| urban | R | 331 | 3 | 3 | 0 | 0 | 98.2% | 2.4% |
+
+Targets and honest verdict:
+- >= 85% real detection per hand on `dance_urban`-like footage: **met**
+  (95.3% / 99.1%).
+- >= 70% real detection per hand on `dance_street`: L **met** (81.8%), R
+  **not met** (49.2%).  The right hand is small (hand size ~164 px, forearm
+  2.5x crop), often tilted towards the chest/face, blurred and low-contrast
+  against the clothing/background; the hand detector misses it and no tested
+  orientation/crop variant recovered it without hurting flicker.
+- held + faded + relaxed < 15% of frames: there is no "held" state any more;
+  counting all non-real frames (predicted + blend_in + faded + relaxed):
+  `dance_urban` **met** (L 5.3%, R 2.4%); `dance_street` L **not met** (22.1%;
+  predicted 14.0%, blend 3.9%, faded 2.6%, relaxed 1.5%), R **not met**
+  (59.1%; predicted 37.9%, blend 8.3%, faded 9.2%, relaxed 3.7%).  If only
+  faded+relaxed are counted: street L 4.2%, R 12.9% (both < 15%), urban
+  0.3% / 0%.  Predicted frames interpolate the hand from neighbouring real
+  detections, so they are not real detections either — reported as non-real.
+
+Plausibility check firing (on every detection; gate run): `dance_street` 147
+flagged / 0 rejected of 890 crop calls (16.5% of calls; 24.5% of the 599
+detections); `dance_urban` 153 flagged / 0 rejected of 674 calls (22.7% of
+calls; 23.4% of the 655 detections).  Flags mean the landmarks fail at least
+one shape check (finite, chain size 0.4-2.0 x hand size, collapsed palm, MCP
+ordering, finger-tip X-crossing of non-adjacent fingers, bone length
+0.02-2.5 x palm, 3D edge-on palm `|n.z| < 0.2`); the landmark is still used
+when its score is >= `min_confidence_validated` (0.25), so the flags did not
+silence real hands.  Handedness label mismatches (recorded, ignored): street
+20 L / 16 R, urban 1 L / 7 R; duplicate-hand drops 2 / 0.
+
+Fit fidelity and smoothing: finger fit error to the tracked landmarks
+4.0 / 4.0 cm (`dance_street`), 3.2 / 3.6 cm (`dance_urban`) — fidelity, not
+accuracy.  3D landmark jitter (2nd difference, tracked frames) 15.1 / 14.4 mm
+median (street), 10.7 / 15.6 mm (urban); 2D jitter 0.04-0.08 x hand size
+median.  After the return-blend fix (cap re-applied after the SLERP blend):
+max local rotation step of any finger joint / `hand_l` / `hand_r` is **30.0
+deg** (the configured cap) on both clips; the largest steps left are body
+joints `r_wrist` 43.1 deg, `l_wrist` 35.5 (street) and `r_wrist` 35.1 (urban),
+which come from the body pose fit and were already there.  Blender-imported
+BVH FK round-trip 0.00015 cm mean (unchanged, exact to the fit).
+
+Worst-frame previews (6 worst + 6 spread per clip, video crop with 2D
+landmarks next to the fitted 3D hand from the BVH):
+`tmp/gate/dance_street_hands_worst.png`, `dance_street_hands_spread.png`,
+`dance_urban_hands_worst.png`, `dance_urban_hands_spread.png`; per-frame
+score/state plots `*_hands_confidence.png`.  They show the remaining failures:
+predicted hands during fast turns crossing their neighbours, and open-hand
+predictions on fists (finger curl not captured when the fist gives garbage
+landmarks).  These are the visible reason for the street-R miss.
+
+### 3. Step 3/4 — face visibility and GUI (screenshots in `tmp/gate/`)
+
+- Face overlay: simplified outline (face oval, brows, eyes, lips, nose) from
+  the 478 landmarks stored in `.kp2d.npz`; hidden for relaxed/turned-away/faded
+  frames.  Sheets: `dance_street_face_overlay.png`, `dance_urban_face_overlay.png`
+  (8 frames each, head crops, face state label + blendshape values).
+- Live blendshape panel (16 bars: jawOpen, mouthSmile L/R, eyeBlink L/R, brow
+  InnerUp/Down, eyeWide, mouthFrown, mouthPucker/Funnel, jawLeft/Right) under
+  the timeline, follows `seek()`/playback: `dance_street_face_panel.png`,
+  `dance_urban_face_panel.png`.
+- Hand state strip under the timeline (tracked green, blend_in violet,
+  predicted orange, faded red, relaxed grey; white cursor per hand):
+  `dance_street_hand_state_strip.png`, `dance_urban_hand_state_strip.png`.
+- 3D head preview: `SkeletonView._paint_head` draws three great circles + nose
+  + eyes at the `head` joint using the head joint's world rotation
+  (`world_rotations_from_parsed` in `mocap/export/bvh.py`), so head yaw/pitch/
+  roll follow the face-derived BVH rotation; no image difference is claimed
+  beyond "the gizmo rotates with the head".
+- Video overlay hand styling: solid = real tracked / blend_in in the side
+  colour; lighter dashed = predicted; dim dashed = faded; grey dashed =
+  relaxed (`hand_state_style` in `mocap/gui/preview.py`), covered by tests.
+- Missing models: `real_clips.tracking_model_status()` / header line
+  "Hands: ON/OFF (model found/MODEL MISSING) | Face: ..."; the startup check
+  adds warnings to the Log + `warn_list` and sets the Quality rows to
+  "model missing - run: python scripts/download_models.py --only hands|face";
+  `run_current()` refuses to start a run whose enabled hands/face model is
+  missing and shows the download command.  `HandTracker`/`FaceTracker` also
+  raise `MissingModelError` with that command (worker safety net).
+- Face export: `.face.json` / `.face.csv` unchanged (52 ARKit names, fps,
+  n_frames, states, yaw/pitch).  `scripts/blender_apply_face.py` loads
+  `.face.json` and keyframes matching shape keys on a chosen mesh (exact or
+  Blender `.L`/`.R`, `_L`/`_R`, case-insensitive; creates missing keys by
+  default, `--no-create-missing` only drives existing; LINEAR keys; fps
+  rescale option).  README has exact Blender steps.  glTF morph-target export
+  is still not implemented (planned for the glTF milestone).
+- GUI settings checkbox renamed "Head and face (experimental)" -> "Head and
+  face"; both stages default off, header shows the state.
+
+### 4. Timing and RAM (single run per mode, i5-12400, 4 threads, MediaPipe body)
+
+| clip | mode | wall s | peak MB | pose s | hands s | face s | joints | fit cm | stretch | max rot step° |
+|---|---|---|---|---|---|---|---|---|---|---|
+| dance_street (457 f) | body only | 7.74 | 320 | 5.74 | - | - | 24 | 2.46 | 0.998 | 18.9 |
+| | + hands | 12.41 | 575 | 5.38 | 5.87 | - | 64 | 3.12 | 0.961 | 43.1 |
+| | + hands + face | 14.80 | 611 | 5.11 | 5.49 | 2.74 | 64 | 3.14 | 0.961 | 43.1 |
+| dance_urban (337 f) | body only | 4.11 | 451 | 3.70 | - | - | 24 | 2.28 | 0.990 | 11.2 |
+| | + hands | 9.02 | 589 | 4.05 | 3.86 | - | 64 | 2.68 | 0.979 | 35.1 |
+| | + hands + face | 11.71 | 624 | 3.89 | 3.71 | 2.08 | 64 | 2.69 | 0.979 | 35.1 |
+
+(One run each; wall includes export + model load; the earlier 11-14 s run had
+a slower pose stage — machine variance ~10-20%.)  Hands add ~1.6-2.2x wall
+time (5.9 ms per crop street, 3.9 ms urban), face +2-2.7 s, peak RAM +170-255
+MB, largest stage well under 1.5 GB, peak under 4 GB.  Model load 0.1-0.3 s.
+GUI startup overhead unchanged (only extra widgets; no new model loaded in the
+GUI process).
+
+### 5. Errors / limits found (honest)
+1. `dance_street` right hand stays below target (49.2% detection, 59.1%
+   non-real frames).  The hand is small and often near the chest/face; every
+   tested variant that improved R detection (upright rotation/retries,
+   predicted centre) raised flicker a lot and slowed the run 2-3x.
+2. Plausibility flags 16-23% of calls but rejects 0 at the 0.25 gate: the
+   checks are strict enough that many *real* hands fail them (curled fingers,
+   foreshortening).  Rejecting on flags cut detection by 18-23 points
+   (`c25v`), so flags are informational and the score threshold decides.
+   A better shape model (3D finger angles vs camera, not only 2D crossings)
+   is the next step if R must improve.
+3. Fists still produce open-hand predictions/landmarks: the landmarks are
+   self-consistent enough to pass, and no fist classifier exists.
+4. Face blendshape values are drawn and exported but not validated against
+   any reference actor; the 3D head gizmo shows rotation only (no jaw/eye
+   motion), and head twist hits the 45 deg cap on both clips (Step 6 error 3).
+5. Blender is not installed here: `scripts/blender_apply_face.py` was tested
+   with a fake `bpy` (name matching, file parsing, keyframing); the real
+   Blender run is **unchecked**.
+6. GUI overlay/panel/strip/3D head were rendered offscreen (tests + gate
+   sheets), not on a physical display.
+
+### 6. Tests
+`tests/test_hands_face.py` extended (18 tests): state machine, prediction,
+plausibility, return-blend step cap, face overlay, FacePanel/HandStateStrip
+paint, 3D head gizmo, model status/missing-model refusal, sidecar round-trip,
+Blender script helpers + keyframing with fake `bpy`.  Full suite: 179 passed
+(`python -m pytest -q`, offscreen Qt).
+
+### 7. Unverified / needed
+- Real-detection target for `dance_street` R and non-real < 15% for
+  `dance_street` are NOT met; needs a 3rd+ real clip (or better hand footage)
+  and a shape-model pass that separates fists/curls from garbage without
+  discarding real hands.
+- Blendshape validation against a reference (or a marked expression clip).
+- Blender run of the face script on a real mesh.
+- Physical-display check of the overlay/panel.
+
 ## Step 6 — Hands, fingers, head/face (Gate: 2 real clips, **provisional**)
 
 Two real clips (`samples/real/dance_street.mp4` 381 src -> 457 frames @30,

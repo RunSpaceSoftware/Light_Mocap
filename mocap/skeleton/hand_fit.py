@@ -30,13 +30,47 @@ from .hand_model import (
 )
 from .rotations import continuous_euler, euler_to_matrix, matrix_to_euler
 from .smoothing import (
-    matrix_from_quat, quat_from_matrix, savgol_quat,
+    matrix_from_quat, quat_from_matrix, savgol_quat, slerp,
 )
 from ..tracking.hands import (
-    STATE_BLEND, STATE_FADED, STATE_HELD, STATE_TRACKED,
+    STATE_BLEND, STATE_FADED, STATE_PREDICTED, STATE_TRACKED,
 )
 
-STATE_ACTIVE = (STATE_TRACKED, STATE_HELD, STATE_BLEND)
+STATE_ACTIVE = (STATE_TRACKED, STATE_PREDICTED, STATE_BLEND)
+
+
+def _runs(mask: np.ndarray) -> list[np.ndarray]:
+    """Indices of contiguous True runs in a boolean mask."""
+    idx = np.nonzero(mask)[0]
+    if not len(idx):
+        return []
+    splits = np.nonzero(np.diff(idx) > 1)[0] + 1
+    return [r for r in np.split(idx, splits)]
+
+
+def _blend_returns(n_sm: np.ndarray, state: np.ndarray, hcfg: dict) -> np.ndarray:
+    """Ease the hand in after a gap so a returning hand never pops: the
+    first `blend_frames` frames after a non-active frame blend by SLERP from
+    the relaxed hand pose (rotation identity relative to the rest hand) to
+    the tracked pose."""
+    blend = max(int(hcfg.get("blend_frames", 4)), 1)
+    out = n_sm.copy()
+    T = len(state)
+    active = np.isin(state, STATE_ACTIVE)
+    q_rest = quat_from_matrix(np.broadcast_to(np.eye(3), (21, 3, 3)))
+    for t in range(T):
+        if not active[t]:
+            continue
+        k = 0
+        while k < blend and t - k - 1 >= 0 and not active[t - k - 1] and state[t - k - 1] != STATE_FADED:
+            k += 1
+        if k == 0:
+            continue
+        a = min(1.0, float(k + 1) / float(blend + 1))
+        q_t = quat_from_matrix(out[t])
+        q_b = slerp(q_rest, q_t, a)
+        out[t] = matrix_from_quat(q_b)
+    return out
 
 
 def extended_skeleton(base_skel_cfg: dict) -> SkeletonDef:
@@ -233,13 +267,10 @@ def _smooth_angle(a: np.ndarray, window: int, polyorder: int) -> np.ndarray:
 
 def _rest_state_weights(state: np.ndarray, hcfg: dict) -> np.ndarray:
     w = np.zeros(len(state))
-    fade = max(int(hcfg.get("fade_frames", 6)), 1)
-    hold = int(hcfg.get("hold_frames", 8))
     for t, st in enumerate(state):
         if st in STATE_ACTIVE:
             w[t] = 1.0
         elif st == STATE_FADED:
-            # fade weight linearly: approximate from the position in the fade
             w[t] = 0.5
     return w
 
@@ -387,15 +418,29 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
                 parent_W[name] = parent_Wj @ Lc
                 parent_ref[name] = wr[t][lm]
                 n_local[t, 1 + k] = Lc
-        # quaternion-space filter + step cap on the 21 local rotations
+        # quaternion-space bidirectional filter + step cap on the 21 local
+        # rotations: runs only inside contiguous "active" stretches (a hand
+        # that leaves and returns is not pulled back towards its left-hand
+        # pose), and the per-frame step is capped so there is no pop on return
         scfg = hcfg.get("smooth", {}) or {}
         win = int(scfg.get("window", 5))
         poly = int(scfg.get("polyorder", 2))
-        max_step = float(scfg.get("max_step_deg", 45.0))
+        max_step = float(scfg.get("max_step_deg", 30.0))
+        import numpy as _np
         q = quat_from_matrix(n_local)
-        if win >= 3:
-            q = savgol_quat(q, window=win, polyorder=poly)
+        active = _np.isin(state, STATE_ACTIVE) | (state == STATE_FADED)
+        for side_mask in _runs(active):
+            sl = slice(int(side_mask[0]), int(side_mask[-1]) + 1)
+            seg = q[sl]
+            if win >= 3 and len(seg) >= 3:
+                seg = savgol_quat(seg, window=win, polyorder=poly)
+            q[sl] = seg
         n_sm = matrix_from_quat(q)
+        n_sm = _limit_local_steps(n_sm, max_deg=max_step)
+        # blend the hand back in after a gap: the first frames of a returning
+        # stretch start from the relaxed/predicted pose and ease in; then
+        # re-apply the step cap so the blend itself can never pop
+        n_sm = _blend_returns(n_sm, state, hcfg)
         n_sm = _limit_local_steps(n_sm, max_deg=max_step)
         for k, name in enumerate(hand_names):
             local[:, ext_idx[name]] = n_sm[:, k]

@@ -139,6 +139,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         raw_hands: list = []
         raw_face: list = []
         full_size = None
+        out_size = (int(info.out_width), int(info.out_height))
         had_3d = None
         frames = video_reader.stream_video(
             video, max_side=max_side, queue_size=cfg["video"].get("queue_size", 8),
@@ -436,6 +437,9 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                 "calls": int(trk.calls),
                 "ms_per_crop": float(1000.0 * trk.time_s / max(trk.calls, 1)),
                 "duplicate_dropped": int(trk.duplicate_dropped),
+                "plausibility_rejected": int(trk.rejected),
+                "plausibility_flagged": int(trk.flagged),
+                "redetects": int(trk.redetects),
                 "full_res": [int(fs[0]), int(fs[1])],
             })
         # hand length / forearm length sanity warning (both from 3D tracks)
@@ -470,7 +474,11 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     if face_on:
         from .tracking.face import postprocess_face
 
-        face_tracks = postprocess_face(raw_face, n_frames, cfg, fps)
+        fs = full_size or (info.width, info.height)
+        cfg_f = dict(cfg)
+        cfg_f["_out_size"] = (int(info.out_width), int(info.out_height))
+        cfg_f["_full_size"] = (int(fs[0]), int(fs[1]))
+        face_tracks = postprocess_face(raw_face, n_frames, cfg_f, fps)
         face_report = dict(face_tracks["report"])
         trkf = trackers.get("face")
         if trkf is not None:

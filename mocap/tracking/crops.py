@@ -108,7 +108,9 @@ def hand_crop_spec(kp2d: np.ndarray, conf: np.ndarray, side: str, cfg: dict) -> 
     center = wrist + 0.35 * hand_size * direction
     crop_side = float(cfg.get("crop_scale", 2.5)) * hand_size
     return {"cx": float(center[0]), "cy": float(center[1]), "hand_size": float(hand_size),
-            "crop_side": float(crop_side), "source": source}
+            "crop_side": float(crop_side), "source": source,
+            "wrist": [float(wrist[0]), float(wrist[1])],
+            "dir": [float(direction[0]), float(direction[1])]}
 
 
 def head_crop_spec(kp2d: np.ndarray, conf: np.ndarray, cfg: dict, min_conf: float = 0.3) -> dict | None:

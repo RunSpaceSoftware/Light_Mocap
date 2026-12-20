@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from ..errors import MocapError
-from ..export.bvh import fk_from_parsed, parse_bvh, rotation_steps_deg
+from ..export.bvh import fk_from_parsed, parse_bvh, rotation_steps_deg, world_rotations_from_parsed
 from ..io.video_reader import FrameReader
 from .frames import FrameStream, KeypointOverlay
 
@@ -47,12 +47,54 @@ HAND_BONES = [
 ]
 # BGR colours (match the 3D view's L/R colours: left cyan, right orange)
 HAND_COLORS = {"l": (200, 208, 56), "r": (64, 160, 240)}
-# states worth drawing: tracked / held / blend-in (skip relaxed + faded)
-HAND_DRAW_STATES = (1, 2, 3)
+# hand state codes (mocap.tracking.hands.STATE_*)
+HAND_STATE_TRACKED, HAND_STATE_PREDICTED, HAND_STATE_BLEND = 1, 2, 3
+HAND_STATE_FADED, HAND_STATE_RELAXED = 4, 0
+HAND_DRAW_STATES = (0, 1, 2, 3, 4)
+RELAXED_COLOR = (140, 140, 140)
+
+
+def hand_state_style(side: str, state: int) -> tuple[tuple[int, int, int], bool, int]:
+    """(BGR colour, dashed?, thickness) for a hand state: solid side colour
+    for real detections and blend-in, lighter dashed for predicted, dim
+    dashed for faded, grey dashed for relaxed."""
+    base = HAND_COLORS.get(side, (200, 200, 200))
+    if state in (HAND_STATE_TRACKED, HAND_STATE_BLEND):
+        return base, False, 1
+    if state == HAND_STATE_PREDICTED:
+        light = tuple(int(0.45 * c + 0.55 * 255) for c in base)
+        return light, True, 1
+    if state == HAND_STATE_FADED:
+        dim = tuple(int(0.45 * c) for c in base)
+        return dim, True, 1
+    return RELAXED_COLOR, True, 1
+
+
+def _dashed_line(img: np.ndarray, p1: tuple[int, int], p2: tuple[int, int],
+                 col: tuple[int, int, int], thickness: int = 1, dash: int = 5) -> None:
+    x1, y1 = p1
+    x2, y2 = p2
+    length = float(np.hypot(x2 - x1, y2 - y1))
+    if length < 1e-3:
+        return
+    n = max(1, int(length / max(dash * 2, 2)))
+    for k in range(n + 1):
+        a = k * 2 * dash / length
+        b = (k * 2 + 1) * dash / length
+        if a >= 1.0:
+            break
+        b = min(b, 1.0)
+        q1 = (int(round(x1 + (x2 - x1) * a)), int(round(y1 + (y2 - y1) * a)))
+        q2 = (int(round(x1 + (x2 - x1) * b)), int(round(y1 + (y2 - y1) * b)))
+        cv2.line(img, q1, q2, col, thickness, cv2.LINE_AA)
 
 
 def draw_hands_frame(img: np.ndarray, hands: dict | None, index: int) -> np.ndarray:
-    """Draw tracked 21-landmark hands (thin lines) on an image copy."""
+    """Draw the 21-landmark hands of frame `index` on an image copy.
+
+    Real detections and blend-in frames are solid in the side colour;
+    predicted frames are lighter dashed, faded frames dim dashed, relaxed
+    frames grey dashed (see hand_state_style)."""
     if not hands:
         return img
     out = img
@@ -65,33 +107,69 @@ def draw_hands_frame(img: np.ndarray, hands: dict | None, index: int) -> np.ndar
         if pts_all is None or index >= len(pts_all):
             continue
         st_all = data.get("state")
-        if st_all is not None and index < len(st_all) and int(st_all[index]) not in HAND_DRAW_STATES:
+        state = int(st_all[index]) if st_all is not None and index < len(st_all) else HAND_STATE_TRACKED
+        if state not in HAND_DRAW_STATES:
             continue
         c_all = data.get("conf")
         if c_all is not None and index < len(c_all):
             c = c_all[index]
-            if np.isfinite(c) and c < 0.3:
+            if state == HAND_STATE_TRACKED and np.isfinite(c) and c < 0.3:
                 continue
         pts = np.asarray(pts_all[index], dtype=float)
         if not np.isfinite(pts).all():
             continue
         if out is img:
             out = img.copy()
-        col = HAND_COLORS[side]
+        col, dashed, thick = hand_state_style(side, state)
+        if not (pts[:, 0].min() > -10000 and pts[:, 0].max() < 10000):
+            continue
         for i, j in HAND_BONES:
             if i >= len(pts) or j >= len(pts):
                 continue
             p1 = (int(np.clip(pts[i, 0], -10000, 10000)), int(np.clip(pts[i, 1], -10000, 10000)))
             p2 = (int(np.clip(pts[j, 0], -10000, 10000)), int(np.clip(pts[j, 1], -10000, 10000)))
-            cv2.line(out, p1, p2, col, 1, cv2.LINE_AA)
+            if dashed:
+                _dashed_line(out, p1, p2, col, thick)
+            else:
+                cv2.line(out, p1, p2, col, thick, cv2.LINE_AA)
         for i in range(len(pts)):
             if not np.isfinite(pts[i]).all():
                 continue
             p = (int(round(pts[i, 0])), int(round(pts[i, 1])))
             if not (-w * 2 <= p[0] <= w * 3 and -h * 2 <= p[1] <= h * 3):
                 continue
-            cv2.circle(out, p, 2, col, -1, cv2.LINE_AA)
+            cv2.circle(out, p, 3 if dashed else 2, col, -1 if not dashed else 1, cv2.LINE_AA)
     return out
+
+
+def face_from_npz(z) -> dict | None:
+    """Extract the face overlay arrays stored in a .kp2d.npz (if any)."""
+    if "face_pts" not in z.files:
+        return None
+    out = {"pts": np.asarray(z["face_pts"], dtype=float)}
+    if "face_blendshapes" in z.files:
+        out["blendshapes"] = np.asarray(z["face_blendshapes"], dtype=float)
+    if "face_names" in z.files:
+        out["names"] = [str(n) for n in z["face_names"].tolist()]
+    if "face_state" in z.files:
+        out["state"] = np.asarray(z["face_state"])
+    return out
+
+
+def draw_face_frame(img: np.ndarray, face: dict | None, index: int) -> np.ndarray:
+    """Draw the simplified face outline for frame `index` (if present)."""
+    if not face:
+        return img
+    pts_all = face.get("pts")
+    if pts_all is None or index >= len(pts_all):
+        return img
+    st = face.get("state")
+    if st is not None and index < len(st) and int(st[index]) in (0, 3, 4):
+        # relaxed / turned-away / faded: no reliable landmarks to draw
+        return img
+    from .face_panel import draw_face_outline
+
+    return draw_face_outline(img, np.asarray(pts_all[index], dtype=float))
 
 
 def hands_from_npz(z) -> dict | None:
@@ -113,13 +191,14 @@ def hands_from_npz(z) -> dict | None:
 
 def draw_keypoints(image_bgr: np.ndarray, kp2d: np.ndarray | None,
                    conf: np.ndarray | None, conf_gate: float = 0.3,
-                   hands: dict | None = None, frame_index: int = 0) -> np.ndarray:
+                   hands: dict | None = None, frame_index: int = 0,
+                   face: dict | None = None) -> np.ndarray:
     """Draw the 2D keypoints on a copy of the frame: good-confidence joints in
     green, low-confidence joints in red/orange.  Optional tracked hands
-    (thin lines, left cyan / right orange)."""
+    (thin lines, left cyan / right orange) and face outline."""
     img = image_bgr.copy()
     if kp2d is None:
-        return draw_hands_frame(img, hands, frame_index)
+        return draw_face_frame(draw_hands_frame(img, hands, frame_index), face, frame_index)
     kp = np.asarray(kp2d, dtype=float).reshape(-1, 2)
     c = np.asarray(conf, dtype=float).reshape(-1) if conf is not None else np.ones(len(kp))
     h, w = img.shape[:2]
@@ -139,7 +218,7 @@ def draw_keypoints(image_bgr: np.ndarray, kp2d: np.ndarray | None,
         cv2.circle(img, p, 4, col, -1, cv2.LINE_AA)
         if not good[i]:
             cv2.circle(img, p, 6, (40, 80, 230), 1, cv2.LINE_AA)
-    return draw_hands_frame(img, hands, frame_index)
+    return draw_face_frame(draw_hands_frame(img, hands, frame_index), face, frame_index)
 
 
 class PreviewData:
@@ -162,6 +241,8 @@ class PreviewData:
         self.fps = 30.0
         self.load_error: str | None = None
         self.fit_metrics = fit_metrics or {}
+        self.hands: dict | None = None
+        self.face: dict | None = None
         self._reader: FrameReader | None = None
         self._stream: FrameStream | None = None
         self.overlay = KeypointOverlay(None, None)
@@ -177,6 +258,12 @@ class PreviewData:
         self.parents = [int(x) for x in d["parents"]]
         self.frames = fk_from_parsed(d)
         self.root = np.asarray(d["root"], dtype=float)
+        self.head_rot = None
+        if "head" in self.names:
+            try:
+                self.head_rot = world_rotations_from_parsed(d)[:, self.names.index("head")]
+            except Exception:  # noqa: BLE001 - head gizmo is optional
+                self.head_rot = None
         self.n_frames = int(d["n_frames"])
         self.fps = 1.0 / d["frame_time"] if d["frame_time"] > 0 else 30.0
         self.step_deg = rotation_steps_deg(d)
@@ -201,6 +288,9 @@ class PreviewData:
         self.frames = np.stack([
             np.stack([np.interp(idx, np.arange(n_src), self.frames[:, j, k])
                       for k in range(3)], axis=-1) for j in range(self.frames.shape[1])], axis=1)
+        if self.head_rot is not None:
+            src_idx = np.clip(np.round(t_src).astype(int), 0, n_src - 1)
+            self.head_rot = self.head_rot[src_idx]
         self.n_frames = n_out
 
     # ---- video frames -----------------------------------------------------
@@ -225,11 +315,12 @@ class PreviewData:
         return self._reader
 
     def set_keypoints(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None,
-                      hands: dict | None = None) -> None:
+                      hands: dict | None = None, face: dict | None = None) -> None:
         self.keypoints2d = None if keypoints2d is None else np.asarray(keypoints2d, dtype=float)
         self.confidence = None if confidence is None else np.asarray(confidence, dtype=float)
         self.hands = hands
-        self.overlay = KeypointOverlay(self.keypoints2d, self.confidence, hands=hands)
+        self.face = face
+        self.overlay = KeypointOverlay(self.keypoints2d, self.confidence, hands=hands, face=face)
 
     def video_frame(self, t: int, with_keypoints: bool = True, t_out: int | None = None) -> np.ndarray | None:
         """Synchronous frame read (diagnostics, tests, one-off previews).

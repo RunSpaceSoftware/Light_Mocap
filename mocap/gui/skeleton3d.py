@@ -65,15 +65,23 @@ class SkeletonView(QWidget):
         self._title = ""
         self._height = 1.8
         self._extra_bones: list[tuple[int, int, str]] = []
+        self._head_rot: np.ndarray | None = None   # (T, 3, 3) world rotation of head
 
     # ---- data -------------------------------------------------------------
+    def set_head_rotations(self, head_rot: np.ndarray | None) -> None:
+        """Head world rotations (T, 3, 3) to draw the 3D head preview."""
+        self._head_rot = None if head_rot is None else np.asarray(head_rot, dtype=float)
+        self.update()
+
     def set_skeleton(self, names: list[str], positions: np.ndarray | None,
                      root_trail: np.ndarray | None = None,
-                     parents: list[int] | None = None) -> None:
+                     parents: list[int] | None = None,
+                     head_rot: np.ndarray | None = None) -> None:
         self._names = list(names)
         self._idx = {n: i for i, n in enumerate(self._names)}
         self._pos = None if positions is None else np.asarray(positions, dtype=float)
         self._root_trail = None if root_trail is None else np.asarray(root_trail, dtype=float)
+        self._head_rot = None if head_rot is None else np.asarray(head_rot, dtype=float)
         # extra (finger) joints: parent name -> joint name; parents array from
         # the BVH when given, otherwise the hand naming convention
         self._extra_bones = []
@@ -267,6 +275,7 @@ class SkeletonView(QWidget):
             col = HAND_COLORS.get(next((s for ia, ib, s in self._extra_bones if ib == j), ""), "#9aa4b2")
             p.setBrush(QColor(col))
             p.drawEllipse(QPointF(*screen[j]), 1.6, 1.6)
+        self._paint_head(p, q, screen)
         if getattr(self, "_compact", False):
             # compare pane: label + highlight frame border, like the old
             # compare tiles, drawn by the same painter (no image round-trip)
@@ -283,6 +292,47 @@ class SkeletonView(QWidget):
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(2, 2, max(w - 4, 1), max(h - 4, 1))
+
+    def _paint_head(self, p: QPainter, q: np.ndarray, screen: np.ndarray) -> None:
+        """Stylized 3D head preview at the head joint, driven by the BVH head
+        rotation (the world rotation of the `head` joint, which includes the
+        face-derived head/neck twist): three great circles + face direction
+        (nose) + eyes, so head yaw/pitch/roll visibly follow the video."""
+        if self._head_rot is None or "head" not in self._idx:
+            return
+        t = self._frame
+        if t < 0 or t >= len(self._head_rot):
+            return
+        R = self._head_rot[t]
+        c = q[self._idx["head"]]
+        r = 0.085 * max(self._height / 1.7, 0.5)
+        ang = np.linspace(0.0, 2.0 * np.pi, 25)
+        ca, sa = np.cos(ang), np.sin(ang)
+        circles = [
+            np.stack([ca * r, sa * r, np.zeros_like(ca)], axis=1),   # xy (frontal)
+            np.stack([ca * r, np.zeros_like(ca), sa * r], axis=1),   # xz (axial)
+            np.stack([np.zeros_like(ca), ca * r, sa * r], axis=1),   # yz (sagittal)
+        ]
+        pen = QPen(QColor("#e8d26a"), 1.6)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for pts in circles:
+            world = c + (R @ pts.T).T
+            sp, _ = self._project(world)
+            poly = QPolygonF([QPointF(float(x), float(y)) for x, y in sp])
+            p.drawPolyline(poly)
+        # nose / face forward (+Z local) and eyes
+        nose = c + R @ np.array([0.0, -0.05 * r, 1.25 * r])
+        sp_n, _ = self._project(np.stack([c, nose]))
+        p.setPen(QPen(QColor("#f0a040"), 2.4))
+        p.drawLine(QPointF(*sp_n[0]), QPointF(*sp_n[1]))
+        eyes = c + (R @ np.array([[-0.38 * r, 0.12 * r, 0.85 * r],
+                                  [0.38 * r, 0.12 * r, 0.85 * r]]).T).T
+        sp_e, _ = self._project(eyes)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#f0e6b0"))
+        for q2 in sp_e:
+            p.drawEllipse(QPointF(float(q2[0]), float(q2[1])), 2.0, 2.0)
 
     # ---- interaction ------------------------------------------------------
     def mousePressEvent(self, event):  # noqa: N802

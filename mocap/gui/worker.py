@@ -134,6 +134,14 @@ def _save_sidecar_overlay(res, out_bvh) -> None:
                 data[f"hand_{side}"] = np.asarray(tr[side]["pts2d"], dtype=np.float32)
                 data[f"hand_{side}_conf"] = np.asarray(tr[side]["score"], dtype=np.float32)
                 data[f"hand_{side}_state"] = np.asarray(tr[side]["state"], dtype=np.int8)
+        ft = getattr(res, "face_tracks", None)
+        if ft:
+            data["face_pts"] = np.asarray(ft.get("pts2d"), dtype=np.float32)
+            data["face_blendshapes"] = np.asarray(ft.get("blendshapes"), dtype=np.float32)
+            names = list(ft.get("blendshape_names") or [])
+            if names:
+                data["face_names"] = np.asarray(names, dtype="U32")
+            data["face_state"] = np.asarray(ft.get("state"), dtype=np.int8)
         np.savez_compressed(Path(out_bvh).with_suffix(".kp2d.npz"), **data)
     except OSError:
         pass

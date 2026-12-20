@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -40,8 +41,8 @@ from mocap.tracking.face import (
     FACE_STATE_TRACKED, FACE_STATE_TURNED_AWAY, postprocess_face, write_face_files,
 )
 from mocap.tracking.hands import (
-    STATE_BLEND, STATE_FADED, STATE_HELD, STATE_RELAXED, STATE_TRACKED,
-    HandTracker, postprocess_hand,
+    STATE_BLEND, STATE_FADED, STATE_PREDICTED, STATE_RELAXED, STATE_TRACKED,
+    HandTracker, hand_plausibility, postprocess_hand,
 )
 
 
@@ -181,99 +182,246 @@ def test_hand_and_head_crop_specs_full_res():
 
 
 # ---------------------------------------------------------------- hand assign
+def _plausible_hit(full_pts: np.ndarray, score: float = 0.9, label: str = "Left",
+                   world: np.ndarray | None = None) -> dict:
+    """A hand-shaped 21-landmark hit already in FULL-res pixel coordinates."""
+    return {"pts_full": full_pts, "world": world, "score": score, "label": label}
+
+
+def _hand_shape(cx: float, cy: float, s: float = 100.0) -> np.ndarray:
+    """A plausible open right-like hand: wrist at (cx, cy), fingers pointing
+    down (+y), thumb on the -x side, finger lengths ~0.6-0.8 s."""
+    p = np.zeros((21, 2))
+    p[0] = [cx, cy]
+    p[1] = [cx - 0.35 * s, cy + 0.15 * s]
+    p[2] = [cx - 0.55 * s, cy + 0.35 * s]
+    p[3] = [cx - 0.65 * s, cy + 0.55 * s]
+    p[4] = [cx - 0.70 * s, cy + 0.70 * s]
+    base = {5: (-0.35, 0.85), 9: (-0.10, 0.95), 13: (0.12, 0.92), 17: (0.32, 0.82)}
+    for k, (mcp, tip) in enumerate(((5, 8), (9, 12), (13, 16), (17, 20))):
+        bx, by = base[mcp]
+        p[mcp] = [cx + bx * s, cy + by * s]
+        p[mcp + 1] = [cx + bx * s, cy + (by + 0.28) * s]
+        p[mcp + 2] = [cx + bx * s, cy + (by + 0.50) * s]
+        p[mcp + 3] = [cx + bx * s, cy + (by + 0.70) * s]
+    return p
+
+
+def _mirror(p: np.ndarray) -> np.ndarray:
+    q = p.copy()
+    q[:, 0] = 2 * q[0, 0] - q[:, 0]
+    # swapping index/pinky MCPs keeps the same chirality as the original
+    for a, b in ((5, 17), (6, 18), (7, 19), (8, 20)):
+        q[[a, b]] = q[[b, a]]
+    return q
+
+
 class _StubHands(HandTracker):
+    """HandTracker with the landmarker replaced by a scripted list of hits.
+
+    Each scripted hit is either None (miss), a (crop, hand_size) callable
+    returning a plausible/invalid hit, or a full-res array."""
+
     def __init__(self, cfg, hits):
         self.cfg = (cfg.get("tracking") or {}).get("hands") or {}
         self.min_conf = float(self.cfg.get("min_confidence", 0.5))
+        self.min_validated = float(self.cfg.get("min_confidence_validated", 0.5))
         self.time_s = 0.0
         self.calls = 0
         self.frames = 0
         self.duplicate_dropped = 0
+        self.rejected = 0
+        self.flagged = 0
+        self.redetects = 0
+        self.orient = [float(a) for a in (self.cfg.get("orientations") or [0, 90, 180, 270])]
+        self.rotate_upright = bool(self.cfg.get("rotate_upright", False))
+        self.use_predict = bool(self.cfg.get("predict_center", False))
+        self.max_retry_extra = int(self.cfg.get("max_orientation_retries", 3))
+        self.redetect_scale = float(self.cfg.get("redetect_scale", 1.6))
+        self._last_ts = [0, 0, 0]
+        self._prev_pts = {"l": None, "r": None}
+        self._world_axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, -1, -2)))
         self._hits = list(hits)
+        self._crops = []
 
-    def _run_crop(self, crop, timestamp):
+    def _run_crop(self, crop, side, timestamp):
         self.calls += 1
-        return self._hits.pop(0) if self._hits else None
+        self._crops.append((crop, side))
+        if not self._hits:
+            return None
+        h = self._hits.pop(0)
+        if h is None:
+            return None
+        if callable(h):
+            return h(crop)
+        full = np.asarray(h, dtype=float)
+        loc = (full - np.array([crop.cx, crop.cy])) @ crop.R + crop.side / 2.0
+        return {"pts": loc, "world": None, "score": 0.9, "label": "Left"}
 
 
-def _hit(x0, y0, score, label):
-    pts = np.zeros((21, 2))
-    pts[:, 0] = x0 + np.linspace(0, 20, 21)
-    pts[:, 1] = y0 + np.linspace(0, 20, 21)
-    return {"pts": pts, "world": None, "score": score, "label": label}
+def _to_crop(full: np.ndarray):
+    def f(crop):
+        loc = (full - np.array([crop.cx, crop.cy])) @ crop.R + crop.side / 2.0
+        return {"pts": loc, "world": None, "score": 0.9, "label": "Right"}
+    return f
 
 
-def test_hand_side_from_crop_not_label_and_duplicate_dropped():
-    cfg = load_config()
+def _body_frame(cfg):
     names = list(cfg["skeleton"]["joints"])
     idx = {n: i for i, n in enumerate(names)}
     kp = np.zeros((24, 2))
     conf = np.ones(24)
     kp[idx["l_elbow"]], kp[idx["l_wrist"]] = [100, 100], [100, 300]
     kp[idx["r_elbow"]], kp[idx["r_wrist"]] = [900, 100], [900, 300]
+    return kp, conf, idx
+
+
+def test_hand_side_from_crop_not_label_and_duplicate_dropped():
+    cfg = load_config()
+    kp, conf, idx = _body_frame(cfg)
     img = np.zeros((1200, 1000, 3), dtype=np.uint8)
-    # both crops return landmarks whose wrists land at the SAME spot (same hand)
-    # left crop origin is x~100-... ; use full-res points by putting crop origin-aware
-    # values: just return points so that crop.to_full puts both wrists at (500, 400).
-    # Easiest: locate crop origins from the crop objects by giving a subclass probe.
-    # Here: fake the points in crop coordinates using the known crop side/center.
     hcfg = cfg["tracking"]["hands"]
     spec_l = hand_crop_spec(kp, conf, "l", hcfg)
     spec_r = hand_crop_spec(kp, conf, "r", hcfg)
-    def local_pts(spec, full_x, full_y, side_off=0):
-        # square_crop centered at (cx,cy), origin = round(cx - side/2)
-        origin = (round(spec["cx"] - spec["crop_side"] / 2),
-                  round(spec["cy"] - spec["crop_side"] / 2))
-        p = np.zeros((21, 2))
-        p[:, 0] = full_x - origin[0] + side_off
-        p[:, 1] = full_y - origin[1]
-        return p
-    # Same full-res wrist -> duplicate, higher score kept on the left
-    hits = [
-        {"pts": local_pts(spec_l, 500, 400), "world": None, "score": 0.9, "label": "Right"},
-        {"pts": local_pts(spec_r, 500, 400), "world": None, "score": 0.6, "label": "Left"},
-    ]
-    tr = _StubHands(cfg, hits)
+    # both hands detected at the SAME full-res place (one physical hand)
+    same_l = _hand_shape(500, 400, 0.5 * spec_l["hand_size"])
+    same_r = _mirror(same_l)
+    tr = _StubHands(cfg, [_to_crop(same_l), _to_crop(same_r)])
     out = tr.detect(img, kp, conf, 0.0)
     assert out["l"] is not None and out["r"] is None
     assert tr.duplicate_dropped == 1
     # label was "Right" for the left crop but it is still assigned to "l"
     assert out["l"]["label"] == "Right"
     # separated wrists -> both kept, labels ignored for assignment
-    hits = [
-        {"pts": local_pts(spec_l, 200, 300), "world": None, "score": 0.9, "label": "Right"},
-        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.8, "label": "Left"},
-    ]
-    tr = _StubHands(cfg, hits)
+    sep_l = _hand_shape(200, 300, 0.5 * spec_l["hand_size"])
+    sep_r = _mirror(_hand_shape(800, 300, 0.5 * spec_r["hand_size"]))
+    tr = _StubHands(cfg, [_to_crop(sep_l), _to_crop(sep_r)])
     out = tr.detect(img, kp, conf, 0.0)
     assert out["l"] is not None and out["r"] is not None
     assert tr.duplicate_dropped == 0
-    # loss -> one larger retry crop; low score -> redetect too
-    hits = [
-        None,
-        {"pts": local_pts(spec_l, 200, 300), "world": None, "score": 0.9, "label": "Left"},
-        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.2, "label": "Right"},
-        {"pts": local_pts(spec_r, 800, 300), "world": None, "score": 0.7, "label": "Right"},
-    ]
-    tr = _StubHands(cfg, hits)
+    # first orientation misses -> second (90 deg) hit, flagged as redetect
+    tr = _StubHands(cfg, [None, _to_crop(sep_l), None, _to_crop(sep_r)])
+    tr.orient = [0.0, 90.0]
+    tr.max_retry_extra = 3
     out = tr.detect(img, kp, conf, 0.0)
-    # l: first None -> retry hit at 1.6x crop; r: low score -> retry hit
-    assert out["l"] is not None and out["l"]["redetect"]
+    assert out["l"] is not None and out["l"]["redetect"] and out["l"]["angle"] == pytest.approx(90.0)
     assert out["r"] is not None and out["r"]["redetect"]
-    assert out["r"]["score"] == pytest.approx(0.7)
     assert tr.calls == 4
+    # with retries disabled (default), a miss on the first orientation is a miss
+    tr = _StubHands(cfg, [None, _to_crop(sep_r)])
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is None and out["r"] is not None and not out["r"]["redetect"]
+    assert tr.calls == 2
+    # implausible garbage at high score is kept but flagged; low score is rejected
+    garbage = np.zeros((21, 2))
+    garbage[:, 0] = np.linspace(300, 340, 21)
+    garbage[:, 1] = 500.0
+
+    def high_garbage(crop):
+        loc = (garbage - np.array([crop.cx, crop.cy])) @ crop.R + crop.side / 2.0
+        return {"pts": loc, "world": None, "score": 0.99, "label": "Left"}
+
+    tr = _StubHands(cfg, [high_garbage])
+    tr.max_retry_extra = 0
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is not None and out["l"]["plausible"] is False and out["l"]["reasons"]
+    assert tr.flagged == 1 and tr.rejected == 0
+    tr = _StubHands(cfg, [lambda crop: {**high_garbage(crop), "score": 0.2}])
+    tr.max_retry_extra = 0
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is None and tr.rejected == 1
+
+
+def test_hand_plausibility_checks():
+    hcfg = load_config()["tracking"]["hands"]
+    good = _hand_shape(100, 100, 100.0)
+    ok, why = hand_plausibility(good, 100.0, None, hcfg)
+    assert ok, why
+    # nonfinite
+    bad = good.copy()
+    bad[3, 0] = np.nan
+    assert not hand_plausibility(bad, 100.0, None, hcfg)[0]
+    # size ratio: hand way too large for the estimate
+    assert not hand_plausibility(good, 25.0, None, hcfg)[0]
+    # finger bone too long vs palm
+    bad = good.copy()
+    bad[8] = bad[7] + (bad[7] - bad[6]) * 12.0
+    assert "finger_too_long" in hand_plausibility(bad, 100.0, None, hcfg)[1]
+    # collapsed palm: index and pinky MCPs coincide
+    bad = good.copy()
+    bad[17] = bad[5]
+    assert "palm_collapsed" in hand_plausibility(bad, 100.0, None, hcfg)[1]
+    # fingertip X-crossing of non-adjacent fingers: the index tip bone and
+    # the pinky tip bone cross at (260, 190) with 1/3 along each
+    bad = good.copy()
+    bad[7] = [260.0, 170.0]
+    bad[8] = [260.0, 230.0]
+    bad[19] = [100.0, 190.0]
+    bad[20] = [400.0, 190.0]
+    bad[17] = [250.0, 150.0]
+    bad[18] = [250.0, 180.0]
+    ok_x, why_x = hand_plausibility(bad, 100.0, None, hcfg)
+    assert not ok_x and "self_intersection" in " ".join(why_x), (ok_x, why_x)
+    # adjacent fingers touching sides does not count as garbage
+    touching = good.copy()
+    touching[10] = good[6] + np.array([6.0, 0.0])
+    touching[11] = good[7] + np.array([6.0, 0.0])
+    touching[12] = good[8] + np.array([6.0, 0.0])
+    assert hand_plausibility(touching, 100.0, None, hcfg)[0]
+    # 3D edge-on palm normal (world axes: palm normal along the view axis)
+    w = np.zeros((21, 3))
+    w[0] = [0, 0, 0]
+    w[9] = [0, 0.09, 0]
+    w[5] = [-0.03, 0.08, 0.0]
+    w[17] = [0.03, 0.08, 0.0]
+    # cross(y, x) = -z -> |z| = 1 -> fine; rotate palm so the normal is along x
+    w2 = w.copy()
+    w2[:, 0] = w[:, 2]
+    w2[:, 2] = w[:, 0]
+    ok2, why2 = hand_plausibility(good, 100.0, w2, hcfg)
+    assert not ok2 and "palm_edge_on" in why2
+
+
+class _RecordingHands(HandTracker):
+    def __init__(self, cfg):
+        self.cfg = (cfg.get("tracking") or {}).get("hands") or {}
+        self.min_conf = float(self.cfg.get("min_confidence", 0.5))
+        self.min_validated = float(self.cfg.get("min_confidence_validated", 0.5))
+        self.time_s = 0.0
+        self.calls = 0
+        self.frames = 0
+        self.duplicate_dropped = 0
+        self.rejected = 0
+        self.flagged = 0
+        self.redetects = 0
+        self.orient = [float(a) for a in (self.cfg.get("orientations") or [0, 90, 180, 270])]
+        self.rotate_upright = bool(self.cfg.get("rotate_upright", False))
+        self.use_predict = bool(self.cfg.get("predict_center", False))
+        self.max_retry_extra = int(self.cfg.get("max_orientation_retries", 3))
+        self.redetect_scale = float(self.cfg.get("redetect_scale", 1.6))
+        self._last_ts = [0, 0, 0]
+        self._prev_pts = {"l": None, "r": None}
+        self._world_axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, -1, -2)))
+        self._crops = []
+
+    def _run_crop(self, crop, side, timestamp):
+        self.calls += 1
+        self._crops.append((crop, side))
+        return None
 
 
 # ---------------------------------------------------------------- temporal
-def test_hand_temporal_hold_fade_blend_and_labels_ignored():
+def test_hand_temporal_predict_fade_blend_and_labels_ignored():
     cfg = load_config()
     hcfg = cfg["tracking"]["hands"]
-    hold = int(hcfg["hold_frames"])
+    pred = int(hcfg["predict_frames"])
     blend = int(hcfg["blend_frames"])
     fade = max(int(hcfg["fade_frames"]), 1)
-    T = 2 + hold + fade + blend + 4
+    T = 2 + pred + fade + 3 + blend + 4
     raw = [{k: None for k in ("l", "r")} for _ in range(T)]
     body_wrist = {"l": np.tile([100.0, 200.0], (T, 1)), "r": np.tile([300.0, 200.0], (T, 1))}
+    gap = pred + fade + 3
+    ret = 2 + gap
     for side in ("l", "r"):
         pts = np.zeros((21, 2))
         pts[:, 0] = np.linspace(0, 60, 21)
@@ -286,34 +434,39 @@ def test_hand_temporal_hold_fade_blend_and_labels_ignored():
                "redetect": False}
         raw[0][side] = rec
         raw[1][side] = rec
-        for t in range(2, 2 + hold + fade + blend - 1):
+        for t in range(2, ret):
             raw[t][side] = None
-        for t in range(2 + hold + fade, T):
+        for t in range(ret, T):
             raw[t][side] = rec
     tracks = postprocess_hand(raw, T, cfg, 30.0, (540, 960), (1080, 1920), body_wrist)
     for side in ("l", "r"):
         tr = tracks[side]
         st = tr["state"]
         assert st[0] == STATE_TRACKED and st[1] == STATE_TRACKED
-        # gaps 1..hold held; next fade frames are FADED
-        for g in range(1, hold + 1):
-            assert st[1 + g] == STATE_HELD
-        assert st[2 + hold] == STATE_FADED
-        assert st[1 + hold + fade] == STATE_FADED
-        # tracking returns: blend-in for blend_frames-1 frames then tracked
-        ret = 2 + hold + fade
+        # gaps 1..predict_frames are PREDICTED (offline prediction, not frozen)
+        for g in range(1, pred + 1):
+            assert st[1 + g] == STATE_PREDICTED
+        # then FADED for fade_frames, then RELAXED
+        assert st[2 + pred] == STATE_FADED
+        assert st[1 + pred + fade] == STATE_FADED
+        assert st[2 + pred + fade] == STATE_RELAXED
+        # tracking returns after the hand relaxed: blend-in frames then tracked
         assert st[ret] == STATE_BLEND
         assert tr["weight"][ret] < 1.0
         assert st[ret + blend - 1] == STATE_TRACKED
         assert np.isclose(tr["weight"][ret + blend - 1], 1.0)
-        assert tr["weight"][2 + hold] < 1.0
+        assert tr["weight"][2 + pred] < 1.0
         # handedness label mismatch recorded but never used for assignment
         rep = tracks["report"][side]
         assert rep["handedness_label_mismatch"] == 2 + (T - ret)
         assert rep["detected_frames"] == 2 + (T - ret)
         assert rep["mean_score"] == pytest.approx(0.9)
-        # held/ faded 2D anchored at body wrist
+        assert 0.0 < rep["detection_rate"] < 1.0
+        # predicted/faded 2D anchored at body wrist
         assert np.allclose(tr["pts2d"][0, 0], body_wrist[side][0])
+        # predicted frames interpolate between the neighbours: with identical
+        # neighbours the pose equals the neighbours (no teleport to rest)
+        assert np.allclose(tr["world_rel"][3], tr["world_rel"][0], atol=1e-9)
     # all-missing hand stays relaxed with the default rest hand
     tracks2 = postprocess_hand([{} for _ in range(10)], 10, cfg, 30.0,
                                (540, 960), (1080, 1920), body_wrist)
@@ -321,6 +474,44 @@ def test_hand_temporal_hold_fade_blend_and_labels_ignored():
         assert (tracks2[side]["state"] == STATE_RELAXED).all()
         assert np.allclose(tracks2[side]["world_rel"][0],
                            default_hand_local(side, hcfg["relaxed_flex_deg"]))
+
+
+def test_hand_prediction_interpolates_both_sides_offline():
+    """A gap between two different detections is interpolated (uses the future
+    frame too), and a hand that returns after a gap blends from the predicted
+    pose so there is no pop."""
+    cfg = load_config()
+    hcfg = cfg["tracking"]["hands"]
+    pred = int(hcfg["predict_frames"])
+    blend = int(hcfg["blend_frames"])
+    T = pred + 2 + blend + 2
+    raw = [{k: None for k in ("l", "r")} for _ in range(T)]
+    body_wrist = {"l": np.tile([100.0, 200.0], (T, 1)), "r": np.tile([300.0, 200.0], (T, 1))}
+    side = "l"
+    w0 = np.zeros((21, 3))
+    w0[:, 1] = np.linspace(0, 0.17, 21)
+    w1 = w0.copy()
+    w1[:, 0] = np.linspace(0, 0.05, 21)
+    for t, w in ((0, w0), (pred + 1, w1), (pred + 1 + blend, w1)):
+        raw[t][side] = {"pts_full": (body_wrist[side][0] + w[:, :2] * 200) * 2, "world_cam": w,
+                        "score": 0.9, "label": "Left", "hand_size": 130.0,
+                        "crop_side": 325.0, "crop_box": [0, 0, 325], "redetect": False}
+    tracks = postprocess_hand(raw, T, cfg, 30.0, (540, 960), (1080, 1920), body_wrist)
+    tr = tracks[side]
+    st = tr["state"]
+    mid = 1 + pred // 2
+    assert st[mid] == STATE_PREDICTED
+    # interpolation uses the later detection: somewhere between w0 and w1
+    assert not np.allclose(tr["world_rel"][mid], w0)
+    assert not np.allclose(tr["world_rel"][mid], w1)
+    # returning frame blends from the predicted pose (weight < 1, pose shifted)
+    ret = pred + 1 + blend
+    assert st[ret] == STATE_BLEND
+    assert 0.0 < tr["weight"][ret] < 1.0
+    # the predicted pose right before the return is close to the next pose
+    # (short gap), so the return step is small
+    step = np.abs(tr["world_rel"][ret] - tr["world_rel"][ret - 1]).max()
+    assert step < np.abs(w1 - w0).max()
 
 
 # ---------------------------------------------------------------- fit/BVH
@@ -364,6 +555,51 @@ def test_extended_skeleton_and_apply_hands_fingers_bvh_roundtrip(tmp_path):
     # parents order: hand joints before finger joints, body order unchanged
     assert names[:24] == list(skel.joints)
     assert fit2.hand_report["parents"][:1] == [-1]
+
+
+def test_hand_return_after_long_gap_respects_step_cap(tmp_path):
+    """A hand that disappears (> predict_frames) and comes back with a
+    different pose must not pop: the return blend and wrist frame obey the
+    configured max_step_deg cap."""
+    from mocap.export.bvh import rotation_steps_per_joint, write_bvh
+    from mocap.tracking.hands import (
+        STATE_BLEND, STATE_FADED, STATE_PREDICTED, STATE_RELAXED, STATE_TRACKED,
+    )
+
+    cfg = load_config()
+    T = 24
+    fit, skel = _body_fit(cfg, T=T)
+    raw_a, body_wrist = _hand_records(cfg, fit, skel, T=T)
+    raw_b, _ = _hand_records(cfg, fit, skel, T=T, twist_deg=35.0)
+    raw = []
+    for t in range(T):
+        if t <= 3:
+            raw.append(raw_a[t])
+        elif t >= 18:
+            raw.append(raw_b[t])
+        else:
+            raw.append({})
+    tracks = postprocess_hand(raw, T, cfg, 30.0, (540, 960), (1080, 1920), body_wrist)
+    st = tracks["l"]["state"]
+    assert st[0] == STATE_TRACKED
+    assert np.any(st == STATE_PREDICTED)
+    assert np.any(st == STATE_FADED)
+    assert st[18] == STATE_BLEND
+    fit2, rep = apply_hands(fit, tracks, cfg, 30.0, cfg["skeleton"], skel)
+    names = fit2.hand_report["joints"]
+    out = tmp_path / "ret.bvh"
+    write_bvh(str(out), fit2.offsets, fit2.euler, fit2.hand_report["parents"],
+              names, fps=30.0, root_translation=fit2.root_translation,
+              channels=skel.channels)
+    d = parse_bvh(str(out))
+    per = rotation_steps_per_joint(d)
+    dn = list(d["names"])
+    from mocap.skeleton.hand_model import all_finger_joints
+    hand_joints = {f"hand_{s}" for s in ("l", "r")} | {j[0] for j in all_finger_joints()}
+    max_step = float(cfg["tracking"]["hands"]["smooth"]["max_step_deg"])
+    for j, n in enumerate(dn):
+        if n in hand_joints and per is not None:
+            assert float(np.nanmax(per[:, j])) <= max_step + 1e0, (n, float(np.nanmax(per[:, j])))
 
 
 def test_apply_hands_body_only_mode_keeps_24_joints_and_wrist_twist():
@@ -598,10 +834,33 @@ def test_draw_hands_overlay_and_3d_fingers():
     assert out is not img
     # left hand colour appears on the line
     assert np.any(np.all(out.reshape(-1, 3) == np.array(HAND_COLORS["l"]), axis=1))
-    # relaxed / faded state is not drawn
+    # predicted / relaxed states are drawn dashed in a different colour
+    from mocap.gui.preview import RELAXED_COLOR, hand_state_style
+    hands_pred = {"l": {"pts": pts[None], "conf": np.array([0.9]), "state": np.array([2])}}
+    out_pred = draw_hands_frame(img, hands_pred, 0)
+    assert out_pred is not img
+    col_p, dashed_p, _ = hand_state_style("l", 2)
+    assert dashed_p and col_p != HAND_COLORS["l"]
+    assert np.any(np.all(out_pred.reshape(-1, 3) == np.array(col_p), axis=1))
+    # the solid tracked colour must NOT appear on a predicted frame
+    assert not np.any(np.all(out_pred.reshape(-1, 3) == np.array(HAND_COLORS["l"]), axis=1))
     hands_off = {"l": {"pts": pts[None], "conf": np.array([0.9]), "state": np.array([0])}}
     out_off = draw_hands_frame(img, hands_off, 0)
-    assert out_off is img and np.all(out_off == 0)
+    assert out_off is not img
+    col_r, dashed_r, _ = hand_state_style("l", 0)
+    assert dashed_r and col_r == RELAXED_COLOR
+    assert np.any(np.all(out_off.reshape(-1, 3) == np.array(RELAXED_COLOR), axis=1))
+    # face outline is drawn on a copy when landmarks are present
+    from mocap.gui.face_panel import FACE_COLOR
+    from mocap.gui.preview import draw_face_frame
+    fpts = np.zeros((478, 2))
+    for k, chain in enumerate(([127, 132, 58, 172], [70, 63, 105, 66])):
+        for i, idx in enumerate(chain):
+            fpts[idx] = [40 + 20 * i, 40 + 15 * k]
+    face = {"pts": fpts[None], "state": np.array([1])}
+    out_f = draw_face_frame(img, face, 0)
+    assert out_f is not img
+    assert np.any(np.all(out_f.reshape(-1, 3) == np.array(FACE_COLOR), axis=1))
     # skeleton view accepts the extended 64-joint skeleton and draws fingers
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -620,4 +879,220 @@ def test_draw_hands_overlay_and_3d_fingers():
     # body-only skeleton has no extra bones
     sv.set_skeleton(skel_names, pos[:, :24], None)
     assert sv._extra_bones == []
+    # 3D head preview: with head rotations supplied, the head gizmo is drawn
+    # and a rotated head changes the rendered pixels
+    head_rot = np.tile(np.eye(3), (2, 1, 1))
+    sv.set_skeleton(skel_names, pos[:, :24], None, head_rot=head_rot)
+    img_a = sv.render_to_image(240, 240)
+    R = _rot_y(np.radians(60.0))
+    head_rot2 = np.tile(R, (2, 1, 1))
+    sv.set_skeleton(skel_names, pos[:, :24], None, head_rot=head_rot2)
+    img_b = sv.render_to_image(240, 240)
+    assert img_a != img_b
+    sv.set_skeleton(skel_names, pos[:, :24], None, head_rot=None)
+    img_c = sv.render_to_image(240, 240)
+    assert img_c != img_a
+
+    # face overlay + blendshape panel + hand state strip widgets paint without error
+    from mocap.gui.face_panel import FacePanel, HandStateStrip
+
+    fp = FacePanel()
+    bs = np.zeros((4, len(BLENDSHAPE_NAMES)))
+    bs[:, BLENDSHAPE_NAMES.index("jawOpen")] = np.linspace(0.0, 0.8, 4)
+    fp.set_data(list(BLENDSHAPE_NAMES), bs, np.ones(4, dtype=int))
+    fp.set_frame(2)
+    fp.resize(260, 150)
+    assert not fp.grab().isNull()
+    fp_frames = [fp._frame]
+    fp.set_frame(3)
+    assert fp._frame == 3 and fp_frames == [2]
+    st = HandStateStrip()
+    st.set_data(hands={"l": {"state": np.array([1, 1, 2, 3, 0, 4, 1])},
+                       "r": {"state": np.array([1, 2, 2, 2, 2, 1, 1])}}, n_frames=7)
+    st.set_frame(3)
+    st.resize(400, 50)
+    img_strip = st.grab().toImage()
+    assert not img_strip.isNull()
     app.processEvents()
+
+
+def test_tracking_model_status_and_missing_model_refusal(tmp_path):
+    from mocap.gui import main_window as mw
+    from mocap.gui.preview import face_from_npz, hands_from_npz
+    from mocap.real_clips import tracking_model_message, tracking_model_status
+
+    cfg = load_config()
+    st = tracking_model_status(cfg)
+    assert set(st) == {"hands", "face"}
+    for key in ("hands", "face"):
+        assert st[key]["download"] == f"python scripts/download_models.py --only {key}"
+        assert "enabled" in st[key] and "found" in st[key] and st[key]["model"]
+    msg = tracking_model_message(st)
+    assert "Hands: OFF" in msg and "Face: OFF" in msg and "model" in msg
+    # point the model at a non-existing file: found False, message says missing
+    cfg2 = load_config()
+    cfg2["tracking"]["hands"]["model"] = str(tmp_path / "nope.task")
+    cfg2["tracking"]["hands"]["enabled"] = True
+    st2 = tracking_model_status(cfg2)
+    assert st2["hands"]["found"] is False and st2["hands"]["enabled"] is True
+    assert "Hands: ON (MODEL MISSING)" in tracking_model_message(st2)
+    # GUI: header shows status, and the missing-model list drives the refusal
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    w = mw.MainWindow(settings_path=tmp_path / "s.json", auto_check=False)
+    try:
+        txt = w.track_status.text()
+        assert "Hands: OFF" in txt and "Face: OFF" in txt
+        w.w_hands.setChecked(True)
+        w.w_face.setChecked(False)
+        w.cfg["tracking"]["hands"]["model"] = str(tmp_path / "missing.task")
+        missing = w._tracking_missing_models()
+        assert len(missing) == 1 and missing[0][0] == "hands"
+        assert "--only hands" in missing[0][1]
+        # startup check reports the missing model in the warning list + Quality row
+        w._startup_check()
+        warns = [w.warn_list.item(i).text() for i in range(w.warn_list.count())]
+        assert any("model file missing" in t and "--only hands" in t for t in warns)
+        assert w.quality_labels["hands"].text().startswith("model missing")
+        assert "MODEL MISSING" in w.track_status.text()
+        w.cfg["tracking"]["hands"]["model"] = str(load_config()["tracking"]["hands"]["model"])
+        # header reflects the checkbox state (not just the config)
+        w._update_tracking_status()
+        assert "Hands: ON" in w.track_status.text()
+    finally:
+        w.close()
+    # face sidecar arrays round-trip through the npz helpers
+    ft = {"pts2d": np.zeros((3, 478, 2)), "blendshapes": np.zeros((3, 52)),
+          "blendshape_names": list(BLENDSHAPE_NAMES), "state": np.ones(3, dtype=np.int8)}
+    npz = tmp_path / "x.npz"
+    np.savez_compressed(npz, kp=np.zeros((3, 24, 2)), conf=np.ones((3, 24)),
+                        face_pts=ft["pts2d"], face_blendshapes=ft["blendshapes"],
+                        face_names=np.asarray(ft["blendshape_names"], dtype="U32"),
+                        face_state=ft["state"])
+    z = np.load(npz)
+    face = face_from_npz(z)
+    assert face is not None and face["pts"].shape == (3, 478, 2)
+    assert len(face["names"]) == 52 and face["state"][0] == 1
+    assert hands_from_npz(z) is None
+    app.processEvents()
+
+
+def test_blender_face_script_helpers_and_apply(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "blender_apply_face.py"
+    spec = importlib.util.spec_from_file_location("blender_apply_face", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # ARKit name matching: exact, Blender .L/.R and underscore variants
+    keys = ["mouthSmile.L", "jawOpen", "browInnerUp"]
+    assert mod.match_shape_key("mouthSmileLeft", keys) == "mouthSmile.L"
+    assert mod.match_shape_key("jawOpen", keys) == "jawOpen"
+    assert mod.match_shape_key("browInnerUp", keys) == "browInnerUp"
+    assert mod.match_shape_key("mouthSmileLeft", ["mouthSmile_L"], "underscore") == "mouthSmile_L"
+    assert mod.match_shape_key("mouthSmileLeft", ["mouthSmile.L"], "none") is None
+    # face file round trip + rows_to_keys
+    fp = tmp_path / "clip.face.json"
+    fp.write_text(json.dumps({
+        "format": "light_mocap_face_blendshapes_v1", "fps": 30.0, "n_frames": 3,
+        "blendshape_names": ["jawOpen", "mouthSmileLeft"],
+        "blendshapes": [[0.0, 0.1], [0.4, 0.2], [0.8, 0.3]],
+        "states": ["tracked", "tracked", "tracked"]}), encoding="utf-8")
+    face = mod.load_face(fp)
+    assert face["names"] == ["jawOpen", "mouthSmileLeft"] and face["n_frames"] == 3
+    assert mod.rows_to_keys(face) == 3
+    # apply_face against a tiny fake bpy: creates missing keys, reuses matched ones
+    keyed: list[tuple[str, int, float]] = []
+
+    class _KB:
+        def __init__(self, name):
+            self.name = name
+            self.value = 0.0
+
+        def keyframe_insert(self, data_path, frame):
+            keyed.append((self.name, int(frame), float(self.value)))
+
+    class _FC:
+        def __init__(self):
+            self.keyframe_points = []
+
+    class _Action:
+        def __init__(self):
+            self.fcurves = [_FC()]
+
+    class _Anim:
+        def __init__(self):
+            self.action = _Action()
+
+    class _Keys:
+        def __init__(self, mesh):
+            self._mesh = mesh
+            self.animation_data = None
+
+        @property
+        def key_blocks(self):
+            return self._mesh._blocks
+
+    class _Mesh:
+        def __init__(self, obj):
+            self._obj = obj
+            self._blocks = [_KB("Basis"), _KB("mouthSmile.L")]
+            self.shape_keys = None
+
+        def shape_key_add(self, name, from_mix=False):
+            kb = _KB(name)
+            self._blocks.append(kb)
+            return kb
+
+    class _Obj:
+        def __init__(self, name):
+            self.name = name
+            self.type = "MESH"
+            self.data = _Mesh(self)
+
+        def shape_key_add(self, name, from_mix=False):
+            kb = _KB(name)
+            self.data._blocks.append(kb)
+            self.data.shape_keys = _Keys(self.data)
+            return kb
+
+        @property
+        def data_keys(self):
+            return self.data.shape_keys
+
+    obj = _Obj("FaceMesh")
+    obj.data.shape_keys = _Keys(obj.data)
+    obj.data.shape_keys.animation_data = _Anim()
+    data = types.SimpleNamespace(objects={"FaceMesh": obj})
+    context = types.SimpleNamespace(scene=types.SimpleNamespace(render=types.SimpleNamespace(fps=30)))
+    fake_bpy = types.SimpleNamespace(data=data, context=context)
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+    rep = mod.apply_face(face, mesh_name="FaceMesh", start_frame=1, quiet=True)
+    assert rep["mesh"] == "FaceMesh"
+    assert set(rep["keyed"]) == {"jawOpen", "mouthSmile.L"}
+    assert "jawOpen" in rep["created"] and "mouthSmile.L" not in rep["created"]
+    assert rep["n_frames"] == 3 and rep["end_frame"] == 3
+    # every frame keyed with the right value
+    jaw = [(f, v) for n, f, v in keyed if n == "jawOpen"]
+    smile = [(f, v) for n, f, v in keyed if n == "mouthSmile.L"]
+    assert jaw == [(1, 0.0), (2, 0.4), (3, 0.8)]
+    assert smile == [(1, 0.1), (2, 0.2), (3, 0.3)]
+    # no-create-missing reports missing keys instead of adding them
+    obj2 = _Obj("PlainFace")
+    obj2.data.shape_keys = _Keys(obj2.data)
+    fake_bpy.data.objects["PlainFace"] = obj2
+    rep2 = mod.apply_face(face, mesh_name="PlainFace", create_missing=False, quiet=True)
+    assert set(rep2["keyed"]) == {"mouthSmile.L"}
+    assert rep2["missing"] == ["jawOpen"]
+    # CLI parser works without bpy
+    ns = mod.parse_args(["--face", str(fp), "--mesh", "FaceMesh", "--start-frame", "5"])
+    assert ns.face == str(fp) and ns.mesh == "FaceMesh" and ns.start_frame == 5
+    assert ns.create_missing is True
+    ns2 = mod.parse_args(["--face", str(fp), "--no-create-missing"])
+    assert ns2.create_missing is False

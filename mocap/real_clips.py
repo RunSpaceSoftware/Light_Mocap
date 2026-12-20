@@ -44,6 +44,38 @@ def list_real_clips(cfg: dict | None = None, directory: str | Path | None = None
                   if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
 
 
+def tracking_model_status(cfg: dict | None = None) -> dict:
+    """Model availability of the optional hands/face stages for the GUI header
+    and startup check.  Returns {"hands": {...}, "face": {...}} with keys
+    enabled, model (path), found (bool), download (the exact command)."""
+    cfg = cfg if cfg is not None else load_config()
+    tr = cfg.get("tracking") or {}
+    out = {}
+    for name, key in (("hands", "hands"), ("face", "face")):
+        sec = tr.get(key) or {}
+        rel = sec.get("model") or ""
+        path = resolve(cfg, rel) if rel else Path("")
+        found = bool(rel) and Path(path).is_file()
+        out[name] = {
+            "enabled": bool(sec.get("enabled", False)),
+            "model": str(path),
+            "found": found,
+            "download": f"python scripts/download_models.py --only {name}",
+        }
+    return out
+
+
+def tracking_model_message(status: dict) -> str:
+    """One-line GUI header text for Hands and Face status (on/off + model)."""
+    parts = []
+    for key, label in (("hands", "Hands"), ("face", "Face")):
+        st = status.get(key) or {}
+        on = "ON" if st.get("enabled") else "OFF"
+        model = "model found" if st.get("found") else "MODEL MISSING"
+        parts.append(f"{label}: {on} ({model})")
+    return "   |   ".join(parts)
+
+
 def startup_check(cfg: dict | None = None,
                   directory: str | Path | None = None) -> tuple[Path, list[Path], str]:
     """Return (dir, clips, message).  The message warns when the inbox is empty."""

@@ -35,7 +35,7 @@ from .. import __version__
 from ..compare import BACKENDS
 from ..config import load_config, project_root, resolve
 from ..io import video_reader
-from ..real_clips import real_dir, startup_check
+from ..real_clips import real_dir, startup_check, tracking_model_message, tracking_model_status
 from . import settings as gs
 from .preview import CompareData, PreviewData, draw_keypoints
 from .skeleton3d import SkeletonView
@@ -420,6 +420,11 @@ class MainWindow(QMainWindow):
         self.info_label = QLabel("No video loaded")
         self.info_label.setWordWrap(True)
         left_top.addWidget(self.info_label)
+        # Hands/Face stage status in the header: on/off and model found (never
+        # "experimental/off" ambiguity when a stage is switched on)
+        self.track_status = QLabel("")
+        self.track_status.setWordWrap(True)
+        left_top.addWidget(self.track_status)
         top.addLayout(left_top, 1)
         btns = QVBoxLayout()
         self.btn_open = QPushButton("Open video")
@@ -523,12 +528,15 @@ class MainWindow(QMainWindow):
                                 "(64 joints total) and roughly doubles the run time. Finger tracking "
                                 "from one camera is noisy and limited by hand pixel size; relaxed "
                                 "hands are a fixed rest hand (fit), not tracked motion.")
+        self.w_hands.toggled.connect(self._update_tracking_status)
         _add_row(f, "", self.w_hands)
-        self.w_face = QCheckBox("Head and face (experimental)")
+        self.w_face = QCheckBox("Head and face")
         self.w_face.setToolTip("MediaPipe FaceLandmarker on a full-resolution head crop: head/neck "
+                               "rotation, face overlay + blendshape panel, ARKit blendshapes exported next to the BVH; "
                                "rotation from the facial transformation matrix plus 52 blendshape "
                                "weights exported as .face.json/.face.csv next to the BVH. Off until "
                                "validated on more real clips; adds processing time per frame.")
+        self.w_face.toggled.connect(self._update_tracking_status)
         _add_row(f, "", self.w_face)
         out_row = QHBoxLayout()
         out_row.setContentsMargins(0, 0, 0, 0)
@@ -630,6 +638,13 @@ class MainWindow(QMainWindow):
         cvs.addWidget(self.centre_stack, 1)
         self.timeline = TimelineBar()
         cvs.addWidget(self.timeline)
+        from .face_panel import FacePanel, HandStateStrip
+
+        self.hand_states = HandStateStrip()
+        cvs.addWidget(self.hand_states)
+        self.face_panel = FacePanel()
+        self.face_panel.setMaximumHeight(132)
+        cvs.addWidget(self.face_panel)
         pl = QHBoxLayout()
         self.btn_play = QPushButton("Play")
         self.btn_play.clicked.connect(self.toggle_play)
@@ -823,6 +838,7 @@ class MainWindow(QMainWindow):
         self.w_m4.setChecked(bool(s.get("ground_and_feet", True)))
         self.w_hands.setChecked(bool(s.get("hands_enabled", False)))
         self.w_face.setChecked(bool(s.get("face_enabled", False)))
+        self._update_tracking_status()
         self.w_fov.setValue(float(s["fov_deg"]))
         self.w_height.setValue(float(s["body_height_m"]))
         self.w_fps.setValue(int(s["output_fps"]))
@@ -878,6 +894,30 @@ class MainWindow(QMainWindow):
         if d:
             self.w_out.setText(d)
 
+    def _update_tracking_status(self) -> None:
+        """Header line: Hands/Face on/off + model found.  Reflects the
+        checkbox state (what an upcoming run will use), not only the config."""
+        st = tracking_model_status(self.cfg)
+        if hasattr(self, "w_hands"):
+            st["hands"]["enabled"] = bool(self.w_hands.isChecked())
+            st["face"]["enabled"] = bool(self.w_face.isChecked())
+        txt = tracking_model_message(st)
+        if hasattr(self, "track_status"):
+            self.track_status.setText(txt + ("   [model missing]" if not (st["hands"]["found"] and st["face"]["found"]) else ""))
+            missing = [k for k in ("hands", "face") if not st[k]["found"]]
+            self.track_status.setStyleSheet("color:#e07a5f;" if missing else "color:#9aa4b2;")
+        return st
+
+    def _tracking_missing_models(self) -> list[tuple[str, str]]:
+        """[(stage, download command)] for enabled stages whose model is missing."""
+        st = tracking_model_status(self.cfg)
+        out = []
+        for key in ("hands", "face"):
+            on = bool(self.w_hands.isChecked()) if key == "hands" else bool(self.w_face.isChecked())
+            if on and not st[key]["found"]:
+                out.append((key, st[key]["download"], st[key]["model"]))
+        return out
+
     # ------------------------------------------------------------ startup
     def _startup_check(self) -> None:
         d, clips, msg = startup_check(self.cfg)
@@ -887,6 +927,18 @@ class MainWindow(QMainWindow):
             self._append_log(f"[gui] warning: {msg}")
             self.warn_list.addItem(msg)
             self.status.showMessage(f"No real clip in {d} - drop a moving-person video there", 8000)
+        # start-up model check: say clearly when a hand/face model is missing
+        st = self._update_tracking_status()
+        for key, label in (("hands", "Hands and fingers"), ("face", "Head and face")):
+            if not st[key]["found"]:
+                line = (f"{label}: model file missing ({st[key]['model']}). "
+                        f"Download it: {st[key]['download']}")
+                self._append_log(f"[gui] warning: {line}")
+                self.warn_list.addItem(line)
+                self.quality_labels[key].setText(
+                    f"model missing - run: {st[key]['download']}")
+            elif st[key]["enabled"]:
+                self._append_log(f"[gui] {label}: ON, model found")
 
     def _show_real_folder(self) -> None:
         d = real_dir(self.cfg)
@@ -1139,6 +1191,18 @@ class MainWindow(QMainWindow):
         if not self._current_video:
             QMessageBox.information(self, "Run", "Open a video first (drop it or click 'Open video').")
             return
+        # refuse to run a hand/face stage whose model file is missing, with
+        # the exact download command instead of crashing in the worker
+        missing = self._tracking_missing_models()
+        if missing:
+            lines = [f"{stage}: model file missing\n  {path}\n  Download: {cmd}"
+                     for stage, cmd, path in missing]
+            msg = ("Cannot run the selected hand/face stage:\n\n" + "\n\n".join(lines)
+                   + "\n\nThen run again (models are downloaded once, offline afterwards).")
+            self._append_log("[gui] run refused: " + "; ".join(
+                f"{stage} model missing ({cmd})" for stage, cmd, _p in missing))
+            QMessageBox.warning(self, "Missing model", msg)
+            return
         self._save_settings()
         item = BatchItem(video=self._current_video,
                          out_bvh=self._output_bvh_path(self._current_video, self.settings),
@@ -1286,14 +1350,23 @@ class MainWindow(QMainWindow):
         # 2D keypoints for the overlay: the worker saves the cleaned 2D
         # keypoints next to the BVH (<name>.kp2d.npz) so the preview does not
         # re-run the detector.
-        kp, cf, hand_ov = self._load_keypoints_2d(video, cfg, metrics.get("backend", ""))
-        self.preview.set_keypoints(kp, cf, hand_ov)
+        kp, cf, hand_ov, face_ov = self._load_keypoints_2d(video, cfg, metrics.get("backend", ""))
+        self.preview.set_keypoints(kp, cf, hand_ov, face_ov)
         marks = self.preview.problem_frames()
         self.timeline.set_range(self.preview.n_frames, marks)
+        self.hand_states.set_data(hand_ov, self.preview.n_frames)
+        if face_ov and face_ov.get("blendshapes") is not None:
+            self.face_panel.set_data(face_ov.get("names"), face_ov["blendshapes"],
+                                     face_ov.get("state"),
+                                     title="no face in this run - enable 'Head and face' and run")
+        else:
+            self.face_panel.set_data(None, None, None,
+                                     title="no face data in this run - enable 'Head and face' and run")
         cf = (metrics.get("m4") or {}).get("contact_frames") or []
         self.timeline.set_contact_frames({i for i, v in enumerate(cf) if v})
         self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root,
-                                    parents=self.preview.parents)
+                                    parents=self.preview.parents,
+                                    head_rot=getattr(self.preview, "head_rot", None))
         self._frame_index = 0
         self._last_frame_render = -1
         self.seek(0)
@@ -1312,19 +1385,19 @@ class MainWindow(QMainWindow):
             pass
 
     def _load_keypoints_2d(self, video: str, cfg: dict, backend: str):
-        """2D keypoints (+ hand overlay when present) for the preview: the
-        worker stores them beside the run in <name>.kp2d.npz."""
-        from .preview import hands_from_npz
+        """2D keypoints (+ hand/face overlay when present) for the preview:
+        the worker stores them beside the run in <name>.kp2d.npz."""
+        from .preview import face_from_npz, hands_from_npz
 
         side = Path(self._output_bvh_path(video, {"output_folder": self.settings.get("output_folder", "")}))
         kp_path = side.with_suffix(".kp2d.npz")
         if kp_path.is_file():
             try:
                 z = np.load(kp_path)
-                return z["kp"], z["conf"], hands_from_npz(z)
+                return z["kp"], z["conf"], hands_from_npz(z), face_from_npz(z)
             except Exception:  # noqa: BLE001
                 pass
-        return None, None, None
+        return None, None, None, None
 
     def _player_count(self) -> tuple[int, float]:
         """(n_frames, fps) of the active view: compare view or single view."""
@@ -1352,6 +1425,8 @@ class MainWindow(QMainWindow):
         t = max(0, min(int(t), n - 1))
         self._frame_index = t
         self.timeline.set_frame(t)
+        self.hand_states.set_frame(t)
+        self.face_panel.set_frame(t)
         self.skel_view.set_frame(t)
         if t == self._last_frame_render:
             return
@@ -1514,8 +1589,10 @@ class MainWindow(QMainWindow):
             self.video_label.setPixmap(QPixmap())
             self._last_frame_render = -1
             self.skel_view.set_skeleton(self.preview.names, self.preview.frames, self.preview.root,
-                                        parents=self.preview.parents)
+                                        parents=self.preview.parents,
+                                        head_rot=getattr(self.preview, "head_rot", None))
             self.timeline.set_range(self.preview.n_frames, self.preview.problem_frames())
+            self.hand_states.set_data(self.preview.hands, self.preview.n_frames)
             self.seek(min(self._frame_index, self.preview.n_frames - 1))
 
     def show_compare_view(self, t: int | None = None) -> bool:
@@ -1895,6 +1972,13 @@ class MainWindow(QMainWindow):
             parts = [f"L {100 * lr:.1f}% / R {100 * rr:.1f}% of frames detected"]
             if hm.get("l_mean_score") is not None:
                 parts.append(f"mean conf L {hm['l_mean_score']:.2f} / R {(hm.get('r_mean_score') or 0):.2f}")
+            for s, lab in (("l", "L"), ("r", "R")):
+                st = (hm.get(s) or {}).get("states")
+                if st:
+                    parts.append(f"{lab} states: " + ", ".join(f"{k} {v}" for k, v in st.items()))
+            if hm.get("plausibility_flagged") is not None:
+                parts.append(f"shape check flagged {hm.get('plausibility_flagged', 0)}"
+                             f" / rejected {hm.get('plausibility_rejected', 0)}")
             if fit_h:
                 fe = []
                 for s in ("l", "r"):

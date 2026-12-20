@@ -78,7 +78,7 @@ mocap-gui                                # desktop GUI (or: python -m mocap.gui)
 GUI (PySide6, software rendered, no OpenGL/GPU): drag a video or Open video,
 settings panel in a fixed-width left column mapped to `config.yaml` (Basic:
 backend, lifter provider, smoothness, root motion, ground and feet, hands
-and fingers, head and face (experimental), output
+and fingers, head and face (optional, off by default), output
 folder; collapsible
 Advanced: FOV, subject height, output fps/scale/axis, threads, memory limit),
 Run with stage progress + ETA + Cancel (worker process), centre preview
@@ -214,51 +214,82 @@ output, bench limits). Paths inside it resolve against the project root.
   warning is printed (`Low confidence: ...`).
 - **Hands and fingers** (`tracking.hands.*`, default off; GUI "Hands and
   fingers"): each body wrist/elbow places a square crop cut from the
-  **full-resolution** source frame (side = `crop_scale` 2.5 x estimated hand
-  length = `hand_size_forearm_ratio` 0.75 x forearm, body-height fallback);
-  MediaPipe HandLandmarker (default, provisional — see `docs/DECISIONS.md`)
-  on the crop; one larger retry crop on loss; left/right is always the body
-  wrist the crop came from (the model handedness label is recorded only and
-  ignored; if both crops land on the same physical wrist only the better
-  score is kept).  Temporal gating per hand: score >= `min_confidence` 0.5,
-  hold the last good pose for gaps <= 8 frames, fade to a relaxed rest hand
-  over 6 frames, blend in over 4 frames when tracking returns.  Fitting
+  **full-resolution** source frame, axis-aligned (side = `crop_scale` 2.5 x
+  estimated hand length = `hand_size_forearm_ratio` 0.75 x forearm,
+  body-height fallback).  One MediaPipe HandLandmarker in VIDEO mode **per
+  hand** (`mode: per_hand_video`, each with strictly increasing timestamps;
+  `per_hand_image` = stateless IMAGE mode; `baseline` = the old single shared
+  landmarker) on the crop; optional 1.6x retry crop on loss
+  (`redetect_scale`); optional upright rotation of the crop
+  (`rotate_upright: false` by default — measured worse, see
+  `docs/DECISIONS.md`).  Thresholds: detection/presence/tracking
+  `min_confidence` 0.25.  Left/right is always the body wrist the crop came
+  from (model handedness recorded only, ignored; duplicate-hand suppression
+  as before).  Hand-shape plausibility check on every detection
+  (`hand_plausibility`: finite, chain length vs hand size 0.4-2.0, collapsed
+  palm, finger root ordering, finger-tip self-intersection, finger bones
+  0.02-2.5 x palm, 3D edge-on palm): implausible shapes at score <
+  `min_confidence_validated` 0.25 are rejected (with the detection threshold
+  also 0.25 this rejects almost nothing in practice — measured: 16.5% /
+  22.7% of calls flagged, 0 rejected) and implausible shapes above are
+  flagged; the flag/reject counts are reported (`plausibility_flagged` /
+  `plausibility_rejected`).
+  Offline temporal gating per hand (`postprocess_hand`, state per frame):
+  `tracked` (real detection) -> gaps <= `predict_frames` 8 are `predicted`
+  (interpolated between neighbouring detections, linear extrapolation clamped
+  to 0.25 x hand size at the clip ends) -> longer gaps fade to the relaxed
+  rest hand (`faded` -> `relaxed`) and return with a 4-frame `blend_in`
+  (quaternion SLERP from rest).  No frozen "hold" state any more.  Fitting
   (`mocap/skeleton/hand_fit.py`): palm-plane wrist orientation (twist about
   the forearm axis, position-preserving) and with `fingers: true` 40 finger
-  joints (`<side>_<finger>_<segment>`, 20 per hand, landmark 1..20 each
-  rotating the bone from the previous landmark; anatomical limits from
-  `tracking.hands.limits`, flex/abduct decomposed in the hand frame, twist
-  zero, clamped, Savitzky-Golay in quaternion space + 45 deg/frame cap) ->
-  BVH with 64 joints (24 body + 40 fingers; channel order ZXY unchanged, one
-  motion row per frame).  `fingers: false` keeps the 24-joint skeleton with
-  only the wrist palm twist.  Body-only runs (toggle off) never change.  On
-  the two real clips (provisional, 2 clips, no ground truth): hand detection
-  L 72.2% / R 45.7% on `dance_street` and L 96.1% / R 97.6% on
-  `dance_urban`; tracked output (held/blended) L 96.9% / R 85.6% resp. 100%;
-  finger fit fidelity 4.0-4.2 cm; hand joints reach the 45 deg cap when a
-  hand is lost and returns; 3D landmark jitter 15-28 mm median.  Finger
-  tracking from one camera is noisy and limited by hand pixel size (hands
-  are 114-154 px here): fists, blur, hands behind the body, hands crossing
-  each other / near the face fail and fall back to the held/relaxed hand.
-- **Head and face** (`tracking.face.*`, default off, experimental; GUI
-  "Head and face (experimental)"): MediaPipe FaceLandmarker on a head crop
-  from the full-resolution frame (centre = `head` joint, side = 2.0 x head
-  height from shoulder width or body height).  It provides the facial
-  transformation matrix -> head world rotation (converted once to world axes)
-  and 52 blendshape weights.  Gating: a face missing for <= 8 frames holds the
-  head rotation and expression, then the expression fades over 6 frames;
-  yaw > 60 deg or pitch > 40 deg (turned away) holds the last valid head
-  rotation for a converted face (weight 0 if the previous frame was not a
-  valid face) and fades the expression.  The
+  joints (`<side>_<finger>_<segment>`, 20 per hand; anatomical limits from
+  `tracking.hands.limits`; flex/abduct in the hand frame, twist zero,
+  clamped) smoothed in quaternion space: Savitzky-Golay window 7 (`smooth`)
+  only inside contiguous active runs, then a 30 deg/frame local step cap,
+  then the return SLERP, so a returning hand does not snap.  -> BVH with 64
+  joints (24 body + 40 fingers; channel order ZXY unchanged, one motion row
+  per frame).  `fingers: false` keeps the 24-joint skeleton with only the
+  wrist palm twist.  Body-only runs (toggle off) never change.  On the two
+  real clips (provisional, 2 clips, no ground truth, fit fidelity and
+  detection rate only): with the chosen settings (`mode: per_hand_video`,
+  `min_confidence: 0.25`) hand detection L 81.8% / R 49.2% on `dance_street`
+  and L 95.3% / R 99.1% on `dance_urban` (baseline single landmarker:
+  72.2/45.7 and 96.1/97.6 at threshold 0.5).  Targets were >= 85% per hand on
+  `dance_urban`-like footage (met: 95.3/99.1) and >= 70% per hand on
+  `dance_street` (L met 81.8%, R **not met** 49.2%) and < 15% of frames
+  held/faded/relaxed (urban met; street L met, street R **not met**:
+  predicted 37.9% + blend 8.3% + faded 9.2% + relaxed 3.7%).  Finger fit
+  fidelity 3.2-4.0 cm.  Finger tracking from one camera is noisy and limited
+  by hand pixel size (hands are 114-158 px here): fists, blur, hands behind
+  the body, hands crossing each other / near the face fail and become
+  predicted or relaxed.  The GUI draws raw hand landmarks on the video:
+  solid for real detections, dashed (other colours) for predicted / blend /
+  faded / relaxed, and a state strip under the timeline.
+- **Head and face** (`tracking.face.*`, default off; GUI "Head and face"):
+  MediaPipe FaceLandmarker on a head crop from the full-resolution frame
+  (centre = `head` joint, side = 2.0 x head height from shoulder width or
+  body height).  It provides the facial transformation matrix -> head world
+  rotation (converted once to world axes) and 52 blendshape weights.  Gating:
+  a face missing for <= 8 frames holds the head rotation and expression, then
+  the expression fades over 6 frames; yaw > 60 deg or pitch > 40 deg (turned
+  away) holds the last valid head rotation for a converted face (weight 0 if
+  the previous frame was not a valid face) and fades the expression.  The
   head/neck fit (`mocap/skeleton/head_fit.py`) twists `head` about its rest
   bone axis (neck/head positions unchanged) and `neck` by `neck_blend` 0.5 of
   it (capped at `max_twist_deg` 45); `head_top` follows the face pitch/roll.
   Blendshape weights are exported next to the BVH as `<name>.face.json` and
   `<name>.face.csv` (`tracking.face.export`); BVH itself has no blendshape
-  channels.  On the two real clips: face detected on 99.3% / 99.7% of frames,
-  3 / 1 frames without a face, 5 turned-away frames on `dance_street`; head
-  twist max 45 deg (capped) and 45 deg.  Not validated on enough clips: off
-  by default.
+  channels.  GUI: face outline (jaw, brows, eyes, lips, nose) drawn on the
+  video overlay, live blendshape-bar panel under the timeline following
+  scrub/playback, and a 3D head gizmo in the 3D view driven by the head
+  rotation from the BVH.  On the two real clips: face detected on 99.3% /
+  99.7% of frames, 3 / 1 frames without a face, 5 turned-away frames on
+  `dance_street`; head twist max 45 deg (capped) and 45 deg.  The blendshape
+  values are not validated against a reference; off by default until
+  validated on more clips.  Models: the GUI header shows "Hands: ON/OFF
+  (model found/ MODEL MISSING)"; a stage whose model file is missing is not
+  run — the GUI refuses with the download command and the startup check /
+  Quality tab say so (`python scripts/download_models.py --only hands|face`).
 
 ## Samples status
 
@@ -327,6 +358,42 @@ output, bench limits). Paths inside it resolve against the project root.
 3. Press Space. The figure should stand upright (rotate the armature 90 deg
    about X if your scene is Z-up) and the limbs visibly swing; the root stays
    near the origin plus the approximate root path (see above).
+
+## Face blendshapes in Blender (`.face.json` -> shape keys)
+
+Run with "Head and face" on: the pipeline writes `<name>.face.json` and
+`<name>.face.csv` next to the BVH (52 ARKit-named blendshape weights per
+frame, `fps` stored in the file). `scripts/blender_apply_face.py` keys them
+onto a mesh:
+
+1. Import the BVH as above (body + head/neck rotation).
+2. Select or create the mesh that should act (e.g. a face mesh with an
+   ARKit-named shape-key set: `jawOpen`, `mouthSmileLeft`, ... or Blender
+   `.L`/`.R` names). The mesh needs an armature modifier only if you also
+   want the head to follow the BVH; the shape-key curves are independent of it.
+3. Either in Blender: open the Scripting workspace, open
+   `scripts/blender_apply_face.py` in the Text Editor, set
+   `FACE_JSON = r"C:/path/clip.face.json"` and `MESH_NAME = "FaceMesh"` at the
+   top of the file, then Run Script. Or headless:
+
+   ```powershell
+   blender --background scene.blend --python scripts/blender_apply_face.py -- --face C:/path/clip.face.json --mesh FaceMesh
+   ```
+
+   Options: `--start-frame 1` (default 1 = frame 0 of the clip), `--fps` to
+   rescale keyframes to the scene rate, `--suffix-style blender|underscore|none`
+   (ARKit `mouthSmileLeft` -> `mouthSmile.L` / `mouthSmile_L` / exact name),
+   `--no-create-missing` (only drive keys that exist), `--clear-action`.
+   Existing keys with matching names are reused; missing ones are created (so
+   `--no-create-missing` only drives a pre-made ARKit shape-key set).
+4. Set the scene frame rate to the clip fps (30) and press Space. The shape
+   keys play back the expression curves; the head rotation comes from the BVH.
+5. glTF export with morph targets is planned for the glTF milestone (not yet
+   implemented).
+
+Blender is not installed in this environment, so the in-Blender run is
+**unchecked**; the script's name matching, file parsing and keyframing logic
+are covered with a fake `bpy` in `tests/test_hands_face.py`.
 
 ## Recording tips (also the basis for the in-app help)
 
@@ -457,16 +524,24 @@ output, bench limits). Paths inside it resolve against the project root.
   **provisional**: measured on 2 real clips only, no ground truth. Finger
   tracking from a single camera is noisy and limited by hand pixel size;
   fists, motion blur, hands behind the body, hands crossing or in front of
-  the face fail (MediaPipe returns the wrong hand or landmarks), and the
-  hand joints hit the 45 deg/frame cap when tracking is lost and returns.
-  Hand detection rate on `dance_street` is low for the right hand (45.7%).
-  The RTMPose hand backend was evaluated and rejected (always returns a
-  pose, ~2.4x slower, 2x jitter, no 3D).  Head/face is off until validated
-  on more clips; the blendshape files are a separate JSON/CSV sidecar (BVH
-  cannot carry them; glTF morph targets do not exist yet).  Hand/face
-  models are optional downloads (`scripts/download_models.py --only hands`
-  / `--only face`) and their weights need a model-card check before
-  commercial bundling (see `MODELS.md`).
+  the face fail (MediaPipe returns the wrong hand or landmarks); such frames
+  are flagged by the shape check, rejected if the score is low, or predicted
+  / faded / relaxed.  Hand detection rate on `dance_street` is still low for
+  the right hand (49.2% with the chosen per-hand VIDEO mode at threshold
+  0.25, up from 45.7%); the >= 70% target per hand there is **not met** and
+  the non-real-frame target (< 15%) is **not met** for the right hand
+  (predicted 37.9% + blend 8.3% + faded 9.2% + relaxed 3.7%).  The RTMPose
+  hand backend was evaluated and rejected (always returns a pose, ~2.4x
+  slower, 2x jitter, no 3D); upright crop rotation, predicted-centre crops,
+  IMAGE mode and rejecting implausible detections were all A/B tested and
+  are off by default (worse detection or flicker — see `docs/DECISIONS.md`).
+  Head/face is off until validated on more clips; the blendshape files are a
+  separate JSON/CSV sidecar (BVH cannot carry them; glTF morph targets do
+  not exist yet) and `scripts/blender_apply_face.py` keys them onto a Blender
+  mesh (the in-Blender run is unchecked — Blender is not installed here).
+  Hand/face models are optional downloads (`scripts/download_models.py
+  --only hands` / `--only face`) and their weights need a model-card check
+  before commercial bundling (see `MODELS.md`).
 - GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
   (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
   457 frames of dance_street, removed on exit).  It is a lossy downscaled copy

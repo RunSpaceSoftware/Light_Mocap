@@ -186,11 +186,12 @@ class KeypointOverlay:
 
     def __init__(self, keypoints2d: np.ndarray | None, confidence: np.ndarray | None,
                  conf_gate: float = 0.3, cache: int = MAX_BUFFER,
-                 hands: dict | None = None):
+                 hands: dict | None = None, face: dict | None = None):
         self.kp = keypoints2d
         self.conf = confidence
         self.conf_gate = conf_gate
         self.hands = hands
+        self.face = face
         self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._max = max(2, min(int(cache), MAX_BUFFER))
 
@@ -198,22 +199,21 @@ class KeypointOverlay:
         if img is None:
             return None
         has_kp = self.kp is not None and index < len(self.kp)
-        if not draw or (not has_kp and not self.hands):
+        has_face = bool(self.face) and self.face.get("pts") is not None
+        if not draw or (not has_kp and not self.hands and not has_face):
             return img
         hit = self._cache.get(index)
         if hit is not None:
             self._cache.move_to_end(index)
             return hit
-        from .preview import draw_keypoints
+        from .preview import draw_face_frame, draw_hands_frame, draw_keypoints
 
         if has_kp:
             cf = self.conf[index] if self.conf is not None and index < len(self.conf) else None
             out = draw_keypoints(img, self.kp[index], cf, self.conf_gate,
-                                 hands=self.hands, frame_index=index)
+                                 hands=self.hands, frame_index=index, face=self.face)
         else:
-            from .preview import draw_hands_frame
-
-            out = draw_hands_frame(img, self.hands, index)
+            out = draw_face_frame(draw_hands_frame(img, self.hands, index), self.face, index)
         self._cache[index] = out
         while len(self._cache) > self._max:
             self._cache.popitem(last=False)
