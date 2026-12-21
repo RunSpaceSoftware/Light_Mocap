@@ -136,6 +136,61 @@ def _min_rot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
     return np.eye(3) + s * K + (1.0 - c) * (K @ K)
 
 
+def _min_rot_v(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Vectorised `_min_rot`: minimal rotation taking unit u to unit v for
+    (..., 3) inputs -> (..., 3, 3).  Opposite vectors get a half turn about
+    a perpendicular axis like the scalar version."""
+    u, v = np.broadcast_arrays(np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64))
+    u = u / np.maximum(np.linalg.norm(u, axis=-1, keepdims=True), _EPS)
+    v = v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), _EPS)
+    c = np.clip(np.sum(u * v, axis=-1), -1.0, 1.0)
+    ax = np.cross(u, v)
+    s = np.linalg.norm(ax, axis=-1)
+    k = ax / np.maximum(s, 1e-300)[..., None]
+    z = np.zeros_like(s)
+    K = np.stack([np.stack([z, -k[..., 2], k[..., 1]], axis=-1),
+                  np.stack([k[..., 2], z, -k[..., 0]], axis=-1),
+                  np.stack([-k[..., 1], k[..., 0], z], axis=-1)], axis=-2)
+    out = np.eye(3) + s[..., None, None] * K + (1.0 - c)[..., None, None] * (K @ K)
+    opp = (s < 1e-8) & (c < 0.0)
+    if np.any(opp):
+        uu = u[opp]
+        alt = np.where(np.abs(uu[:, 0:1]) < 0.9, np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+        a = np.cross(uu, alt)
+        a = a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), _EPS)
+        out[opp] = 2.0 * a[:, :, None] * a[:, None, :] - np.eye(3)
+    return out
+
+
+def _twist_align_v(R: np.ndarray, rest_vec: np.ndarray, cur_vec: np.ndarray,
+                   bone_cur: np.ndarray) -> np.ndarray:
+    """Vectorised `_twist_align` (broadcast over leading axes): roll R about
+    bone_cur so R @ rest_vec lines up with cur_vec; degenerate cases return
+    R unchanged, exactly like the scalar version."""
+    R = np.asarray(R, dtype=np.float64)
+    a_raw = np.asarray(bone_cur, dtype=np.float64)
+    na = np.linalg.norm(a_raw, axis=-1, keepdims=True)
+    a = np.where(na > _EPS, a_raw / np.maximum(na, _EPS), 0.0)
+    rest_v = np.broadcast_to(np.asarray(rest_vec, dtype=np.float64), R.shape[:-2] + (3,))
+    tp0 = np.einsum("...ij,...j->...i", R, rest_v)
+    tp = tp0 - a * np.sum(a * tp0, axis=-1, keepdims=True)
+    cur_v = np.asarray(cur_vec, dtype=np.float64)
+    tc = cur_v - a * np.sum(a * cur_v, axis=-1, keepdims=True)
+    ntp = np.linalg.norm(tp, axis=-1)
+    ntc = np.linalg.norm(tc, axis=-1)
+    ok = (ntp >= 1e-6) & (ntc >= 1e-6)
+    tp = tp / np.maximum(ntp, 1e-300)[..., None]
+    tc = tc / np.maximum(ntc, 1e-300)[..., None]
+    ang = np.arctan2(np.sum(a * np.cross(tp, tc), axis=-1), np.sum(tp * tc, axis=-1))
+    z = np.zeros_like(ang)
+    K = np.stack([np.stack([z, -a[..., 2], a[..., 1]], axis=-1),
+                  np.stack([a[..., 2], z, -a[..., 0]], axis=-1),
+                  np.stack([-a[..., 1], a[..., 0], z], axis=-1)], axis=-2)
+    Rr = (np.eye(3) + np.sin(ang)[..., None, None] * K
+          + (1.0 - np.cos(ang))[..., None, None] * (K @ K)) @ R
+    return np.where(ok[..., None, None], Rr, R)
+
+
 def _rot_about(axis: np.ndarray, angle: float) -> np.ndarray:
     k = _norm(axis)
     K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
@@ -282,6 +337,27 @@ def _fk(euler: np.ndarray, offsets: np.ndarray, skel: SkeletonDef, root_pos: np.
         par = par_list[j]
         rot[j] = rot[par] @ euler_to_matrix(euler[j], skel.channels)
         pos[j] = pos[par] + rot[j] @ offsets[j]
+    return pos
+
+
+def _fk_batch(euler: np.ndarray, offsets: np.ndarray, skel: SkeletonDef,
+              root_pos: np.ndarray | None = None, parents: list[int] | None = None) -> np.ndarray:
+    """Vectorised forward kinematics over all frames (same convention as
+    _fk: pos[j] = pos[par] + rot[j] @ offset[j], rot[j] = rot[par] @
+    local[j]; local rotations in euler).  euler (T, J, 3) radians, offsets
+    (J, 3), root_pos (T, 3) or None (zeros); returns (T, J, 3)."""
+    eu = np.asarray(euler, dtype=np.float64)
+    off = np.asarray(offsets, dtype=np.float64)
+    par_list = list(skel.parents if parents is None else parents)
+    T, J = eu.shape[:2]
+    loc = euler_to_matrix(eu, skel.channels)                  # (T, J, 3, 3)
+    rot = np.empty((T, J, 3, 3))
+    pos = np.zeros((T, J, 3))
+    for j in range(J):
+        par = par_list[j]
+        rot[:, j] = loc[:, j] if par < 0 else rot[:, par] @ loc[:, j]
+        pos[:, j] = (root_pos if (root_pos is not None and par < 0) else pos[:, par]) \
+            + rot[:, j] @ off[j]
     return pos
 
 
@@ -567,10 +643,7 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
         # by more than `max_step_deg` (default 59) in one frame
         loc = _limit_local_steps(loc, max_deg=float((smooth or {}).get("max_step_deg", 59.0)))
 
-    euler_raw = np.empty((T, J, 3))
-    for t in range(T):
-        for j in range(J):
-            euler_raw[t, j] = matrix_to_euler(loc[t, j], skel.channels)
+    euler_raw = matrix_to_euler(loc, skel.channels)
     # continuous Euler output: per joint and frame the equivalent triple
     # closest to the previous frame (both Tait-Bryan solutions plus +-2*pi
     # shifts), so a rotation passing gimbal lock no longer makes a channel
@@ -588,7 +661,7 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
         # positions are root-relative; shift the targets by the root path so
         # FK and fit errors include the estimated root motion
         target = p + root_path[:, None, :]
-    fitted = np.stack([_fk(euler[t], rest_offsets, skel, root_path[t]) for t in range(T)])
+    fitted = _fk_batch(euler, rest_offsets, skel, root_path)
     fit_err = np.linalg.norm(fitted - target, axis=2) * 100.0
     err = float(fit_err.mean())
     per_joint = {skel.joints[j]: float(fit_err[:, j].mean()) for j in range(J)}

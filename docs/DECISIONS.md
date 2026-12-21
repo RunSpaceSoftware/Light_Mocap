@@ -2,6 +2,149 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part D: repo hygiene, person selection, speed, Windows one-folder build
+
+**What changed.** (D1) Repo hygiene: `README.md` is a short front page with
+`**License: to be decided by the owner**` (no licence chosen by the agent);
+long-form content moved to `docs/STATUS.md`, `docs/KNOWN_LIMITS.md`,
+`docs/USER_GUIDE.md`; new `THIRD_PARTY.md` (dependency/runtime licence table);
+a samples/test-asset inventory with provenance and redistribution notes is in
+`docs/STATUS.md` -> "Samples and test assets inventory (Step 9 Part D)".  No
+file in `samples/` or `docs/screenshots/` was deleted; the open question
+(git-lfs vs removing the OpenMMLab-derived `walk_*.mp4` clips and the
+real-footage screenshots from the public repo) is left to the owner.  The
+clean-clone test found a repo-hygiene bug: the `.gitignore` rule `_*` also
+matched every Python package `__init__.py` and `mocap/gui/__main__.py`, so a
+fresh clone had no `mocap/__init__.py` (`mocap.__version__`, `python -m mocap.gui`
+broken).  Rule narrowed to `/_*` (repo-root scratch only) and the 9 files are
+tracked.  Clean-clone result (fresh `git clone`, no models): **209 passed, 26
+skipped (model-dependent tests), 0 failed**; the first clean-clone run failed
+3 model-dependent tests (header message case, propagation/lifter tests needing
+a real model file) and they now use a dummy model path + fakes.  In the clean
+clone `mocap people` without models exits 1 with the "Model file not found ...
+Run the model setup script first" message, and the frozen exe worker without
+models emits `MissingModelError` with the same message.
+(D2) Person selection: `mocap/person.py` (`PersonTracker`, IoU/centre-distance
+box matching, `lost` / `reacquired` states, `pick_candidate`), backends accept
+`person=(x, y)` in analysis-frame pixels and remember the selected candidate;
+`mocap people <video>` lists the people on frame 0 with **display-video**
+centres for `--person x,y`; `mocap run --person x,y` / `run_pipeline(...,
+person=...)` selects the candidate nearest (or containing) that point,
+falls back to the largest candidate if none was found on frame 0, and reports
+identity continuity in `result.person_report` (state counts, `frames_lost`,
+`reacquired`, `max_lost_run_observations`, `first_candidates`,
+`selected_index`) with warnings when frames were lost or re-acquired.
+Config block `person:` (`select`, `max_center_shift: 0.75`, `min_iou: 0.05`,
+`reacquire_after: 2`, `candidate_poses: 5`); the MediaPipe backend runs
+`num_poses_select: 3` candidates when a person point is given (`num_poses: 1`
+otherwise).  GUI: the first-frame preview shows the detected people boxes
+(`_VideoLabel`, worker `people` job so models stay out of the GUI process);
+clicking a person selects that candidate (highlighted, `person_label`,
+**Clear** button, `BatchItem.person` passed to the worker job as `person`).
+(D3) Speed: vectorised the per-frame loops in `hand_fit.apply_hands`
+(finger fit over all frames/fingers with `_min_rot_v`, `_twist_align_v`,
+`_clamp_hinge_v`, `_clamp_flex_abduct_v`, `_cap_flex_deg_v`, per-joint chain
+with the foreshortened hold applied before children, `_fk_batch` for FK),
+`fit.fit_rotations` utilities (`_fk_batch`, `_min_rot_v`, `_twist_align_v`,
+`matrix_to_euler(loc)` in one call), `head_fit.apply_face` (`_fk_batch`),
+`wrist_fit._median_outlier` (incremental sorted window, same median semantics)
+and `rotations.continuous_euler` (vectorised over joints for n >= 8; scalar
+path kept for small skeletons).  (D4) Windows one-folder PyInstaller build:
+`scripts/build_gui_windows.ps1` no longer copies `models\` and fails the build
+if any `.task`/`.onnx` ends up in `dist\LightMocap`; `mocap/config.py`
+`project_root` resolves next to `LightMocap.exe` when `sys.frozen` (models/,
+samples/, outputs/ live beside the exe, not inside `_internal`);
+`mocap/model_download.py` is the single download implementation shared by
+`scripts/download_models.py` and the GUI; first-run dialog (MainWindow
+`_first_run_models`): when the MediaPipe pose/hand/face models (or the RTMPose
+models when that backend is selected) are missing, a dialog lists them and the
+path, with **Download now** (runs in a background thread, logs to the Log tab,
+refreshes the Quality rows) / **Later** (no network); `--smoke` /
+`--smoke-out` in `mocap.gui.app` write a launch report (paths, model status,
+dialog text) and exit for testing the frozen build on a clean folder.
+
+**Measured — D2 person selection (provisional, synthetic two-person test clips
+`tmp/partd/two_person.mp4` and `two_person_drop.mp4` built from the real
+clips, 180 frames, 1280x720).**  `mocap people` found 2 people on frame 0
+(centres 329,273 and 969,273 display px; boxes 232,10-427,536 and
+875,10-1064,536, scores 0.944 / 0.876).  Selection + identity on
+`two_person.mp4`: `--person 329,273` -> 180/180 detected, 180 frames tracked,
+0 lost, 0 re-acquired (mean keypoint x 219.7 analysis px = left person);
+`--person 969,273` -> 180/180, 0 lost, 0 re-acquired (mean x 659.9 = right
+person); both `first_candidates: 2`.  `two_person_drop.mp4` (right person
+leaves the frame and returns): selecting the right person -> 180/180
+detected, 178 frames tracked, 1 frame lost, 1 re-acquisition, max lost run 2
+observations, warnings "could not be matched in 1 of 180 frames" and
+"re-acquired 1 time(s) ... identity not verified"; selecting the left person
+-> 180/180, 0 lost.  Auto (no selection, single-pose MediaPipe) found only
+one face on frame 0 (`first_candidates: 1`) and on the drop clip lost one
+frame and re-acquired once.  Limits: identity is a box-continuity heuristic
+(no re-identification model / appearance features); a re-acquisition is
+flagged, never verified; single-pose default mode cannot see a second person.
+
+**Measured — D3 speed (same machine, cached 9000-frame 5-min 1080p synthetic
+stress result `tmp/partd/stress_res.pkl`, export path `export_bvh`).**
+
+| Stage | Before (HEAD 4870581) | After | Factor |
+| --- | --- | --- | --- |
+| `apply_hands` (64-joint fit, 9000 frames) | 84.52 s | 22.48 s | 3.76x |
+| `apply_face` (9000 frames) | 15.82 s profiled (11.1 s section timing) | 1.19 s | ~9-13x |
+| `export_bvh` total (camera motion + root motion + M4 + fit + hands + face + rest pose + BVH/face files) | 221.90 s | 125.08 s | 1.77x |
+| leftover hot spots (unchanged) | `camera_motion` 46 s (cv2 decode of 9000 1080p frames ~34 s + resize/flow), `fit_rotations` ~20 s, face/blendshape sidecar files | | |
+
+Output identity: the optimized BVH written for the stress result is
+numerically identical to the committed baseline
+(`tmp/partd/stress_before.bvh` vs `stress_prof.bvh`): same joints/parents,
+offsets max diff 0.0, root max diff 0.0, Euler max abs diff 0.0 deg, world
+rotation matrices 0.0, FK positions 0.0 m, independent-parser FK 0.0 m (the
+only byte difference is one `-0.000000` vs `0.000000` minus-zero).  The
+optimized `apply_hands` vs the committed reference run on the same stress
+inputs: positions max diff 9.7e-16 m, rotation matrices 2.2e-14, offsets and
+targets 0.0, `fit_error_cm` identical (4.427972718760362 cm); Euler raw
+max diff 6.02 only because `continuous_euler` picks equivalent 2*pi
+representations (same rotations).  `apply_face` vs reference: 0.0 diff
+(euler, matrices, positions).  Bugs found while comparing with the committed
+reference (both in the rewritten `apply_hands`): (1) `wres` and `ratio` in the
+second per-side loop were not re-read from `prep[side]` and leaked the last
+side (right hand's wrist rotation and foreshortening ratio were applied to the
+left hand) — caught by per-side comparison (col0 diff 0.338, fingers 0.705),
+fixed; (2) the foreshortened-frame hold must be applied before the joint
+feeds its children (`parent_W[name] = parent_Wj @ Lc`), not after the chain —
+caught by the foreshortened synthetic case (0.349), fixed and re-verified to
+1e-15.  Regression tests: `tests/test_speed_helpers.py` (FK batch vs scalar
+1e-12, `_min_rot_v`/`_twist_align_v`/clamp/cap helpers vs scalar 1e-12,
+`continuous_euler` vector vs scalar 1e-12 and same rotations,
+`_median_outlier` vs the naive running-median reference on random windows/
+masks, and `apply_hands` left/right independence).
+
+**Measured — D4 Windows one-folder build + clean-folder launch.**
+`python -m PyInstaller` 6.22.3 (build tool only, installed via pip; not a
+runtime dependency), `scripts/build_gui_windows.ps1` -> `dist\LightMocap\`
+(548 MB), **no models**: 0 `.task`/`.onnx` files in the bundle (the
+build script now checks and removes a stale `models\` folder).  The MediaPipe
+native DLLs (`mediapipe\tasks\c\*.dll`) are required: the first build (457 MB,
+without mediapipe data) failed
+in the worker with `ModuleNotFoundError: No module named 'mediapipe.tasks.c'`
+when loading a model; the build now passes `--collect-data mediapipe
+--collect-submodules mediapipe.tasks --collect-binaries mediapipe` (plus
+`rtmlib` data).  Launch test on a clean copy `tmp\clean_dist\LightMocap\`
+(no `models\`): `LightMocap.exe --offscreen --smoke --smoke-out ...` exited 0,
+reported `frozen=True`, config in `_internal\mocap\config.yaml`, project_root
+= the folder next to the exe, all three first-run models MISSING under
+`<exe folder>\models\`, the first-run dialog appeared ("Download models (one
+time)") listing the three MediaPipe models, tracking status "MODEL MISSING".
+With the three MediaPipe models copied into `<exe folder>\models\`: no modal
+dialog, models found, tracking status "model found".  Frozen worker job
+(`LightMocap.exe --worker --job ...`) on `samples/synthetic_walk.mp4` run from
+the clean folder (models next to the exe): exit 0, 180 frames, BVH written
+(140,994 B) and **byte-identical** to the existing
+`samples/synthetic_walk.bvh` baseline (generated locally before Part D; it is
+gitignored).  Not verified: the actual model download inside the frozen GUI
+(network download was not run from the exe here; the shared
+`mocap/model_download.py` path is tested offline with `file://` URLs in
+`tests/test_model_download.py`), code signing, an installer, and running the
+frozen exe on a second PC without Python installed.
+
 ## Step 9 — Part C: GUI export section, shared export options, BVH/glTF/retarget round-trip, Batch .glb
 
 **What changed.** The **Export & Compare** tab now has an **Export** box:
@@ -215,7 +358,7 @@ measured normal through 176 deg wraps and the finger step cap was 30 deg
 ### Synthetic regression tests (	ests/test_hand_orientation.py, 7 tests)
 
 Known wrist sweeps (twist +-100 deg crossing edge-on 6 times; +-70 deg with
-5 spikes of +165 deg; noise 4 deg), full pply_hands on a 90-frame sweep
+5 spikes of +165 deg; noise 4 deg), full apply_hands on a 90-frame sweep
 with fingers, and a camera-pointing hand with sharp finger curl: no twist wrap
 flips, no palm sign flips, |twist| <= 90 + 0.5, per-frame step <= 20 deg
 (wrist/finger) and <= 12 deg on foreshortened frames (pairwise), twist error
@@ -229,11 +372,11 @@ plot_capture smoke-tested (PNG written).
 samples/real/hands_gestures.mp4 does not exist here.  The labels template
 with placeholders is docs/validation_labels_hands_gestures.json (same
 gesture timestamps as docs/validation_labels_example.json plus three
-events: wrist_rotation palm up -> palm down slow, ingers_at_camera,
+events: wrist_rotation palm up -> palm down slow, fingers_at_camera,
 hands_crossing).  scripts/validate_hands_dynamics.py --labels
 docs/validation_labels_hands_gestures.json --out validation_out scores those
 events from the same diagnostics (twist range/flips, foreshortened frames,
-finger step on them, bend flips, detection per side) after alidate_hands_face.py
+finger step on them, bend flips, detection per side) after validate_hands_face.py
 scores the finger-state gestures; the script also takes --from-capture npz
 so the scoring path is tested on a real clip's capture (	mp/ab/).  Agreement
 with labelled gestures is **not measured yet**.

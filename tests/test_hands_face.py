@@ -928,7 +928,7 @@ def test_tracking_model_status_and_missing_model_refusal(tmp_path):
         assert st[key]["download"] == f"python scripts/download_models.py --only {key}"
         assert "enabled" in st[key] and "found" in st[key] and st[key]["model"]
     msg = tracking_model_message(st)
-    assert "Hands: OFF" in msg and "Face: OFF" in msg and "model" in msg
+    assert "Hands: OFF" in msg and "Face: OFF" in msg and "model" in msg.lower()
     # point the model at a non-existing file: found False, message says missing
     cfg2 = load_config()
     cfg2["tracking"]["hands"]["model"] = str(tmp_path / "nope.task")
@@ -1327,7 +1327,7 @@ def test_fist_neighbour_gap_uses_fist_rest_pose():
     assert tr["state"][0] == STATE_RELAXED
 
 
-def test_long_hand_gap_propagation_is_bounded():
+def test_long_hand_gap_propagation_is_bounded(tmp_path):
     """The propagation buffer only takes the frames near the seeds, so a long
     gap (a person leaving the frame) does not buffer the whole video."""
     import copy
@@ -1336,6 +1336,10 @@ def test_long_hand_gap_propagation_is_bounded():
     cfg = copy.deepcopy(load_config())
     cfg["tracking"]["hands"]["propagation"].update({"enabled": True, "max_gap": 45,
                                                     "fwd_frames": 3, "bwd_frames": 2})
+    # the landmarker is faked below; only the existence check needs a file
+    dummy = tmp_path / "hand_landmarker.task"
+    dummy.write_bytes(b"fake")
+    cfg["tracking"]["hands"]["model"] = str(dummy)
     n = 60
     p = _synthetic_hand_px(0.0)
     rec = _hand_rec(p, "r")

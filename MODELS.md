@@ -1,8 +1,13 @@
 # Models
 
 Every model used or planned, with source, license and usage restrictions.
-Nothing is downloaded at runtime; `scripts/download_models.py` is the only
-network step (`--only mediapipe|rtmpose|lifter|hands|face` to fetch one backend).
+Nothing is downloaded at runtime; the network is touched only by an explicit
+model download: `scripts/download_models.py` (`--only mediapipe|rtmpose|lifter|hands|face`)
+or the GUI first-run dialog (**Download now**), both calling
+`mocap/model_download.py`.  In the Windows one-folder build
+(`dist\LightMocap\`) **no models are bundled**: the first-run dialog downloads
+the MediaPipe pose/hand/face models into `<exe folder>\models\` (the
+research-only lifter ONNX files are not offered there).
 
 ## In use
 

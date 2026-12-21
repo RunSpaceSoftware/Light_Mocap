@@ -1,0 +1,214 @@
+# Known limits
+
+Be honest about these.  Fit fidelity (FK round-trip error against the
+detector's own output) is NOT accuracy against ground truth; no ground-truth
+motion data exists in this project.  Anything measured on fewer than 3 real
+clips is **provisional**.  Synthetic-clip results are labelled as such.
+
+
+- Monocular depth is ambiguous for forward/back motion. The **root motion is
+  approximate** (2D hip position + body-scale pinhole model, Y = 0, assumed
+  static camera and 1.6 m body height); it is not measured translation. The
+  camera-motion diagnostic measures 2D image-space background flow (pan px,
+  zoom factor, roll deg); it is not 3D camera tracking, its moving-camera
+  thresholds are provisional (calibrated on one real static clip plus a
+  warped copy), and it needs the person box (without keypoints the subject's
+  motion leaks in); flat/featureless backgrounds make it inconclusive.
+- No ground-truth motion data exists here. Fit error is round-trip fidelity
+  to the detector's own 3D (MediaPipe) or lifted 3D (RTMPose) target, **not**
+  accuracy against ground truth. Do not read it as mocap accuracy.
+- RTMPose is 2D only (`rtmlib` Halpe-26); its 3D comes from the M3 temporal
+  lifter (MotionBERT-Lite by default, VideoPose3D optional) or the legacy
+  pinhole lift (FOV 60 deg, body height 1.6 m). On the synthetic clip the
+  lifter is far better than the pinhole lift for 3D consistency (bone-length
+  CV 0.179 vs 0.320 raw, fit error 2.15 vs 4.02 cm, stretch 1.007 vs 1.071)
+  and gives a cleaner BVH (max rotation step 26.3 vs 55.9 deg for MediaPipe),
+  but RTMPose's 2D is still noisier than MediaPipe's (2D jitter 10.4 vs 2.9 %
+  body height raw) and the lifter adds ~0.4 s per 180-frame clip. RTMPose-m
+  runs at ~52-54 FPS here (well above the 20 FPS fallback threshold, so the s
+  fallback did not trigger on this clip). **The lifter weights (MotionBERT,
+  VideoPose3D) are trained on Human3.6M and are research-only** — see
+  `MODELS.md`; use them for evaluation only.
+- The lifter predicts H36M-17 only: heels, toes and hands are attached from
+  the pinhole lift's parent→child offsets (scaled to the model's metric
+  scale). Foot/hand bones are therefore the least reliable part (toe bone
+  length CV ~0.5–0.6 raw, many bone-length outlier flags), and the M4
+  joint-limit clamps bite hard on its targets (knee 170 deg on 388 frames,
+  elbow limits on 154 frames of dance_street); the M4 ground plane assumes
+  the lowest foot point is on the floor, so imprecise lifter feet move the
+  whole body vertically.
+- M4 ground/feet/limits (default on, `m4.enabled`): the floor comes from the
+  lowest foot points (1st percentile), so a clip where the feet are never
+  both on the ground / a jump clip is not modelled specially — the crouch
+  compensation pulls the body down whenever a foot is within 12 cm of the
+  floor (clamped to 15 cm).  Contact detection uses the **root-relative**
+  3D speed (<= 0.15 m/s, 3D), so real forward walking at > 0.15 m/s relative
+  to the hips is not detected as planted and gets no anti-skate; in-place
+  motion (the real clip, marching) works.  On `dance_street.mp4` MediaPipe
+  only the toe points ever qualify as contact (heels stay 8-12 cm above the
+  floor).  Anti-skate holds the lock frames to < 2 cm/s with MediaPipe
+  (max 0.000 m/s) but NOT fully with RTMPose+lifter (median 0.000, p90 0.023,
+  max 0.242 m/s: two feet locked at once with conflicting drift and a nearly
+  straight leg, the root plan takes the average and the leg IK hits its
+  length clamp).  The touch-down / lift-off frames at the edges of a lock and
+  short contact runs (< 3 frames) are not locked and still move (all contact
+  frames after M4: median 0.025 m/s, max 0.148 m/s with MediaPipe).  Joint
+  limits were verified on synthetic poses only (knee 10->15 deg, elbow
+  179.9->165 deg, flip 172->70 deg/frame, torso 70->55 deg); on the real clip
+  with MediaPipe they did not trigger at all.  These thresholds are
+  **provisional** (one real clip + one synthetic clip).  The GUI "Ground and
+  feet" checkbox turns all of M4 off (`m4.enabled: false`); the M4 report is
+  in `result.m4`, the metrics JSON and the `mocap compare` report.
+- The lifter's 3D is root-relative with a per-window crop-scale normalisation
+  (MotionBERT); absolute metric scale comes from the pinhole body-height
+  estimate (FOV 60 deg, 1.6 m), not from the model. Depth (z) is monocular
+  and unverified against real motion capture; fast motion outside the
+  training distribution (or unusual camera angles) may fail silently.
+- VideoPose3D was measured on the same clip: fit 4.85 cm, stretch 0.987,
+  lifter time ~0.56 s per 180 frames on OpenVINO CPU (vs 0.40 s for
+  MotionBERT-Lite on OpenVINO GPU); it is selectable but MotionBERT-Lite is
+  the default lifter.
+- RTMPose's 2D landmarks are noisier and it occasionally mirrors the whole
+  pose for a stretch of frames (left/right labels swapped). The backend
+  detects the flip against the previous frame's hip-line side and mirrors the
+  pose back; remaining per-limb swaps are caught by the cleanup outlier
+  rejection and gap fill.
+- 2D cleanup (confidence gate 0.3, temporal outlier rejection, cubic gap fill
+  up to 8 frames, One Euro min_cutoff 1.0 / beta 0.05) reduces jitter but
+  cannot recover detail hidden by the detector.
+- Rotation smoothing is quaternion-space Savitzky-Golay on world rotations
+  with a hard 59 deg/frame local step cap; fast motion above that cap is
+  slowed at the clamp frames rather than preserved exactly.
+- Twist (roll about each bone) is only defined where there is a twist
+  reference (torso shoulder line, knee/elbow bend-plane normal); straight
+  limbs are swing-only. Hands and head have no twist source.
+- MediaPipe's tracking filter drops a few frames on some clips (e.g. the
+  rotated sample: 31/180).
+- Old `samples/walk_*.mp4` are a looped still (speed tests only).
+- Real clip `samples/real/dance_street.mp4` (first real clip): the camera is
+  static (background flow: pan 3.9% w, zoom 0.4%), the apparent body size
+  drifts 14% (MediaPipe) / 20% (RTMPose+lifter) because the subject moves
+  towards the camera, so root motion on it is still approximate (assumes
+  known body height) but the camera-motion caveat does not apply;
+  MediaPipe's bone-length max CV after cleanup+smooth is 0.818 (a few
+  severe outlier frames).  Neither backend has a true rotation step > 50 deg
+  (max 18.9 / 36.2 deg).  The Euler channel output can still show a
+  single-frame jump > 60 deg at a gimbal crossing where no ZXY representation
+  avoids it (mediapipe 2 frames, max 76.9 deg; rtmpose 1 frame, 99.4 deg —
+  the DP is the brute-force optimum there).  RTMPose+lifter's feet/hands
+  still come from the pinhole attachments and its weights are research-only.
+- Real clip `samples/real/dance_urban.mp4` (second real clip): **the camera
+  pans** (pan 33% of width, zoom 1.1%, roll 2.3 deg; ORB homography agrees),
+  so the moving-camera warning is correct and the approximate root path is
+  contaminated by the pan (do not trust root motion on this clip).  M4
+  anti-skate misses its < 2 cm/s target on both backends here (MediaPipe
+  worst lock frame 0.034 m/s on one short r_heel plant f147-150; RTMPose
+  worst 0.546 m/s on f239, 56 of 257 lock frames > 2 cm/s) — short heel
+  plants that overlap a toe plant of the same foot conflict; proposed fix:
+  merge heel+toe into one lock per foot.  The RTMPose BVH can read 6-8 deg
+  beyond the M4 knee/elbow limits after the rotation fit (knee 176-178 deg,
+  elbow 179.5 deg) although the M4 targets were clamped; the MediaPipe BVH
+  stays inside.  RTMPose has a 35 deg/frame r_ankle rotation step at
+  f232-235 caused by the pinhole heel/toe attach on the lifter's swinging
+  foot (not M4, not smoothing; under the 59 deg cap).  MediaPipe wrist/hand
+  keypoints are noisy on this clip (raised hand near the face: 33-96%
+  bone-length deviation at f15-20 and f333-336; cleanup fills them, BVH max
+  step 11.2 deg) — do not trust hands on fast clips.  The baseline 3D
+  detection is otherwise consistent: fit 2.28 cm, 0 frames > 50 deg, feet
+  within 3 cm of the floor on 99% of frames (MediaPipe).  Timing anomaly:
+  one compare run reported a MediaPipe stream loop of 16.3 s vs a 6.8 s
+  bench for the same clip, unreproduced.
+- Hands/fingers and head/face (both optional, off by default) are
+  **provisional**: measured on 2 real clips only, no ground truth. Finger
+  tracking from a single camera is noisy and limited by hand pixel size;
+  fists, motion blur, hands behind the body, hands crossing or in front of
+  the face fail (MediaPipe returns the wrong hand or landmarks); such frames
+  are flagged by the shape check, rejected if the score is low, or predicted
+  / faded / relaxed.  Hand detection rate on `dance_street` is still low for
+  the right hand (49.2% with the chosen per-hand VIDEO mode at threshold
+  0.25, up from 45.7%); the >= 70% target per hand there is **not met** and
+  the non-real-frame target (< 15%) is **not met** for the right hand
+  (predicted 37.9% + blend 8.3% + faded 9.2% + relaxed 3.7%).  The RTMPose
+  hand backend was evaluated and rejected (always returns a pose, ~2.4x
+  slower, 2x jitter, no 3D); upright crop rotation, predicted-centre crops,
+  IMAGE mode and rejecting implausible detections were all A/B tested and
+  are off by default (worse detection or flicker — see `docs/DECISIONS.md`).
+  Head/face is off until validated on more clips; the blendshape files are a
+  separate JSON/CSV sidecar (BVH cannot carry them; glTF morph targets do
+  not exist yet) and `scripts/blender_apply_face.py` keys them onto a Blender
+  mesh (the in-Blender run is unchecked — Blender is not installed here).
+  Hand/face models are optional downloads (`scripts/download_models.py
+  --only hands` / `--only face`) and their weights need a model-card check
+  before commercial bundling (see `MODELS.md`).
+- GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
+  (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
+  457 frames of dance_street, removed on exit).  It is a lossy downscaled copy
+  used for display only (mean abs diff ~3/255 vs the pipeline frame); the BVH,
+  keypoints and numbers always come from the real pipeline.  The proxy build
+  is paid on the first seek/play after opening a clip (frame 0 is read
+  directly from the source); the compare view shows the two backend BVHs at
+  once and raises the GUI process RSS to ~290-320 MB (overhead over the 86 MB
+  startup ~236 MB), close to the 300 MB overhead rule.  GUI playback timing
+  was measured offscreen on this machine (30 fps timeline reached at ~29 fps,
+  3.9 ms/frame single view, 5.1 ms compare view); smoothness on a physical
+  display / real DPI scaling was not verified here (screenshots at
+  QT_SCALE_FACTOR 125 % / 150 % were rendered offscreen).  MP4 previews
+  (`mocap preview`, `mocap compare --preview`) are H.264 yuv420p now and need
+  ffmpeg on PATH for H.264 (the compare preview falls back to mp4v without
+  it).
+- Person selection (`--person x,y`, `mocap people`, GUI click on the
+  first-frame boxes) is a **box-continuity heuristic**, not re-identification:
+  no appearance, face or pose-history model.  Two people crossing/overlapping
+  or leaving and returning can swap identity; the run reports `lost` frames
+  and `reacquired` events (with warnings) but a re-acquisition takes the
+  nearest candidate and **does not verify identity** (`person.reacquire_after`
+  2 misses).  The default single-pose mode (`num_poses: 1`) cannot see a
+  second person at all; a person point switches the MediaPipe landmarker to
+  `num_poses_select: 3`, which is slower per frame.  Measured only on two
+  180-frame synthetic two-person test clips built from the real clips (plus
+  tests), **provisional**; the GUI click selection was exercised in tests on
+  the synthetic clip, not by hand on a real multi-person video.
+- Speed (Part D3) is measured on the cached 9000-frame 1080p synthetic stress
+  result: `export_bvh` 221.9 -> 125.1 s (1.77x), `apply_hands` 84.5 -> 22.5 s,
+  `apply_face` 15.8 -> 1.2 s, outputs identical.  Still slow: `camera_motion`
+  ~46 s (cv2 decode of 9000 1080p frames ~34 s; the decode loop is I/O- and
+  codec-bound), `fit_rotations` ~20 s, face/blendshape sidecar writes.  The
+  speed changes were verified on the stress result and synthetic regression
+  data (positions 9.7e-16 m, rotation matrices 2.2e-14, BVH numerically
+  identical; the stress result carries hand and face tracks, so `apply_hands`
+  and `apply_face` were compared against the committed code on real-data
+  tracks); the Step 8/9 hand/face detection and diagnostics numbers on the two
+  real clips were measured before the speed change and were not re-run.
+- Windows one-folder build (`dist\LightMocap\LightMocap.exe`,
+  `scripts/build_gui_windows.ps1`, PyInstaller 6.22.3): the bundle is ~548 MB
+  (Python + PySide6 + OpenCV + onnxruntime + OpenVINO + mediapipe + rtmlib),
+  **no models** are bundled (the first-run dialog downloads MediaPipe
+  pose/hand/face into `<exe folder>\models\`; the research-only lifter ONNX
+  files are never inside the build).  Verified on this machine only: clean
+  folder launch (`--offscreen --smoke`), dialog text, model-found path, and a
+  frozen worker run on `samples/synthetic_walk.mp4` (BVH byte-identical to the
+  committed one).  **Not verified:** the real download from the frozen GUI
+  (the shared downloader is tested offline via `file://`), the exe on a PC
+  without Python/VC runtime, code signing / SmartScreen, an installer,
+  the frozen GUI's Qt rendering on a physical display, and RTMPose/lifter
+  backends inside the frozen build (rtmlib data is bundled; only the
+  MediaPipe/worker path was run).
+- `mocap/model_download.py` is the only network code in the app (shared by
+  `scripts/download_models.py` and the GUI first-run dialog).  The runtime
+  itself never downloads anything; the dialog only runs when the user clicks
+  **Download now**, and the rest stays offline.  The RTMPose hand model and
+  the two lifter ONNX files are not offered by the dialog (they need
+  `--only hands` / `rtmpose` / `lifter` or manual placement); the lifters are
+  research-only (Human3.6M) and must not be redistributed without the owner's
+  licence decision.
+
+## Recording tips
+
+- Fixed camera on a tripod, 30 or 60 FPS, shutter fast enough to avoid blur.
+- Full body in frame the whole time, with space around the feet.
+- Even lighting, plain background, clothing that contrasts with the
+  background and is not baggy.
+- Camera at chest to waist height, 3 to 5 m away.
+- Portrait or landscape both work; rotated phone videos are handled (OpenCV
+  reports rotation metadata; we disable its auto-rotation and apply it).
+- Keep orientation constant.

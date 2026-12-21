@@ -161,22 +161,51 @@ def _interp_runs(vals: np.ndarray, valid: np.ndarray, active: np.ndarray) -> np.
 
 
 def _median_outlier(a: np.ndarray, window: int, thresh_deg: float, active: np.ndarray) -> np.ndarray:
-    """Replace values differing from the running median by > thresh_deg."""
+    """Replace values differing from the running median by > thresh_deg.
+
+    Exact sliding median over `window` frames restricted to active frames:
+    the sorted window is maintained incrementally (bisect in/out), so the cost
+    per frame is O(w) instead of a fresh np.median call; the median definition
+    (average of the two middle values for even counts) is the same."""
     if window < 3 or len(a) < 3:
         return a
+    a = np.asarray(a, dtype=np.float64)
+    active = np.asarray(active, dtype=bool)
     w = int(window)
     if w % 2 == 0:
         w += 1
     out = a.copy()
     half = w // 2
-    for t in range(len(a)):
-        if not active[t]:
+    from bisect import bisect_left, insort
+
+    n = len(a)
+    act = np.asarray(active, dtype=bool)
+    win: list[float] = []
+
+    def _add(i: int) -> None:
+        if 0 <= i < n and act[i]:
+            insort(win, float(a[i]))
+
+    def _rem(i: int) -> None:
+        if 0 <= i < n and act[i]:
+            v = float(a[i])
+            k = bisect_left(win, v)
+            if k < len(win):
+                win.pop(k)
+
+    for i in range(0, min(half + 1, n)):
+        _add(i)
+    for t in range(n):
+        if t > 0:
+            _rem(t - half - 1)
+            _add(t + half)
+        if not act[t] or not win:
             continue
-        lo, hi = max(0, t - half), min(len(a), t + half + 1)
-        seg = a[lo:hi][active[lo:hi]]
-        if len(seg) == 0:
-            continue
-        med = float(np.median(seg))
+        m = len(win)
+        if m % 2:
+            med = win[m // 2]
+        else:
+            med = 0.5 * (win[m // 2 - 1] + win[m // 2])
         if abs(a[t] - med) > thresh_deg:
             out[t] = med
     return out

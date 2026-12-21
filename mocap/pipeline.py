@@ -23,11 +23,19 @@ from .skeleton.definition import from_config
 from .skeleton.fit import fit_rotations
 
 
-def make_backend(cfg: dict, backend_name: str | None = None) -> PoseBackend:
+def make_backend(cfg: dict, backend_name: str | None = None,
+                 person: tuple[float, float] | None = None) -> PoseBackend:
+    """Create the pose backend.  `person` = point in analysis-frame pixels of
+    the person to track (None = auto: largest person on the first frame)."""
     p = cfg["pose2d"]
     backend = backend_name or p.get("backend", "mediapipe")
+    pcfg = dict(cfg.get("person") or {})
+    pcfg.pop("select", None)
     if backend == "mediapipe":
         m = p["mediapipe"]
+        n_poses = max(1, int(m.get("num_poses", 1)))
+        if person is not None:
+            n_poses = max(n_poses, int(m.get("num_poses_select", 3)))
         return MediaPipeBackend(
             resolve(cfg, m["model"]),
             skeleton=cfg["skeleton"],
@@ -37,6 +45,10 @@ def make_backend(cfg: dict, backend_name: str | None = None) -> PoseBackend:
             use_world_landmarks=m.get("use_world_landmarks", True),
             min_visibility=m.get("min_visibility", 0.5),
             num_threads=resolve_threads(cfg["bench"].get("threads", 4)),
+            num_poses=n_poses,
+            person=person,
+            person_cfg=pcfg,
+            candidate_poses=int(pcfg.get("candidate_poses", 5)),
         )
     if backend in ("rtmpose", "rtmpose_lifter"):
         from .pose2d.rtmpose_backend import RTMPoseBackend
@@ -55,8 +67,50 @@ def make_backend(cfg: dict, backend_name: str | None = None) -> PoseBackend:
             fallback_pose_model=resolve(cfg, m["model_fallback"]) if m.get("model_fallback") else None,
             fallback_pose_input_size=tuple(m.get("fallback_input_size", (192, 256))),
             fps_target=float(m.get("fallback_fps_below", 20)),
+            person=person,
+            person_cfg=pcfg,
         )
     raise ValueError(f"unknown pose2d.backend '{backend}' (supported: mediapipe, rtmpose)")
+
+
+def detect_people(cfg: dict, video: str | Path, frame: int = 0,
+                  backend_name: str | None = None) -> dict:
+    """Detect the people on one frame of `video` (first frame by default).
+
+    Returns {"backend", "frame", "video_size": [w, h], "analysis_size": [w, h],
+    "candidates": [{box, center, score}]} with boxes in analysis-frame pixels.
+    Used by the GUI to show the people to click and by `mocap people`.
+    """
+    from .io import video_reader
+    from .person import to_display_point
+
+    info = video_reader.probe(video, cfg["video"].get("max_side", 960))
+    backend = make_backend(cfg, backend_name)
+    try:
+        rd = video_reader.FrameReader(video, max_side=cfg["video"].get("max_side", 960),
+                                      target_fps=cfg["video"].get("constant_fps"))
+        try:
+            img = rd.get(int(frame))
+        finally:
+            rd.close()
+        cands = backend.people_candidates(img) if img is not None else []
+    finally:
+        backend.close()
+    for c in cands:
+        c["center_display"] = [round(v, 1) for v in to_display_point(c["center"], info)]
+        c["box_display"] = [round(v, 1) for v in _scale_box(c["box"], info)]
+    return {"backend": getattr(backend, "name", str(backend_name or cfg["pose2d"].get("backend"))),
+            "frame": int(frame), "video_size": [int(info.width), int(info.height)],
+            "analysis_size": [int(info.out_width), int(info.out_height)],
+            "candidates": cands}
+
+
+def _scale_box(box, info) -> list[float]:
+    from .person import to_display_point
+
+    x1, y1 = to_display_point((box[0], box[1]), info)
+    x2, y2 = to_display_point((box[2], box[3]), info)
+    return [float(x1), float(y1), float(x2), float(y2)]
 
 
 @dataclass
@@ -108,14 +162,18 @@ class RunResult:
     gltf_report: dict = field(default_factory=dict)     # glTF export info (last export)
     rest_pose_report: dict = field(default_factory=dict)  # BVH rest pose used (tpose | frame0)
     export_report: dict = field(default_factory=dict)   # write_export report (files, read-back)
+    person_report: dict = field(default_factory=dict)   # person selection + identity continuity
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
-                 backend_name: str | None = None, stage=None) -> RunResult:
+                 backend_name: str | None = None, stage=None,
+                 person: tuple[float, float] | None = None) -> RunResult:
     """Process `video` with the configured (or given) backend.
     `progress(done, total)` is optional.  `stage(name, fraction)` is optional
     and reports coarse stage transitions for the GUI (decode, detect, pose,
-    cleanup, fit, export); the CLI passes neither."""
+    cleanup, fit, export); the CLI passes neither.  `person` = (x, y) in
+    display video pixels of the person to track (None = cfg `person.select`,
+    else auto: largest person on the first frame)."""
     used_fallback = False
     tg = cfg["bench"]
     guard = MemoryGuard(tg.get("memory_limit_mb", 3500))
@@ -127,6 +185,15 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
 
     _stage("decode", 0.01)
     info = video_reader.probe(video, max_side)
+    # person selection: point in display video pixels -> analysis frame pixels
+    from .person import to_analysis_point
+
+    pt_disp = person if person is not None else (cfg.get("person") or {}).get("select")
+    if pt_disp is not None and len(pt_disp) >= 2:
+        pt_disp = (float(pt_disp[0]), float(pt_disp[1]))
+    else:
+        pt_disp = None
+    pt_ana = to_analysis_point(pt_disp, info) if pt_disp is not None else None
     target_fps = cfg["video"].get("constant_fps")
     joints = list(cfg["skeleton"]["joints"])
     n_j = len(joints)
@@ -218,7 +285,10 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     times = StageTimes()
     _stage("detect", 0.03)
     t_load = time.perf_counter()
-    backend = make_backend(cfg) if backend_name is None else make_backend(cfg, backend_name)
+    if backend_name is None:
+        backend = make_backend(cfg) if pt_ana is None else make_backend(cfg, person=pt_ana)
+    else:
+        backend = make_backend(cfg, backend_name) if pt_ana is None else make_backend(cfg, backend_name, person=pt_ana)
     trackers = {"hands": None, "face": None}
     if hands_on:
         from .tracking.hands import HandTracker
@@ -249,10 +319,11 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         try:
             times_s = StageTimes()
             t_load = time.perf_counter()
-            backend_s = make_backend(cfg_s, backend_name="rtmpose")
+            backend_s = make_backend(cfg_s, backend_name="rtmpose", person=pt_ana)
             times_s.model_load = time.perf_counter() - t_load
             k2_s, c_s, p_s, h_s, raw_s, rh_s, rf_s, fs_s = decode(backend_s, times_s, None)
             if len(c_s) and int((np.max(c_s, axis=1) >= min_conf).sum()) >= int((np.max(conf, axis=1) >= min_conf).sum()):
+                backend = backend_s
                 kp2d, conf, pos3d, had_3d, raw_pack = k2_s, c_s, p_s, h_s, raw_s
                 raw_hands, raw_face, full_size = rh_s, rf_s, fs_s
                 times = StageTimes(
@@ -277,6 +348,33 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     pos3d = np.stack(pos3d).astype(np.float32)
     n_frames = len(conf)
     warnings: list[QualityWarning] = []
+    person_report = {}
+    try:
+        person_report = dict(backend.person_report() or {})
+    except Exception:  # noqa: BLE001 - the report must never break a run
+        person_report = {}
+    person_report.update({
+        "backend": str(getattr(backend, "name", "") or ""),
+        "selected_display": list(pt_disp) if pt_disp is not None else None,
+        "selected_analysis": list(pt_ana) if pt_ana is not None else None,
+        "video_size": [int(info.width), int(info.height)],
+        "analysis_size": [int(info.out_width), int(info.out_height)],
+    })
+    if pt_disp is not None and int(person_report.get("first_candidates", 0)) == 0:
+        warnings.append(QualityWarning(
+            "Person selection: no person was detected on the first frame; "
+            "the largest person is tracked instead."))
+    lost_p = int(person_report.get("frames_lost", 0))
+    if lost_p > 0:
+        warnings.append(QualityWarning(
+            f"Person identity: the tracked person could not be matched in {lost_p} of "
+            f"{n_frames} frames; tracking continued on the predicted/nearest candidate "
+            "(check the preview)."))
+    reacq_p = int(person_report.get("reacquisitions", 0))
+    if reacq_p > 0:
+        warnings.append(QualityWarning(
+            f"Person identity: re-acquired {reacq_p} time(s) after a gap by taking the "
+            "nearest candidate (identity not verified)."))
     raw_kp2d = kp2d.copy()
     raw_conf = conf.copy()
     raw_pos3d = pos3d.copy()
@@ -540,6 +638,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     res.hand_report = hand_report
     res.face_tracks = face_tracks
     res.face_report = face_report
+    res.person_report = person_report
     return res
 
 

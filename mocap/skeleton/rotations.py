@@ -183,6 +183,40 @@ def continuous_euler(angles: np.ndarray, order: str = "ZXY",
     flat = out.reshape(T, -1, 3)
     n = flat.shape[1]
     lim_rad = np.radians(float(max_half_step_deg))
+    if n >= 8:
+        # vectorised over joints: every joint runs the same 2-branch Viterbi
+        # recurrence independently, so the (T, n, K) arrays are computed in
+        # one pass (identical arithmetic, same tie-breaking by argmin)
+        cand = euler_alternatives(flat, order)[:, :, :2, :].reshape(T, n, 2, 3)
+        K = cand.shape[2]
+        big = 1e9
+        cost = np.zeros((T, n, K))
+        prev_idx = np.zeros((T, n, K), dtype=np.int32)
+        ar = np.arange(K)
+        for t in range(1, T):
+            diff = cand[t][:, None, :, :] - cand[t - 1][:, :, None, :]   # (n, Kprev, Kcur, 3)
+            diff = (diff + np.pi) % (2.0 * np.pi) - np.pi
+            ch = np.abs(diff).max(axis=-1)
+            trans = ch + np.where(ch > lim_rad, big, 0.0)
+            tot = cost[t - 1][:, :, None] + trans
+            pi = np.argmin(tot, axis=1)
+            prev_idx[t] = pi
+            cost[t] = np.take_along_axis(tot, pi[:, None, :], axis=1)[:, 0, :]
+        path = np.zeros((T, n), dtype=np.int32)
+        path[-1] = np.argmin(cost[-1], axis=1)
+        for t in range(T - 1, 0, -1):
+            path[t - 1] = prev_idx[t][np.arange(n), path[t]]
+        chosen = np.take_along_axis(cand, path[:, :, None, None], axis=2)[:, :, 0, :]  # (T, n, 3)
+        # unwrap each channel (multiple of 2*pi closest to the previous frame)
+        for ch in range(3):
+            v = chosen[:, :, ch].copy()
+            d = np.diff(v, axis=0)
+            if np.any(np.abs(d) > np.pi):
+                for t in range(1, T):
+                    v[t] -= 2.0 * np.pi * np.round((v[t] - v[t - 1]) / (2.0 * np.pi))
+            chosen[:, :, ch] = v
+        out.reshape(T, -1, 3)[:] = chosen
+        return out
     for j in range(n):
         # Per frame the equivalent representations are the primary triple and
         # the alternate (gimbal-lock mirror: outer+pi, middle pi - x, inner+pi;
@@ -217,8 +251,9 @@ def continuous_euler(angles: np.ndarray, order: str = "ZXY",
         # the previous frame smallest (the DP measured steps modulo 2*pi)
         for ch in range(3):
             v = chosen[:, ch].copy()
-            for t in range(1, T):
-                v[t] -= 2.0 * np.pi * np.round((v[t] - v[t - 1]) / (2.0 * np.pi))
+            if np.any(np.abs(np.diff(v)) > np.pi):
+                for t in range(1, T):
+                    v[t] -= 2.0 * np.pi * np.round((v[t] - v[t - 1]) / (2.0 * np.pi))
             chosen[:, ch] = v
         flat[:, j] = chosen
     return out

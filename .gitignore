@@ -71,6 +71,9 @@ Light_Mocap.zip
 # --- Local job / debug scratch --------------------------------------------
 *.job.json
 *.part
-_*
+# scratch files at the repository root only: a bare _* also matched every
+# Python package __init__.py and mocap/gui/__main__.py (they were missing
+# from a fresh clone until Part D's clean-clone test caught it)
+/_*
 .tmp/
 tmp/

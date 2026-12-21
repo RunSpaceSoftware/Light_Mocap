@@ -449,13 +449,17 @@ def test_pipeline_falls_back_to_pinhole_when_lifter_missing(gradient_video, monk
     assert r.lifter_report == {}
 
 
-def test_pipeline_uses_lifter_when_available(gradient_video, monkeypatch):
+def test_pipeline_uses_lifter_when_available(gradient_video, monkeypatch, tmp_path):
     cfg = load_config()
     cfg["output"]["root_motion"] = True
     cfg["video"]["constant_fps"] = None
     cfg["pose2d"]["backend"] = "rtmpose"
     cfg["pose2d"]["lifter"]["enabled"] = True
     cfg["pose2d"]["lifter"]["kind"] = "motionbert_lite"
+    # TemporalLifter is faked below; only the existence check needs a file
+    dummy = tmp_path / "motionbert_lite.onnx"
+    dummy.write_bytes(b"fake")
+    cfg["pose2d"]["lifter"]["model"] = str(dummy)
     monkeypatch.setattr("mocap.pipeline.make_backend", lambda cfg, *a, **k: _Stub2D())
 
     lf, fake = _fake_lifter(monkeypatch, "motionbert_lite", window=8, stride=4)

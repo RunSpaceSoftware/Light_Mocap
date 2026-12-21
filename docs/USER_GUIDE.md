@@ -16,7 +16,14 @@ python -m mocap.gui samples\real\my.mp4   # open a clip on start
 
 (If `mocap-gui` is not on PATH, `python -m mocap.gui` always works.)
 A standalone `dist\LightMocap\LightMocap.exe` can be built with
-`pwsh scripts\build_gui_windows.ps1` (PyInstaller one-folder; not required).
+`pwsh scripts\build_gui_windows.ps1` (PyInstaller one-folder, ~548 MB, not
+required).  **The build bundles no models**: on the first launch in a fresh
+folder the GUI shows a "Download models (one time)" dialog (MediaPipe pose,
+hand and face models into `models\` next to the exe, needs internet once;
+**Download now** starts it in the background and logs to the **Log** tab,
+**Later** skips it — the app stays offline and can still refuse stages whose
+model is missing).  You can also copy `models\` next to the exe or run
+`python scripts\download_models.py` in the project folder.
 
 ## First steps
 
@@ -137,6 +144,34 @@ Smoothness presets (slider → filter values):
 - If the output frame rate differs from the analysis rate the skeleton is
   resampled onto the same timeline by linear interpolation for display only
   (the file is untouched).
+
+## Choosing which person to track
+
+When a clip has more than one person, the default run tracks the largest
+person on the first frame (single-pose detection).  To pick someone else:
+
+1. Open the video.  The GUI asks the worker process for the people on frame 0
+   (no model is loaded in the GUI process) and draws numbered boxes on the
+   first-frame preview: green = candidate, orange = selected.
+2. **Click the person** you want (or their box).  The label next to the video
+   shows the chosen person (display video pixels) and **Clear** removes the
+   selection (back to the largest person).  The selection is passed to the
+   run job (`person`), which switches the MediaPipe landmarker to
+   `pose2d.mediapipe.num_poses_select` candidates per frame and follows that
+   candidate.
+3. When the tracked person cannot be matched for a frame, the run continues
+   on the predicted box / nearest candidate and the report says so: the
+   pipeline adds "Person identity: ... could not be matched in N frames" and
+   "re-acquired N time(s) ... identity not verified" warnings, and the counts
+   (`frames_lost`, `reacquisitions`) are in `result.person_report`.  The
+   Quality tab's **Person** row shows selected/auto, the candidates on frame
+   0, tracked frames and `IDENTITY LOST` / `re-acquired ... (unverified)`.
+4. CLI equivalent: `mocap people video.mp4` lists the people on frame 0
+   (display pixels); `mocap run video.mp4 --person x,y` tracks one.
+
+Identity is a box-continuity heuristic (IoU / centre distance), not face or
+appearance re-identification: check the preview after a crossing or a
+leave/return.  See `docs/KNOWN_LIMITS.md`.
 
 ![Result with quality panel](screenshots/03_result_quality.png)
 
@@ -265,7 +300,7 @@ Help > About shows the model licences. Models trained on Human3.6M
 
 ## Known limits
 
-See the root `README.md` "Known limits". In short: fit error is fidelity to
+See `docs/KNOWN_LIMITS.md`. In short: fit error is fidelity to
 the detector/lifter, not ground-truth accuracy; root motion is approximate
 (the estimate does not measure Y; M4 places the floor at Y = 0); RTMPose is
 2D-only and its 3D comes from the temporal lifter

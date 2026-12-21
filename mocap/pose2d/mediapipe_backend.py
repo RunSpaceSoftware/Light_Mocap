@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from ..errors import MissingModelError
+from ..person import PersonTracker, box_center, keypoints_box
 from .base import FramePose, PoseBackend
 
 
@@ -23,7 +24,11 @@ class MediaPipeBackend(PoseBackend):
                  min_tracking_confidence: float = 0.5,
                  use_world_landmarks: bool = True,
                  min_visibility: float = 0.5,
-                 num_threads: int = 4):
+                 num_threads: int = 4,
+                 num_poses: int = 1,
+                 person: tuple[float, float] | None = None,
+                 person_cfg: dict | None = None,
+                 candidate_poses: int = 5):
         model_path = Path(model_path)
         if not model_path.is_file():
             raise MissingModelError(
@@ -45,13 +50,31 @@ class MediaPipeBackend(PoseBackend):
         self._min_vis = min_visibility
         self._last_ts_ms = -1
         self.last_detected = False
+        self._model_path = str(model_path)
+        self._num_threads = int(num_threads)
+        self._det_conf = min_detection_confidence
+        self._pres_conf = min_presence_confidence
+        self._trk_conf = min_tracking_confidence
+        self._candidate_poses = max(int(candidate_poses), 1)
+        self._image_landmarker = None
+        pc = dict(person_cfg or {})
+        self._tracker = PersonTracker(
+            max_center_shift=float(pc.get("max_center_shift", 0.75)),
+            min_iou=float(pc.get("min_iou", 0.05)),
+            reacquire_after=int(pc.get("reacquire_after", 2)),
+        )
+        self._num_poses = max(int(num_poses), 1)
+        if person is not None:
+            self.select_person(person)
+            self._num_poses = max(self._num_poses, 3)
+        self.last_person = None
 
         options = PoseLandmarkerOptions(
             base_options=BaseOptions(
                 model_asset_path=str(model_path), cpu_num_threads=num_threads
             ),
             running_mode=RunningMode.VIDEO,
-            num_poses=1,
+            num_poses=self._num_poses,
             min_pose_detection_confidence=min_detection_confidence,
             min_pose_presence_confidence=min_presence_confidence,
             min_tracking_confidence=min_tracking_confidence,
@@ -89,6 +112,18 @@ class MediaPipeBackend(PoseBackend):
         return out, out_c
 
     # -- per-frame detection ------------------------------------------------
+    def _pose_boxes(self, poses, h: int, w: int) -> list:
+        from ..person import keypoints_box as _kbox
+
+        boxes = []
+        for pose in poses:
+            p2d = np.array([(lm.x * w, lm.y * h) for lm in pose], dtype=np.float32)
+            vis = np.array([lm.visibility if lm.visibility > 0 else lm.presence for lm in pose],
+                           dtype=np.float32)
+            b = _kbox(p2d, vis, 0.2)
+            boxes.append(b if b is not None else (0.0, 0.0, 1.0, 1.0))
+        return boxes
+
     def detect(self, image_bgr: np.ndarray, timestamp: float = 0.0) -> FramePose:
         n = len(self._joints)
         ts_ms = max(int(round(timestamp * 1000)), self._last_ts_ms + 1)
@@ -97,8 +132,12 @@ class MediaPipeBackend(PoseBackend):
         image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         result = self._landmarker.detect_for_video(image, ts_ms)
 
-        self.last_detected = bool(result.pose_landmarks)
+        poses = list(result.pose_landmarks or [])
+        self.last_detected = bool(poses)
         if not self.last_detected:
+            _, state, _ = self._tracker.observe([])
+            self._tracker.count_frame(state)
+            self.last_person = {"state": state, "box": None}
             return FramePose(
                 keypoints2d=np.zeros((n, 2), dtype=np.float32),
                 confidence=np.zeros(n, dtype=np.float32),
@@ -106,24 +145,94 @@ class MediaPipeBackend(PoseBackend):
             )
 
         h, w = image_bgr.shape[:2]
-        p2d = np.array([(lm.x * w, lm.y * h) for lm in result.pose_landmarks[0]], dtype=np.float32)
+        boxes = self._pose_boxes(poses, h, w)
+        idx, state, box = self._tracker.observe(boxes)
+        self._tracker.count_frame(state)
+        if idx is None:
+            # lost: fall back to the most prominent pose (largest box), flagged
+            idx = int(np.argmax([(b[2] - b[0]) * (b[3] - b[1]) for b in boxes]))
+            self.last_person = {"state": state, "box": [float(v) for v in boxes[idx]]}
+        else:
+            self.last_person = {"state": state, "box": [float(v) for v in box]}
+
+        p2d = np.array([(lm.x * w, lm.y * h) for lm in poses[idx]], dtype=np.float32)
         c2d = np.array(
-            [lm.visibility if lm.visibility > 0 else lm.presence for lm in result.pose_landmarks[0]],
+            [lm.visibility if lm.visibility > 0 else lm.presence for lm in poses[idx]],
             dtype=np.float32,
         )
         kp2d, conf = self._build(p2d, c2d)
         conf[conf < self._min_vis] = 0.0
 
         kp3d = None
-        if self._use_world and result.pose_world_landmarks:
-            world = result.pose_world_landmarks[0]
+        worlds = list(result.pose_world_landmarks or [])
+        if self._use_world and len(worlds) > idx:
+            world = worlds[idx]
             p3d = np.array([(lm.x, lm.y, lm.z) for lm in world], dtype=np.float32)
             c3d = np.array([lm.visibility for lm in world], dtype=np.float32)
             kp3d, _ = self._build(p3d, c3d)
         return FramePose(keypoints2d=kp2d, confidence=conf, keypoints3d=kp3d)
+
+    # -- person selection ---------------------------------------------------
+    def select_person(self, point: tuple[float, float] | None) -> None:
+        if point is None:
+            self._tracker = PersonTracker(
+                max_center_shift=self._tracker.max_center_shift,
+                min_iou=self._tracker.min_iou,
+                reacquire_after=self._tracker.reacquire_after,
+            )
+        else:
+            self._tracker.select(point)
+        self.last_person = None
+
+    def _ensure_image_landmarker(self):
+        if self._image_landmarker is None:
+            from mediapipe.tasks.python import BaseOptions
+            from mediapipe.tasks.python.vision import PoseLandmarker, PoseLandmarkerOptions, RunningMode
+
+            options = PoseLandmarkerOptions(
+                base_options=BaseOptions(
+                    model_asset_path=self._model_path, cpu_num_threads=self._num_threads
+                ),
+                running_mode=RunningMode.IMAGE,
+                num_poses=self._candidate_poses,
+                min_pose_detection_confidence=self._det_conf,
+                min_pose_presence_confidence=self._pres_conf,
+                output_segmentation_masks=False,
+            )
+            self._image_landmarker = PoseLandmarker.create_from_options(options)
+        return self._image_landmarker
+
+    def people_candidates(self, image_bgr: np.ndarray) -> list[dict]:
+        """People on one frame (IMAGE-mode landmarker, up to `candidate_poses`).
+
+        Returns [{box, center, score}] in analysis-frame pixels, largest first.
+        """
+        lm = self._ensure_image_landmarker()
+        rgb = np.ascontiguousarray(image_bgr[:, :, ::-1])
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        res = lm.detect(image)
+        h, w = image_bgr.shape[:2]
+        out = []
+        for pose in (res.pose_landmarks or []):
+            p2d = np.array([(l.x * w, l.y * h) for l in pose], dtype=np.float32)
+            vis = np.array([l.visibility if l.visibility > 0 else l.presence for l in pose],
+                           dtype=np.float32)
+            b = keypoints_box(p2d, vis, 0.2)
+            if b is None:
+                continue
+            c = box_center(b)
+            out.append({"box": [round(float(v), 1) for v in b],
+                        "center": [round(float(c[0]), 1), round(float(c[1]), 1)],
+                        "score": round(float(vis.mean()), 3)})
+        out.sort(key=lambda d: -((d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1])))
+        return out
+
+    def person_report(self) -> dict:
+        return self._tracker.summary()
 
     def close(self) -> None:
         # MediaPipe's close() joins its worker thread and takes ~1 s; a done
         # backend has nothing more to process, so dropping the reference and
         # letting interpreter exit reap it is enough.
         self._landmarker = None
+        self._image_landmarker = None

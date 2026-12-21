@@ -20,7 +20,7 @@ from dataclasses import replace
 import numpy as np
 
 from .definition import SkeletonDef
-from .fit import FitResult, _fk, _rot_about, _norm
+from .fit import FitResult, _fk_batch, _rot_about, _norm
 from .rotations import continuous_euler, euler_to_matrix, matrix_to_euler
 from .smoothing import matrix_from_quat, quat_from_matrix, slerp
 
@@ -103,7 +103,7 @@ def apply_face(fit: FitResult, face: dict, cfg: dict, skel_body: SkeletonDef) ->
     euler = continuous_euler(euler_raw, skel_body.channels,
                              max_half_step_deg=float(cfg.get("skeleton_fit", {}).get("smooth", {}).get("rotation_limit_deg", 60.0)))
     root = fit.root_translation
-    fitted = np.stack([_fk(euler[t], fit.offsets, skel_body, root[t]) for t in range(T)])
+    fitted = _fk_batch(euler, fit.offsets, skel_body, root)
     err = np.linalg.norm(fitted - fit.target, axis=2) * 100.0
     per_joint = {skel_body.joints[j]: float(err[:, j].mean()) for j in range(skel_body.n)}
     rep = {"rotation_override_frames": int(n_override),

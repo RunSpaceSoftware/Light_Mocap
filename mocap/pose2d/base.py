@@ -36,6 +36,7 @@ class PoseBackend:
 
     name: str = ""
     last_detected: bool = False  # set by detect() when a body was found in the frame
+    last_person: dict | None = None  # person state of the last detect() (see mocap.person)
 
     def __init__(self, **kwargs):
         raise NotImplementedError
@@ -43,6 +44,19 @@ class PoseBackend:
     def detect(self, image_bgr: np.ndarray, timestamp: float = 0.0) -> FramePose:
         """Return a FramePose. `timestamp` (seconds) is only needed for video-mode trackers."""
         raise NotImplementedError
+
+    def select_person(self, point: tuple[float, float] | None) -> None:
+        """Track the person nearest to `point` (analysis-frame pixels); None = auto."""
+        self.last_person = None
+
+    def people_candidates(self, image_bgr: np.ndarray) -> list[dict]:
+        """Candidate people on one frame: [{box: [x1,y1,x2,y2], center: [cx,cy],
+        score}], largest first (analysis-frame pixels).  Empty if unsupported."""
+        return []
+
+    def person_report(self) -> dict:
+        """Identity-continuity summary of the last run ({} = no tracker)."""
+        return {}
 
     def close(self) -> None:
         pass

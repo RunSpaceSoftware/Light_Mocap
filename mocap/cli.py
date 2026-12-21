@@ -27,6 +27,19 @@ def _make_progress(enabled: bool):
     return report if enabled else None
 
 
+def _parse_person(text: str | None):
+    """'x,y' (display video pixels) -> (x, y) or None."""
+    if not text:
+        return None
+    try:
+        parts = [float(v) for v in str(text).replace(";", ",").split(",")]
+    except ValueError as exc:
+        raise ValueError(f"--person expects x,y in pixels, got '{text}'") from exc
+    if len(parts) != 2:
+        raise ValueError(f"--person expects x,y in pixels, got '{text}'")
+    return (parts[0], parts[1])
+
+
 def cmd_run(args) -> int:
     from .pipeline import export_bvh, run_pipeline
 
@@ -35,12 +48,17 @@ def cmd_run(args) -> int:
     if not src.is_file():
         print(f"error: video file not found: {src}", file=sys.stderr)
         return 2
+    try:
+        person = _parse_person(getattr(args, "person", None))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if getattr(args, "gltf", False):
         cfg.setdefault("output", {}).setdefault("gltf", {})["enabled"] = True
     out = Path(args.out) if args.out else src.with_suffix(".bvh")
     t0 = time.perf_counter()
     progress = _make_progress(sys.stderr.isatty())
-    result = run_pipeline(src, cfg, progress=progress)
+    result = run_pipeline(src, cfg, progress=progress, person=person)
     if progress:
         sys.stderr.write("\n")
     export_bvh(result, cfg, out)
@@ -55,6 +73,34 @@ def cmd_run(args) -> int:
         print(f"warning: {w}", file=sys.stderr)
     print(f"Time {dt:.1f}s for {result.duration:.1f}s of video  "
           f"({dt / max(result.duration, 1e-6):.2f}x realtime), peak RAM {result.peak_mb:.0f} MB")
+    return 0
+
+
+def cmd_people(args) -> int:
+    """List the people detected on one frame (for `--person x,y` and the GUI)."""
+    import json
+
+    from .pipeline import detect_people
+
+    cfg = load_config(args.config)
+    src = Path(args.video)
+    if not src.is_file():
+        print(f"error: video file not found: {src}", file=sys.stderr)
+        return 2
+    rep = detect_people(cfg, src, frame=int(getattr(args, "frame", 0) or 0))
+    cands = rep["candidates"]
+    vw, vh = rep["video_size"]
+    print(f"{src.name}: frame {rep['frame']} ({vw}x{vh}, analysis {rep['analysis_size'][0]}x"
+          f"{rep['analysis_size'][1]}), backend {rep['backend']}: {len(cands)} person(s)")
+    for i, c in enumerate(cands):
+        cx, cy = c["center_display"]
+        b = c["box_display"]
+        print(f"  person {i + 1}: centre {cx:.0f},{cy:.0f}  box {b[0]:.0f},{b[1]:.0f} - {b[2]:.0f},{b[3]:.0f}"
+              f"  score {c.get('score', 0)}")
+    if cands:
+        print("Track one with:  mocap run <video> --person x,y   (display video pixels)")
+    if getattr(args, "json", None):
+        Path(args.json).write_text(json.dumps(rep, indent=1), encoding="utf-8")
     return 0
 
 
@@ -144,10 +190,19 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="process a video and write a BVH")
     run.add_argument("video")
     run.add_argument("-o", "--out", help="output BVH path (default: next to the video)")
+    run.add_argument("--person", help="track the person at x,y (display video pixels, e.g. --person 420,310); "
+                                      "default: the largest person on the first frame (mocap people <video> lists them)")
     run.add_argument("--gltf", action="store_true",
                      help="also write .glb (skeleton + face morph targets) and .retarget.json")
     run.add_argument("--config", help="config.yaml path")
     run.set_defaults(func=cmd_run)
+
+    ppl = sub.add_parser("people", help="list the people detected on one frame (x,y for --person)")
+    ppl.add_argument("video")
+    ppl.add_argument("--frame", type=int, default=0, help="frame index (default 0)")
+    ppl.add_argument("--config", help="config.yaml path")
+    ppl.add_argument("--json", help="write the candidates as JSON here")
+    ppl.set_defaults(func=cmd_people)
 
     bench = sub.add_parser("bench", help="time each stage and report peak RAM")
     bench.add_argument("video")

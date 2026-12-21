@@ -108,8 +108,11 @@ def _pipeline_job(req: dict) -> int:
     def stage(name: str, frac: float | None = None) -> None:
         _emit({"type": "stage", "name": name, "fraction": frac})
 
+    person = req.get("person")
+    person = (float(person[0]), float(person[1])) if person else None
     try:
-        res = run_pipeline(video, cfg, progress=progress, backend_name=backend_name, stage=stage)
+        res = run_pipeline(video, cfg, progress=progress, backend_name=backend_name, stage=stage,
+                           person=person)
         Path(out_bvh).parent.mkdir(parents=True, exist_ok=True)
         # export_bvh already used cfg['export'] (= GUI options); write again
         # with the read-back verification switched on
@@ -200,6 +203,7 @@ def pipeline_metrics(res, out_bvh, backend_name, wall: float) -> dict:
         "root_motion": dict(res.root_motion or {}),
         "camera_motion": dict(getattr(res, "camera_motion", None) or {}),
         "m4": dict(getattr(res, "m4", None) or {}),
+        "person": dict(getattr(res, "person_report", None) or {}) or None,
         "export": dict(getattr(res, "export_report", None) or {}) or None,
         "gltf": dict(getattr(res, "gltf_report", None) or {}) or None,
         "fit": ({"fit_error_cm": float(fit.fit_error_cm),
@@ -259,6 +263,21 @@ def _compare_job(req: dict) -> int:
     return 0
 
 
+def _people_job(req: dict) -> int:
+    """People on one frame (first frame by default) for the GUI click-to-track
+    preview and `mocap people`; runs in this worker process so the GUI never
+    loads a model."""
+    from ..pipeline import detect_people
+
+    cfg = _absolutize(_config_for_worker(req.get("config_path"), req.get("project_root"),
+                                         req.get("settings") or {}))
+    rep = detect_people(cfg, req["video"], frame=int(req.get("frame", 0) or 0))
+    _emit({"type": "log", "text": f"[worker] people on frame {rep['frame']}: "
+                                  f"{len(rep['candidates'])}"})
+    _emit({"type": "done", "metrics": rep})
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -269,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         req = json.loads(Path(a.job).read_text(encoding="utf-8"))
         if req.get("task") == "compare":
             return _compare_job(req)
+        if req.get("task") == "people":
+            return _people_job(req)
         return _pipeline_job(req)
     except Exception as exc:  # noqa: BLE001 - report every failure to the GUI
         _emit({"type": "error", "kind": type(exc).__name__, "message": str(exc),

@@ -63,7 +63,9 @@ class RTMPoseBackend(PoseBackend):
                  fallback_pose_model: str | None = None,
                  fallback_pose_input_size: tuple[int, int] = (192, 256),
                  fps_target: float = 20.0,
-                 to_openpose: bool = False):
+                 to_openpose: bool = False,
+                 person: tuple[float, float] | None = None,
+                 person_cfg: dict | None = None):
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
 
@@ -91,7 +93,18 @@ class RTMPoseBackend(PoseBackend):
         self._last_vel: np.ndarray = np.zeros(4)
         self._lost = 0
         self.last_detected = False
+        self.last_person = None
         self.timings = {"det": [], "pose": []}
+        from ..person import PersonTracker
+
+        pc = dict(person_cfg or {})
+        self._tracker = PersonTracker(
+            max_center_shift=float(pc.get("max_center_shift", 0.75)),
+            min_iou=float(pc.get("min_iou", 0.05)),
+            reacquire_after=int(pc.get("reacquire_after", 2)),
+        )
+        if person is not None:
+            self._tracker.select(person)
         self._det = self._load_det(det_model, det_input_size, so, providers)
         self._pose = self._load_pose(pose_model, model_input_size, so, providers)
         self._pose_fallback = None
@@ -132,15 +145,20 @@ class RTMPoseBackend(PoseBackend):
         return pose
 
     # ------------------------------------------------------------------ boxes
-    def _detect_box(self, image: np.ndarray) -> np.ndarray | None:
+    def _detect_boxes(self, image: np.ndarray) -> np.ndarray:
         boxes = self._det(image)
         if boxes is None or len(boxes) == 0:
-            return None
-        boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
-        # largest box (closest / tallest person)
-        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-        b = boxes[int(np.argmax(areas))].copy()
-        return b
+            return np.zeros((0, 4), dtype=np.float64)
+        return np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+
+    def _detect_box(self, image: np.ndarray) -> np.ndarray | None:
+        """Detector box of the tracked person (largest when none is selected)."""
+        boxes = self._detect_boxes(image)
+        idx, state, box = self._tracker.observe(boxes)
+        self._tracker_state = state
+        if idx is not None:
+            return box
+        return None
 
     def _predict_box(self, image: np.ndarray, kp: np.ndarray) -> np.ndarray | None:
         """Box from the previous keypoints (padded like a detector box) and
@@ -411,6 +429,13 @@ class RTMPoseBackend(PoseBackend):
             box = self._predict_box(image_bgr, kp_prev)
             if box is None:
                 self._last_det_frame = -10**9        # force detection next frame
+        if need_det:
+            pstate = getattr(self, "_tracker_state", "lost")
+        else:
+            # predicted box between detector calls: identity unchanged
+            pstate = ("lost" if (self._tracker.misses > 0 or self._tracker.box is None)
+                      else "tracking")
+        self._last_pstate = pstate
         if box is not None:
             kp_halpe, scores = self._run_pose(image_bgr, box)
             # Reject implausible keypoints: RTMPose sometimes returns a wrist
@@ -432,6 +457,9 @@ class RTMPoseBackend(PoseBackend):
             kp_halpe = np.zeros((26, 2))
             scores = np.zeros(26)
         kp2, conf = self._halpe_to_skeleton(kp_halpe, scores)
+        self._tracker.count_frame(pstate)
+        self.last_person = {"state": pstate,
+                            "box": ([float(v) for v in box] if box is not None else None)}
         if scores.max() < self.keypoint_thr:
             # tracking loss: force a fresh detection on the next frame
             self._last_det_frame = -10**9
@@ -444,6 +472,36 @@ class RTMPoseBackend(PoseBackend):
         pose = FramePose(kp2.astype(np.float32), conf.astype(np.float32), None,
                          raw_keypoints2d=raw2d, raw_confidence=raw_conf)
         return pose
+
+    # -------------------------------------------------------------- person
+    def select_person(self, point: tuple[float, float] | None) -> None:
+        from ..person import PersonTracker
+
+        if point is None:
+            self._tracker = PersonTracker(
+                max_center_shift=self._tracker.max_center_shift,
+                min_iou=self._tracker.min_iou,
+                reacquire_after=self._tracker.reacquire_after,
+            )
+        else:
+            self._tracker.select(point)
+        self._last_box = None
+        self.last_person = None
+
+    def people_candidates(self, image_bgr: np.ndarray) -> list[dict]:
+        """People boxes from the YOLOX detector on one frame (analysis px)."""
+        from ..person import box_center
+
+        boxes = self._detect_boxes(image_bgr)
+        out = [{"box": [round(float(v), 1) for v in b],
+                "center": [round(v, 1) for v in box_center(b)],
+                "score": round(float(((b[2] - b[0]) * (b[3] - b[1]))), 1)}
+               for b in boxes]
+        out.sort(key=lambda d: -d["score"])
+        return out
+
+    def person_report(self) -> dict:
+        return self._tracker.summary()
 
     # ------------------------------------------------------------ fallback s
     def maybe_fallback(self, fps_measured: float) -> bool:

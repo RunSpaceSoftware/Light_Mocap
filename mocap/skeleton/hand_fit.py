@@ -22,7 +22,8 @@ from dataclasses import replace
 import numpy as np
 
 from .definition import SkeletonDef
-from .fit import FitResult, _fk, _limit_local_steps, _min_rot, _norm, _twist_align, _rot_about
+from .fit import (FitResult, _fk, _fk_batch, _limit_local_steps, _min_rot, _norm, _twist_align, _rot_about,
+                  _min_rot_v, _twist_align_v)
 from .hand_model import (
     FINGERS, FINGER_LANDMARKS, PALM_LANDMARKS, SEG_NAMES,
     all_finger_joints, default_hand_local, frame_from_forearm, hand_frame,
@@ -110,6 +111,82 @@ def _decompose_flex_abduct(R: np.ndarray) -> tuple[float, float]:
     else:
         a = float(np.arctan2(R[1, 0], R[0, 0]))
     return a, f
+
+
+def _clamp_hinge_v(R_hand: np.ndarray, lo_deg: float, hi_deg: float) -> np.ndarray:
+    """Vectorised `_clamp_hinge` over (..., 3, 3)."""
+    f = np.degrees(np.arctan2(R_hand[..., 2, 1], R_hand[..., 1, 1]))
+    f = np.clip(f, lo_deg, hi_deg)
+    a = np.radians(f)
+    c, s_ = np.cos(a), np.sin(a)
+    out = np.zeros(R_hand.shape)
+    out[..., 0, 0] = 1.0
+    out[..., 1, 1], out[..., 1, 2] = c, -s_
+    out[..., 2, 1], out[..., 2, 2] = s_, c
+    return out
+
+
+def _clamp_flex_abduct_v(R_hand: np.ndarray, flex_lim, abduct_lim) -> np.ndarray:
+    """Vectorised `_clamp_flex_abduct` over (..., 3, 3)."""
+    sf = np.clip(R_hand[..., 2, 1], -1.0, 1.0)
+    f = np.arcsin(sf)
+    cf = np.cos(f)
+    big = np.abs(cf) > 1e-4
+    a = np.where(big, np.arctan2(-R_hand[..., 0, 1], R_hand[..., 1, 1]),
+                 np.arctan2(R_hand[..., 1, 0], R_hand[..., 0, 0]))
+    f = np.degrees(f)
+    a = np.degrees(a)
+    fc = np.clip(f, flex_lim[0], flex_lim[1])
+    ac = np.clip(a, abduct_lim[0], abduct_lim[1])
+    fr, ar = np.radians(fc), np.radians(ac)
+    cz, sz = np.cos(ar), np.sin(ar)
+    cx, sx = np.cos(fr), np.sin(fr)
+    Rz = np.zeros(R_hand.shape)
+    Rz[..., 0, 0], Rz[..., 0, 1] = cz, -sz
+    Rz[..., 1, 0], Rz[..., 1, 1] = sz, cz
+    Rz[..., 2, 2] = 1.0
+    Rx = np.zeros(R_hand.shape)
+    Rx[..., 0, 0] = 1.0
+    Rx[..., 1, 1], Rx[..., 1, 2] = cx, -sx
+    Rx[..., 2, 1], Rx[..., 2, 2] = sx, cx
+    return Rz @ Rx
+
+
+def _cap_flex_deg_v(R_hand: np.ndarray, kind: str, cap_deg: float) -> np.ndarray:
+    """Vectorised `_cap_flex_deg` over (..., 3, 3): only the elements that
+    exceed the cap are changed (the others keep their exact rotation)."""
+    out = R_hand.copy()
+    if kind == "fa":
+        sf = np.clip(R_hand[..., 2, 1], -1.0, 1.0)
+        f = np.arcsin(sf)
+        cf = np.cos(f)
+        a = np.where(np.abs(cf) > 1e-4, np.arctan2(-R_hand[..., 0, 1], R_hand[..., 1, 1]),
+                     np.arctan2(R_hand[..., 1, 0], R_hand[..., 0, 0]))
+        over = np.degrees(f) > cap_deg
+        if over.any():
+            ao = a[over]
+            cz, sz = np.cos(ao), np.sin(ao)
+            cx, sx = np.cos(np.radians(cap_deg)), np.sin(np.radians(cap_deg))
+            Rz = np.zeros((ao.shape[0], 3, 3))
+            Rz[:, 0, 0], Rz[:, 0, 1] = cz, -sz
+            Rz[:, 1, 0], Rz[:, 1, 1] = sz, cz
+            Rz[:, 2, 2] = 1.0
+            Rx = np.zeros((ao.shape[0], 3, 3))
+            Rx[:, 0, 0] = 1.0
+            Rx[:, 1, 1], Rx[:, 1, 2] = cx, -sx
+            Rx[:, 2, 1], Rx[:, 2, 2] = sx, cx
+            out[over] = Rz @ Rx
+        return out
+    f = np.degrees(np.arctan2(R_hand[..., 2, 1], R_hand[..., 1, 1]))
+    over = f > cap_deg
+    if over.any():
+        cx, sx = np.cos(np.radians(cap_deg)), np.sin(np.radians(cap_deg))
+        Rx = np.zeros((int(over.sum()), 3, 3))
+        Rx[:, 0, 0] = 1.0
+        Rx[:, 1, 1], Rx[:, 1, 2] = cx, -sx
+        Rx[:, 2, 1], Rx[:, 2, 2] = sx, cx
+        out[over] = Rx
+    return out
 
 
 def _clamp_hinge(R_hand: np.ndarray, lo_deg: float, hi_deg: float) -> np.ndarray:
@@ -372,7 +449,7 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         euler = continuous_euler(euler_raw, skel_body.channels,
                                  max_half_step_deg=float(cfg.get("skeleton_fit", {}).get("smooth", {}).get("rotation_limit_deg", 60.0)))
         root = fit.root_translation
-        fitted = np.stack([_fk(euler[t], fit.offsets, skel_body, root[t]) for t in range(T)])
+        fitted = _fk_batch(euler, fit.offsets, skel_body, root)
         rep_out = {"fingers": False, "n_joints": skel_body.n, "sides": hand_rep}
         fit2 = replace(fit, euler=euler, positions=fitted, hand_report=rep_out)
         # body target unchanged; hand_l/hand_r are weak leaves, ignore drift
@@ -410,6 +487,8 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         F_rest = p["F_rest"]
         rest_local = p["rest_local"]
         w_i = p["w_i"]
+        wres = p["wrist"]
+        ratio = p["foreshorten"]
         hand_i = base_idx[f"hand_{side}"]
         palm_center_local = rest_local[list(PALM_LANDMARKS)].mean(axis=0)
         # rest offsets in rest-world coordinates
@@ -422,62 +501,84 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
             lm_parent[name] = lm
         # rest positions of the extended joints (parent-first order)
         # local rotations of hand + finger joints
-        n_local = np.zeros((T, 21, 3, 3))   # hand_l + 20 finger joints
         hand_names = [f"hand_{side}"] + [d[0] for d in defs]
-        wres = p["wrist"]
-        ratio = p["foreshorten"]
+        n_local = np.zeros((T, 21, 3, 3))   # hand_l + 20 finger joints
+        n_fing = len(defs)
         pts2d = p.get("pts2d")
         cur_pts = None if pts2d is None else np.asarray(pts2d, dtype=np.float64)
-        curls = [None] * T
+        # 2D curl metrics per frame (chords only: used for the flex cap)
+        curls_chord = np.ones((T, n_fing))
         if cur_pts is not None:
             from ..tracking.hands import hand_curl_metrics
 
             for t in range(T):
-                curls[t] = hand_curl_metrics(cur_pts[t], hcfg)
-        prev_finger = {nm: np.eye(3) for nm, *_ in defs}
-        for t in range(T):
-            F = wres["F_used"][t]
-            R_hand = wres["hand_world"][t]
-            n_local[t, 0] = wres["hand_local"][t]
-            # finger joints
-            palm_world = wr[t][list(PALM_LANDMARKS)].mean(axis=0)
-            parent_ref = {f"hand_{side}": palm_world}
-            parent_W = {f"hand_{side}": R_hand}
-            fore_t = bool(ratio[t] < fore_min)
-            curl_t = curls[t]
-            for k, (name, parent, lm, finger, seg) in enumerate(defs):
-                parent_pos = parent_ref[parent]
-                d_meas = _norm(wr[t][lm] - parent_pos)
-                d_rest = _norm(off[ext_idx[name]])
-                R_sw = _min_rot(d_rest, d_meas)
-                R_j = _twist_align(R_sw, F_rest[:, 0], F[:, 0], d_meas)
-                parent_Wj = parent_W[parent]
-                L = np.swapaxes(parent_Wj, -1, -2) @ R_j
-                # anatomical clamp in the canonical hand basis
-                Lh = F_rest.T @ L @ F_rest
-                kind, lim = _limits_for(seg, finger, hcfg.get("limits", {}) or {})
-                if kind == "fa":
-                    Lh2 = _clamp_flex_abduct(Lh, lim[0], lim[1])
-                else:
-                    Lh2 = _clamp_hinge(Lh, lim[0], lim[1])
-                # 2D curl plausibility: a finger that the 2D image shows
-                # clearly extended (high tip-to-MCP chord) must not curl in 3D
-                if curl_t is not None and finger != "thumb":
-                    chord = float((curl_t.get("chord") or {}).get(finger, 1.0))
-                    if chord >= open_chord:
-                        Lh2 = _cap_flex_deg(Lh2, kind, open_flex_cap)
-                Lc = F_rest @ Lh2 @ F_rest.T
-                # foreshortened frames: hold the bend direction near the
-                # previous frame (no bend flip when the finger points at the
-                # camera and the 3D estimate is unreliable)
-                if fore_t:
-                    q0 = quat_from_matrix(prev_finger[name])
-                    q1 = quat_from_matrix(Lc)
-                    Lc = matrix_from_quat(slerp(q0, q1, hold_alpha))
-                prev_finger[name] = Lc
-                parent_W[name] = parent_Wj @ Lc
-                parent_ref[name] = wr[t][lm]
-                n_local[t, 1 + k] = Lc
+                cu = hand_curl_metrics(cur_pts[t], hcfg)
+                ch = cu.get("chord") or {}
+                for k in range(n_fing):
+                    curls_chord[t, k] = float(ch.get(defs[k][3], 1.0))
+        defs_idx = {nm: k for k, (nm, *_rest) in enumerate(defs)}
+
+        # ---- vectorised finger fit (same math as the per-frame loop) ---
+        # d_meas / d_rest for every frame and finger joint
+        # rest bone directions (metres, hand-canvas frame before F_rest):
+        # the rest offsets are built from `rest_local` (landmarks_to_local
+        # frame) above, the loop used _norm(off[ext_idx[name]]) directly
+        d_rest_v = np.stack([_norm(off[ext_idx[nm]]) for nm, *_ in defs])        # (K, 3)
+        lm_idx = np.array([lm for _nm, _par, lm, _f, _s in defs], dtype=int)
+        # finger joints parented to the hand measure from the palm centre
+        # (mean of PALM_LANDMARKS), not from landmark 0 (the wrist)
+        palm_ref = wr[:, list(PALM_LANDMARKS), :].mean(axis=1)          # (T, 3)
+        wr_p = np.empty((T, n_fing, 3))
+        for k, (_nm, _par, _lm, _f, _s) in enumerate(defs):
+            wr_p[:, k] = palm_ref if _par == f"hand_{side}" else wr[:, lm_parent[_par]]
+        # parent of finger joint k inside the 21-node local array: hand = 0,
+        # finger joint index = 1 + parent index in defs
+        par_local = np.array([0 if _par == f"hand_{side}" else 1 + defs_idx[_par]
+                              for _nm, _par, _lm, _f, _s in defs], dtype=int)
+        dm_raw = wr[:, lm_idx, :] - wr_p
+        d_meas = dm_raw / np.maximum(np.linalg.norm(dm_raw, axis=-1, keepdims=True), 1e-300)
+        d_meas = np.where(np.linalg.norm(dm_raw, axis=-1, keepdims=True) > 1e-9, d_meas, 0.0)
+        R_sw = _min_rot_v(d_rest_v[None], d_meas)                # (T, K, 3, 3)
+        R_j = _twist_align_v(R_sw, F_rest[:, 0][None, None, :], wres["F_used"][:, None, :, 0], d_meas)
+        F_used = wres["F_used"]                                  # (T, 3, 3)
+        # finger chain, parent first: parent_W[name] = parent_W[parent] @ Lc where
+        # Lc = F_rest Lh2 F_rest^T; each joint is held on foreshortened frames
+        # BEFORE it feeds its children (same order as the per-frame loop)
+        parent_W_all = np.empty((T, 21, 3, 3))
+        parent_W_all[:, 0] = wres["hand_world"]
+        Lh_all = np.empty((T, n_fing, 3, 3))
+        fore_mask = ratio < fore_min
+        for k in range(n_fing):
+            pw = parent_W_all[:, par_local[k]]
+            L = np.swapaxes(pw, -1, -2) @ R_j[:, k]
+            Lh = F_rest.T @ L @ F_rest
+            nm, par, lm, finger, seg = defs[k]
+            kind, lim = _limits_for(seg, finger, hcfg.get("limits", {}) or {})
+            if kind == "fa":
+                Lh2 = _clamp_flex_abduct_v(Lh, lim[0], lim[1])
+            else:
+                Lh2 = _clamp_hinge_v(Lh, lim[0], lim[1])
+            # 2D curl plausibility (vectorised over frames)
+            if cur_pts is not None and finger != "thumb":
+                chord = curls_chord[:, k]
+                over = chord >= open_chord
+                if over.any():
+                    Lh2[over] = _cap_flex_deg_v(Lh2[over], kind, open_flex_cap)
+            Lc = F_rest @ Lh2 @ F_rest.T
+            if fore_mask.any():
+                prev = np.eye(3)
+                for t in range(T):
+                    if fore_mask[t]:
+                        q0 = quat_from_matrix(prev)
+                        q1 = quat_from_matrix(Lc[t])
+                        prev = matrix_from_quat(slerp(q0, q1, hold_alpha))
+                        Lc[t] = prev
+                    else:
+                        prev = Lc[t]
+            Lh_all[:, k] = Lc
+            parent_W_all[:, 1 + k] = pw @ Lc
+        n_local[:, 1:] = Lh_all
+        n_local[:, 0] = wres["hand_local"]
         # quaternion-space bidirectional filter + step cap on the 21 local
         # rotations: runs only inside contiguous "active" stretches (a hand
         # that leaves and returns is not pulled back towards its left-hand
@@ -525,7 +626,7 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
     max_half = max(60.0, float(hcfg.get("smooth", {}).get("max_step_deg", 45.0)))
     euler = continuous_euler(euler_raw, skel_ext.channels, max_half_step_deg=max_half)
     root = fit.root_translation
-    fitted = np.stack([_fk(euler[t], off, skel_ext, root[t]) for t in range(T)])
+    fitted = _fk_batch(euler, off, skel_ext, root)
 
     # rest positions of the extended skeleton
     rest = np.zeros((J, 3))

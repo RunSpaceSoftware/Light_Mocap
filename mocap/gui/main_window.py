@@ -60,6 +60,38 @@ class BatchItem:
     message: str = ""
     metrics: dict = field(default_factory=dict)
     settings: dict = field(default_factory=dict)
+    person: tuple[float, float] | None = None   # display video pixels (clicked person)
+
+
+class _VideoLabel(QLabel):
+    """Video preview label that reports clicks in image pixel coordinates.
+
+    The pixmap is scaled KeepAspectRatio and centred in the label; the owner
+    records the image and pixmap sizes so a click maps back to the frame.
+    """
+    clicked = Signal(float, float)
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._img_size: tuple[int, int] | None = None
+        self._pix_size: tuple[int, int] | None = None
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("Click a person to track that person (first-frame preview)")
+
+    def set_image_mapping(self, img_w: int, img_h: int, pm_w: int, pm_h: int) -> None:
+        self._img_size = (int(img_w), int(img_h))
+        self._pix_size = (int(pm_w), int(pm_h))
+
+    def mousePressEvent(self, ev):  # noqa: N802
+        if ev.button() == Qt.MouseButton.LeftButton and self._img_size and self._pix_size:
+            lw, lh = self.width(), self.height()
+            pw, ph = self._pix_size
+            ox, oy = (lw - pw) / 2.0, (lh - ph) / 2.0
+            px, py = ev.position().x() - ox, ev.position().y() - oy
+            if 0 <= px <= pw and 0 <= py <= ph and pw > 0 and ph > 0:
+                iw, ih = self._img_size
+                self.clicked.emit(px * iw / pw, py * ih / ph)
+        super().mousePressEvent(ev)
 
 
 class TimelineBar(QWidget):
@@ -331,6 +363,7 @@ class ComparePaneView(QWidget):
 class MainWindow(QMainWindow):
     logLine = Signal(str)
     workerMessage = Signal(dict)
+    modelDownloadDone = Signal(object)
 
     def __init__(self, parent=None, settings_path: str | Path | None = None,
                  config_path: str | None = None, auto_check: bool = True):
@@ -373,6 +406,13 @@ class MainWindow(QMainWindow):
         self._frame_index = 0
         self._video_qimage: QImage | None = None
         self._video_pixmap: QPixmap | None = None
+        self._video_info = None            # VideoInfo of the open clip (person coords)
+        self._people_candidates: list = [] # people on frame 0 (analysis px), from the worker
+        self._person_cand: int | None = None   # highlighted candidate index
+        self._person_sel: tuple[float, float] | None = None  # display video pixels
+        self._people_worker = None         # QProcess for the people-on-frame-0 job
+        self._people_buf = ""
+        self._people_job_path: Path | None = None
         self._last_frame_render = -1
         self._last_scale_key: tuple | None = None
         self._smooth_mode = True          # False while playing (fast scale)
@@ -380,6 +420,9 @@ class MainWindow(QMainWindow):
         self._cmp_last_img: list[np.ndarray | None] = []
         self.logLine.connect(self._append_log)
         self.workerMessage.connect(self._on_worker_message)
+        self.modelDownloadDone.connect(self._model_download_done)
+        self._auto_check = bool(auto_check)
+        self._model_dl_thread = None
         self._build_ui()
         self._apply_settings_to_widgets()
         self._apply_theme()
@@ -481,6 +524,25 @@ class MainWindow(QMainWindow):
         box_l.setContentsMargins(4, 4, 4, 4)
         box_l.addWidget(self.settings_scroll)
         left_l.addWidget(self.settings_box, 1)
+        # Person selection: the people on the first frame are shown on the
+        # video preview; clicking one tracks that person (display video pixels).
+        pl = QHBoxLayout()
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(4)
+        self.person_label = _ElidedLabel("Person: auto (largest on frame 0)")
+        self.person_label.setToolTip(
+            "Person to track. Default (auto): the largest person on the first frame. "
+            "Click a person in the first-frame preview to track that person instead.\n"
+            "Identity is kept by box continuity (no face/appearance model): lost frames "
+            "and re-acquisitions are flagged in the Quality tab and in the warnings.")
+        self.person_label.setMinimumWidth(0)
+        self.btn_person_clear = QPushButton("Clear")
+        self.btn_person_clear.setFixedWidth(52)
+        self.btn_person_clear.setToolTip("Back to automatic person choice (largest on the first frame)")
+        self.btn_person_clear.clicked.connect(self.clear_person)
+        pl.addWidget(self.person_label, 1)
+        pl.addWidget(self.btn_person_clear)
+        left_l.addLayout(pl)
 
         # -- settings widgets (Basic)
         f = QFormLayout()
@@ -629,7 +691,8 @@ class MainWindow(QMainWindow):
 
         # -- center: stacked single view (video | 3D) and compare view
         self.preview_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.video_label = QLabel("Video + 2D keypoints")
+        self.video_label = _VideoLabel("Video + 2D keypoints")
+        self.video_label.clicked.connect(self._on_video_click)
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(200, 180)
         self.video_label.setStyleSheet("background:#111418;")
@@ -696,6 +759,7 @@ class MainWindow(QMainWindow):
         qform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         for key, name, tip in (
             ("detection", "Detection", "Detection rate: frames with a detected person / all frames"),
+            ("person", "Person", "Person selection and identity continuity (mocap/person.py): selected point (or auto = largest on frame 0), candidates on frame 0, frames tracked / identity lost / re-acquired (re-acquisition after a gap is NOT verified)"),
             ("gaps", "Gaps", "Frames with no detection (filled in cleanup)"),
             ("bone", "Bone outliers", "Joint-frames with a bone-length outlier (>15% of the rest length)"),
             ("step", "Max rot. step", "Largest frame-to-frame BVH joint rotation (degrees)"),
@@ -1124,6 +1188,12 @@ class MainWindow(QMainWindow):
             self.warn_list.addItem(msg)
             self.status.showMessage(f"No real clip in {d} - drop a moving-person video there", 8000)
         # start-up model check: say clearly when a hand/face model is missing
+        self._check_models_and_warn()
+        if getattr(self, "_auto_check", False):
+            self._first_run_models()
+
+    def _check_models_and_warn(self) -> dict:
+        """Startup model check: log + Quality rows for missing hand/face models."""
         st = self._update_tracking_status()
         for key, label in (("hands", "Hands and fingers"), ("face", "Head and face")):
             if not st[key]["found"]:
@@ -1135,6 +1205,73 @@ class MainWindow(QMainWindow):
                     f"model missing - run: {st[key]['download']}")
             elif st[key]["enabled"]:
                 self._append_log(f"[gui] {label}: ON, model found")
+        return st
+
+    # ----------------------------------------------------- first-run models
+    def _missing_first_run_models(self) -> list[dict]:
+        """Models the configured stages need whose file is not on disk."""
+        from ..model_download import first_run_models
+        return [e for e in first_run_models(self.cfg) if not Path(e["path"]).is_file()]
+
+    def _first_run_models(self) -> None:
+        """First-run dialog: offer the one-time model download when models
+        are missing (for example a fresh portable folder).  The app stays
+        offline afterwards; the download only starts if the user clicks
+        Download now."""
+        missing = self._missing_first_run_models()
+        if not missing or self._model_dl_thread is not None:
+            return
+        root = project_root(self.cfg)
+        lines = "\n".join(f"  - {e['name']}: {e['path']}" for e in missing)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Download models (one time)")
+        box.setText("Light Mocap needs model files before it can analyse a video.")
+        box.setInformativeText(
+            f"Missing in {root / 'models'}:\n{lines}\n\n"
+            "Download them now? This is the only network step (once); afterwards "
+            "the app runs offline. You can also run: python scripts/download_models.py")
+        b_yes = box.addButton("Download now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is b_yes:
+            self._start_model_download(missing)
+
+    def _start_model_download(self, missing: list[dict]) -> None:
+        """Download the given model entries in a background thread."""
+        import threading
+
+        from ..model_download import download_models
+
+        names = [e["name"] for e in missing]
+        self._append_log(f"[models] downloading {', '.join(names)} (one-time, needs internet)...")
+        self.status.showMessage("Downloading models...", 8000)
+        cfg = self.cfg
+
+        def work() -> None:
+            try:
+                res = download_models(cfg, entries=missing,
+                                      log=lambda ln: self.logLine.emit(f"[models] {ln}"))
+            except Exception as exc:  # noqa: BLE001 - report, never crash the GUI
+                self.logLine.emit(f"[models] download failed: {exc}")
+                res = {"ok": False, "results": [{"status": "failed", "message": str(exc)}]}
+            self.modelDownloadDone.emit(res)
+
+        self._model_dl_thread = threading.Thread(target=work, name="model-download", daemon=True)
+        self._model_dl_thread.start()
+
+    def _model_download_done(self, res: dict) -> None:
+        """UI side of the model download: log the result and refresh status."""
+        self._model_dl_thread = None
+        bad = [r for r in res.get("results", []) if r.get("status") == "failed"]
+        if res.get("ok"):
+            self._append_log("[models] download finished - models found")
+            self.status.showMessage("Models downloaded", 8000)
+        else:
+            msg = "; ".join(r.get("message", "") for r in bad) or "see the log"
+            self._append_log(f"[models] download incomplete: {msg}")
+            self.status.showMessage("Model download incomplete - see log", 8000)
+        self._check_models_and_warn()
 
     def _show_real_folder(self) -> None:
         d = real_dir(self.cfg)
@@ -1175,6 +1312,11 @@ class MainWindow(QMainWindow):
             self._append_log(f"[gui] cannot open {p}: {exc}")
             return False
         self._current_video = str(p)
+        self._video_info = info
+        self._people_candidates = []
+        self._person_cand = None
+        self._person_sel = None
+        self._update_person_label()
         self.info_label.setText(
             f"{p.name}   {info.out_width}x{info.out_height} (source {info.width}x{info.height})   "
             f"{info.fps:.2f} fps   {info.duration:.2f} s ({info.frame_count} frames)   "
@@ -1185,7 +1327,151 @@ class MainWindow(QMainWindow):
         self._preview_video_frame(self.cfg, keypoints=None)
         self.skel_view.set_skeleton([], None, None)
         self.timeline.set_range(0)
+        # people on the first frame (worker process; models stay out of the GUI)
+        self._detect_people_async()
         return True
+
+    # ------------------------------------------------------ person selection
+    def _update_person_label(self) -> None:
+        if not hasattr(self, "person_label"):
+            return
+        if self._person_sel is None:
+            self.person_label.setText("Person: auto (largest on frame 0)")
+        elif self._person_cand is not None:
+            x, y = self._person_sel
+            self.person_label.setText(f"Person: #{self._person_cand + 1} at {x:.0f},{y:.0f}")
+        else:
+            x, y = self._person_sel
+            self.person_label.setText(f"Person: at {x:.0f},{y:.0f}")
+
+    def clear_person(self) -> None:
+        """Back to automatic person choice (largest on the first frame)."""
+        self._person_sel = None
+        self._person_cand = None
+        self._update_person_label()
+        self._append_log("[gui] person selection cleared (auto: largest person on frame 0)")
+        if self._current_video and self.preview is None and self._frame_index == 0:
+            self._preview_video_frame(self.cfg, keypoints=None)
+
+    def set_person(self, x: float, y: float) -> None:
+        """Select the person at image pixel (x, y) of the first-frame preview
+        (analysis-frame pixels -> display video pixels for the job)."""
+        if self._video_info is None:
+            return
+        from ..person import pick_candidate, to_display_point
+
+        ix, iy = float(x), float(y)
+        cands = self._people_candidates or []
+        if cands:
+            i = pick_candidate([c["box"] for c in cands], (ix, iy))
+            self._person_cand = i
+            self._person_sel = tuple(cands[i]["center_display"])
+            self._append_log(f"[gui] person #{i + 1} selected at display "
+                             f"({self._person_sel[0]:.0f},{self._person_sel[1]:.0f})")
+        else:
+            disp = to_display_point((ix, iy), self._video_info)
+            self._person_cand = None
+            self._person_sel = (float(disp[0]), float(disp[1]))
+            self._append_log(f"[gui] person selected at display ({disp[0]:.0f},{disp[1]:.0f}) "
+                             "(no candidate list yet)")
+        self._update_person_label()
+        if self.preview is None and self._frame_index == 0:
+            self._preview_video_frame(self.cfg, keypoints=None)
+
+    def _on_video_click(self, x: float, y: float) -> None:
+        if not self._current_video or self._worker is not None:
+            return
+        self.set_person(x, y)
+
+    def _detect_people_async(self) -> None:
+        """Detect the people on frame 0 in a worker process (no model load in
+        the GUI process).  Result: self._people_candidates (analysis px)."""
+        self._people_candidates = []
+        self._person_cand = None
+        self._update_person_label()
+        if not self._current_video:
+            return
+        if self._people_worker is not None:
+            try:
+                self._people_worker.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            self._people_worker = None
+        from .. import config as cfgmod
+
+        job = {"task": "people", "video": self._current_video, "frame": 0,
+               "config_path": str(self._config_path or cfgmod.DEFAULT_CONFIG),
+               "project_root": str(project_root(self.cfg)),
+               "settings": self.collect_settings()}
+        try:
+            td = Path(tempfile.gettempdir()) / "LightMocap" / "jobs"
+            td.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="people_", suffix=".json", dir=str(td))
+            os.close(fd)
+            job_path = Path(name)
+            job_path.write_text(json.dumps(job), encoding="utf-8")
+        except OSError as exc:
+            self._append_log(f"[gui] people detection skipped: {exc}")
+            return
+        w = QProcess(self)
+        w.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        w.setWorkingDirectory(str(project_root(self.cfg)))
+        self._people_buf = ""
+        self._people_job_path = job_path
+        w.readyReadStandardOutput.connect(self._read_people_worker)
+        w.finished.connect(self._people_worker_finished)
+        w.errorOccurred.connect(lambda *_: None)
+        exe, args = _worker_cmd(job_path)
+        self._people_worker = w
+        w.start(exe, args)
+
+    def _read_people_worker(self) -> None:
+        w = self._people_worker
+        if w is None:
+            return
+        self._people_buf += bytes(w.readAllStandardOutput()).decode("utf-8", "replace")
+        while "\n" in self._people_buf:
+            line, self._people_buf = self._people_buf.split("\n", 1)
+            if not line.startswith("@@MSG "):
+                continue
+            try:
+                msg = json.loads(line[len("@@MSG "):])
+            except Exception:  # noqa: BLE001
+                continue
+            if msg.get("type") == "done":
+                self._people_done(msg.get("metrics") or {})
+            elif msg.get("type") == "error":
+                self._append_log(f"[gui] people detection failed: {msg.get('message', '')}")
+
+    def _people_worker_finished(self, *_a) -> None:
+        jp = self._people_job_path
+        self._people_job_path = None
+        if jp is not None:
+            try:
+                Path(jp).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self.sender() is self._people_worker:
+            self._people_worker = None
+
+    def _people_done(self, rep: dict) -> None:
+        """Candidates on frame 0 arrived: draw them, snap a pending click."""
+        from ..person import pick_candidate, to_analysis_point
+
+        cands = list(rep.get("candidates") or [])
+        self._people_candidates = cands
+        if self._person_sel is not None and cands and self._video_info is not None:
+            pt = to_analysis_point(self._person_sel, self._video_info)
+            i = pick_candidate([c["box"] for c in cands], pt)
+            self._person_cand = i
+            self._person_sel = tuple(cands[i]["center_display"])
+        self._update_person_label()
+        n = len(cands)
+        if n:
+            self._append_log(f"[gui] people on frame 0: {n} detected - click a person in the "
+                             "video preview to track it (or leave auto = largest)")
+        if self._current_video and self.preview is None and self._frame_index == 0:
+            self._preview_video_frame(self.cfg, keypoints=None)
 
     def _preview_video_frame(self, cfg: dict, keypoints: np.ndarray | None = None,
                              confidence: np.ndarray | None = None, t: int = 0) -> None:
@@ -1211,6 +1497,10 @@ class MainWindow(QMainWindow):
         if keypoints is not None:
             img = draw_keypoints(img, keypoints[t] if t < len(keypoints) else None,
                                  confidence[t] if confidence is not None and t < len(confidence) else None)
+        elif t == 0 and self._people_candidates:
+            from ..person import draw_candidates
+
+            img = draw_candidates(img, self._people_candidates, self._person_cand)
         self._show_image(img)
 
     def _show_image(self, img_bgr: np.ndarray) -> None:
@@ -1237,6 +1527,8 @@ class MainWindow(QMainWindow):
             QSize(lw, lh), Qt.AspectRatioMode.KeepAspectRatio, mode)
         self.video_label.setPixmap(pm)
         self._video_pixmap = pm
+        self.video_label.set_image_mapping(self._video_qimage.width(), self._video_qimage.height(),
+                                           pm.width(), pm.height())
 
     def resizeEvent(self, ev):  # noqa: N802
         super().resizeEvent(ev)
@@ -1272,7 +1564,8 @@ class MainWindow(QMainWindow):
         cfg_path = self._config_path or cfgmod.DEFAULT_CONFIG
         root = str(project_root(self.cfg))
         job = {"task": "pipeline", "video": item.video, "out_bvh": item.out_bvh,
-               "config_path": str(cfg_path), "project_root": root, "settings": item.settings}
+               "config_path": str(cfg_path), "project_root": root, "settings": item.settings,
+               "person": list(item.person) if item.person else None}
         job_path = self._job_file_path(item.out_bvh)
         job_path.parent.mkdir(parents=True, exist_ok=True)
         job_path.write_text(json.dumps(job, indent=1), encoding="utf-8")
@@ -1402,7 +1695,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
         item = BatchItem(video=self._current_video,
                          out_bvh=self._output_bvh_path(self._current_video, self.settings),
-                         settings=self.collect_settings())
+                         settings=self.collect_settings(), person=self._person_sel)
         self._job_log = []
         self._run_item(item)
 
@@ -2145,6 +2438,21 @@ class MainWindow(QMainWindow):
         n = metrics.get("n_frames", 0)
         det = metrics.get("detected_frames", 0)
         ql["detection"].setText(f"{det}/{n} ({100 * metrics.get('detection_rate', 0):.1f}%)")
+        pr = metrics.get("person") or {}
+        if pr and ql.get("person") is not None:
+            sel = pr.get("selected_display")
+            sel_txt = (f"selected at {sel[0]:.0f},{sel[1]:.0f}" if sel
+                       else "auto (largest on frame 0)")
+            parts = [sel_txt, f"{pr.get('first_candidates', 0)} on frame 0",
+                     f"tracked {pr.get('frames_tracked', 0)}/{pr.get('frames', 0)}"]
+            lost_f = int(pr.get("frames_lost", 0) or 0)
+            if lost_f:
+                parts.append(f"IDENTITY LOST {lost_f} frame(s)")
+            if int(pr.get("reacquisitions", 0) or 0):
+                parts.append(f"re-acquired {pr.get('reacquisitions', 0)}x (unverified)")
+            ql["person"].setText("; ".join(parts))
+        elif ql.get("person") is not None:
+            ql["person"].setText("-")
         det_arr = metrics.get("detected") or []
         missing = [i for i, v in enumerate(det_arr) if not v]
         ql["gaps"].setText(f"{len(missing)} frame(s) without detection" +
@@ -2734,6 +3042,19 @@ class MainWindow(QMainWindow):
                 self._worker.waitForFinished(2000)
             except Exception:  # noqa: BLE001
                 pass
+        if self._people_worker is not None:
+            try:
+                self._people_worker.kill()
+                self._people_worker.waitForFinished(1000)
+            except Exception:  # noqa: BLE001
+                pass
+            self._people_worker = None
+        if self._people_job_path is not None:
+            try:
+                Path(self._people_job_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._people_job_path = None
         self._stop_compare_stream()
         if self.preview is not None:
             self.preview.close()

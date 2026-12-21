@@ -55,6 +55,19 @@ pose2d:
     min_tracking_confidence: 0.5
     use_world_landmarks: true   # true: MediaPipe world landmarks are the 3D source
     min_visibility: 0.5          # below this a landmark is treated as missing
+    num_poses: 1                 # poses returned per frame (auto mode: largest is used)
+    num_poses_select: 3          # poses per frame when a person is selected (--person / GUI click)
+
+# Person selection and identity continuity (mocap/person.py).
+# `select` is [x, y] in DISPLAY video pixels (the frame as a player shows it,
+# rotation applied).  null = auto: the largest person on the first frame.
+# Candidates can be listed with `mocap people <video>` and clicked in the GUI.
+person:
+  select: null
+  max_center_shift: 0.75     # accept a candidate whose centre moved <= this x the previous box height
+  min_iou: 0.05              # ... or whose IoU with the previous box is >= this
+  reacquire_after: 2         # detector misses before the nearest candidate is re-acquired (identity NOT verified)
+  candidate_poses: 5         # MediaPipe IMAGE-mode poses on the first frame (GUI candidates / mocap people)
 
 # Hands, fingers and face (optional; off by default until validated on
 # several real clips).  Crops are cut from the FULL-resolution source frame
