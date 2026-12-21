@@ -513,3 +513,26 @@ def test_licenses_flag_research_only_models():
     assert entries["MediaPipe Pose Landmarker"]["research_only"] is False
     s = license_summary()
     assert "RESEARCH ONLY (Human3.6M)" in s and "MotionBERT" in s and "VideoPose3D" in s
+    # project licence (owner's decision, Step 9 Part F)
+    from mocap.licenses import APP_LICENSE
+
+    assert APP_LICENSE == "Apache-2.0"
+    assert "Apache-2.0" in s
+
+
+def test_project_license_is_apache_2_and_third_party_footage_is_removed():
+    """Owner's decision (Step 9 Part F): the project is Apache-2.0 and the
+    third-party sample clips / real-footage screenshots are not in the repo."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    lic = (root / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in lic and "Version 2.0" in lic
+    for name in ("walk_6s.mp4", "walk_6s_rot.mov", "walk_18s.mp4", "demo.mp4"):
+        assert not (root / "samples" / name).exists(), name
+    for name in ("09_compare_real_clip.png", "10_compare_real_highlight.png",
+                 "11_compare_real_table.png", "20_gui_quality_m4.png"):
+        assert not (root / "docs" / "screenshots" / name).exists(), name
+    assert (root / "samples" / "synthetic_walk.mp4").is_file()
+    assert "Apache" in (root / "README.md").read_text(encoding="utf-8")
+    assert "Apache" in (root / "THIRD_PARTY.md").read_text(encoding="utf-8")

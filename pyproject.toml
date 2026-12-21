@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "light-mocap"
 version = "0.1.0"
 description = "Offline markerless motion capture: video -> 3D skeleton -> BVH"
+license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",

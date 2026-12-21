@@ -175,8 +175,6 @@ leave/return.  See `docs/KNOWN_LIMITS.md`.
 
 ![Result with quality panel](screenshots/03_result_quality.png)
 
-![M4 quality rows, Ground and feet toggle, contact ticks](screenshots/20_gui_quality_m4.png)
-
 ![Worst frame](screenshots/04_worst_frame.png)
 
 ![Orbit view](screenshots/05_orbit_view.png)
@@ -251,14 +249,10 @@ leave/return.  See `docs/KNOWN_LIMITS.md`.
 
 ![Export and compare](screenshots/06_export_compare.png)
 
-Compare view on the real clip `dance_street.mp4` (both backends on the same
-video, synced timeline, orange highlight on a worst frame):
-
-![Compare view, real clip](screenshots/09_compare_real_clip.png)
-
-![Compare view, highlighted worst frame](screenshots/10_compare_real_highlight.png)
-
-![Compare report table](screenshots/11_compare_real_table.png)
+The compare view shows both backends on the same video with a synced timeline
+and an orange highlight on a worst frame; screenshots rendered on real footage
+are not included in the repository.  Regenerate the images with
+`python scripts/make_screenshots.py`.
 
 The same window at other sizes and Windows display scaling (rendered offscreen
 with `QT_SCALE_FACTOR`):

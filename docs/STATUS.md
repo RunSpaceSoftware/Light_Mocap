@@ -272,11 +272,10 @@ are **RESEARCH ONLY** (Human3.6M) - see `MODELS.md`.
   deviation; hands near the face).  Full numbers and the error list are in
   `docs/DECISIONS.md` Step 5; outputs under `tmp/step5/`.  With 2 real clips
   the backend recommendation is still provisional.
-- `samples/walk_6s.mp4`, `walk_18s.mp4`, `walk_6s_rot.mov`, `demo.mp4` — old
-  samples: they are a looped still image (no motion); keep them for speed /
-  memory measurements only, not as motion evidence. Their static exports are
-  in `samples/static_for_speed_only/` (walk_6s.bvh, walk_6s_rot.bvh,
-  walk_6s_preview_static.mp4).
+- `samples/walk_6s.mp4`, `walk_18s.mp4`, `walk_6s_rot.mov`, `demo.mp4` — removed
+  from the repository in Step 9 Part F (third-party / undocumented footage);
+  older speed / memory numbers measured on them are kept in
+  `docs/DECISIONS.md` as history only.  Their local exports were deleted too.
 - `samples/real/` is no longer empty, so the startup warning is gone; the
   synthetic-clip numbers in `docs/DECISIONS.md` remain the labelled
   PROVISIONAL baseline for the motion regressions.
@@ -506,13 +505,14 @@ config `export.glb` default is false.
 
 ```powershell
 python -m pytest -q                       # unit + small integration tests
-mocap bench samples/walk_18s.mp4          # sample numbers below
-mocap compare samples/real/dance_street.mp4  # both backends, writes compare_report.md
+mocap bench samples/synthetic_walk.mp4    # sample numbers below
+mocap compare samples/real/<your_clip>.mp4 -o compare_report.md  # both backends
 ```
 
-Samples in `samples/` are test assets only (walk_*.mp4 cropped from the
-OpenMMLab MMPose demo video; check its license before redistributing;
-`synthetic_walk.mp4` is generated locally by `scripts/make_synthetic_clip.py`).
+Samples in `samples/` are test assets only: `synthetic_walk.mp4` is generated
+locally by `scripts/make_synthetic_clip.py`; the old third-party `walk_*.mp4`
+and `demo.mp4` clips were removed in Step 9 Part F (the table below still
+includes numbers measured on them before removal).
 
 Measured on this machine (i5-12400, 4 intra-op threads, OFFLINE):
 
@@ -580,38 +580,42 @@ measured translation.  `docs/DECISIONS.md` has the worst-frame tables
 clips in `samples/real/` before choosing a production default.
 
 
-## Samples and test assets inventory (Step 9 Part D)
+## Samples and test assets inventory (Step 9 Part D; updated Step 9 Part F)
 
-Nothing in `samples/` or `docs/screenshots/` has been deleted.  Sizes below
-are the committed files (git `HEAD`); generated outputs next to the clips
-(`*.bvh`, `*.kp2d.npz`, `*_preview*.mp4`, `*.glb`, `*.retarget.json`) are
-gitignored via `.gitignore` and stay local.
+**Step 9 Part F (owner's decision): third-party footage was removed from the
+repository.**  Deleted from the tree and from local git history
+(`git filter-branch` over `refs/heads/master` + `refs/remotes/origin/master`,
+so all commit hashes changed; see `docs/DECISIONS.md` Part F):
+`samples/walk_6s.mp4`, `samples/walk_6s_rot.mov`,
+`samples/walk_18s.mp4`, `samples/demo.mp4` (third-party / undocumented
+footage) and the four screenshots rendered on real footage
+(`docs/screenshots/09_compare_real_clip.png`, `10_compare_real_highlight.png`,
+`11_compare_real_table.png`, `20_gui_quality_m4.png`).  Not done here: the
+GitHub remote (`origin/master`, fetched back to `0285d5d` for this check) still
+holds the pre-rewrite commits with the removed footage until the owner
+force-pushes; the local harness checkpoint refs (`refs/t3/...`) and the backup
+ref were deleted so the local object store no longer contains the blobs.  Local derived
+scratch files (gitignored): `samples/static_for_speed_only/` (outputs of the
+removed clips), `samples/real/dance_street.bvh` / `.kp2d.npz` (a local
+convenience BVH/2D cache made from the owner's `dance_street.mp4`, no other
+copy exists now) and the `tmp/exporttoblender/DOOOM.*` outputs (made from
+`dance_urban.mp4` by the owner's GUI).  The owner's videos
+(`samples/real/dance_street.mp4`, `dance_urban.mp4`) are untouched and remain
+gitignored.  Nothing else was deleted.  The remaining tracked assets:
 
 | Path | Size | Committed | Provenance | Redistribution note |
 | --- | --- | --- | --- | --- |
 | `samples/synthetic_walk.mp4` | 576 kB | yes | Generated locally by `scripts/make_synthetic_clip.py` (animated mannequin, 180 frames) | Own asset, no third-party footage |
-| `samples/demo.mp4` | 205 kB | yes | Old speed-test sample (looped still image) | Provenance not documented in the repo; treat as third-party until confirmed |
-| `samples/walk_6s.mp4`, `samples/walk_6s_rot.mov`, `samples/walk_18s.mp4` | 324-971 kB | yes | **Cropped from the OpenMMLab MMPose demo video** (see the Development notes above) | **Third-party footage; check the OpenMMLab MMPose demo licence before redistributing** |
-| `samples/real/dance_street.mp4` | 10.8 MB | **no** (`.gitignore`: `samples/real/*`) | Real footage in the user's local folder | Not in git; user-owned |
-| `samples/real/dance_urban.mp4` | 7.2 MB | **no** | Real footage in the user's local folder | Not in git; user-owned |
-| `docs/screenshots/*.png` (20 files) | 6.0 MB total | yes | GUI screenshots rendered offscreen by this project on the synthetic clip / the two real clips | Screenshots show frames of the real clips (face/hands overlays) -> same question as the real footage |
+| `samples/real/README.md` | - | yes | Instructions only | - |
+| `docs/screenshots/01..08, 12..19` (16 files) | 5.4 MB total | yes | GUI screenshots rendered offscreen by this project on `samples/synthetic_walk.mp4` | Own asset (no real footage) |
 | `compare_report.md`, `compare_report.json` (root) | 2.4 kB + 5.6 kB | no (`.gitignore`: `compare_report.*`) | Generated compare reports | Scratch output, regenerate locally |
+| `samples/real/*.mp4` | 10.8 MB + 7.2 MB | **no** (`.gitignore`: `samples/real/*`) | The owner's real clips | Not in git; user-owned |
 
-Repo size: `.git` is ~42 MB, of which ~6 MB is `docs/screenshots/` and the
-tracked sample clips are ~2.4 MB.
-
-**Open question for the owner (not decided here):** the public repo currently
-carries (a) `walk_*.mp4` cropped from the OpenMMLab MMPose demo video and
-(b) screenshots rendered on the two real clips.  Two ways to handle it:
-
-- **Option A - git-lfs** for `samples/**/*.mp4|mov` and `docs/screenshots/`
-  (keeps them in the repo, needs the `git-lfs` client on every clone); or
-- **Option B - remove real footage / OpenMMLab-derived clips from the public
-  repo**: drop `samples/walk_*.mp4` from git history (or from the tree only)
-  and keep the real clips out of git, pointing to the README for how to
-  supply your own clip.  The synthetic clip (generated) can stay.
-
-Nothing has been removed or rewritten; waiting for the owner's decision.
+Screenshots on real clips can be regenerated locally with
+`python scripts/make_screenshots.py --video <clip>` (the script now adds only
+the given clip to the batch tab).  Older numbers in `docs/DECISIONS.md` that
+were measured on the removed clips stay as the recorded history of those
+measurements; the clips themselves are no longer in the repository.
 
 ## Step 9 Part D: person selection, speed, Windows one-folder build
 

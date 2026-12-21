@@ -73,9 +73,13 @@ as the fallback when the lifter is disabled or unavailable.
   is only partly documented. Check the model cards before bundling; they are
   optional (`tracking.hands.enabled`, `tracking.face.enabled`, both default
   off).
-- The code is permissive throughout (MIT / Apache-2.0); the open question is
-  the **weights** trained on research datasets. Keep this table updated per
-  model.
+- The project's own code is licensed **Apache License 2.0** (owner's
+  decision, Step 9 Part F; `LICENSE`).  That licence covers the code only,
+  not the **weights** trained on research datasets (see above).  Keep this
+  table updated per model.
+- Third-party sample footage (the old `walk_*.mp4` / `demo.mp4` clips) and
+  real-footage screenshots were removed from the repository in Step 9 Part F;
+  the only shipped test clip is the generated `samples/synthetic_walk.mp4`.
 - No new model or dependency was added in Step 8: the glTF exporter, retarget
   maps, fist/curl geometry check, propagation and validation tooling are pure
   code (numpy, standard library; matplotlib for the validation plots, already

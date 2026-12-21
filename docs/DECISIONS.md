@@ -2,6 +2,61 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part F: licence Apache-2.0, third-party samples removed
+
+**Owner's decisions (asked in the Part D gate, answered now).** (F1) **Project
+licence = Apache License 2.0.**  `LICENSE` (Apache 2.0 full text + project
+header, "Copyright 2026 the Light Mocap project owner"), `pyproject.toml`
+`license = "Apache-2.0"`, README top line, `THIRD_PARTY.md` header, GUI About
+box (`mocap/licenses.py`: `APP_LICENSE = "Apache-2.0"`, line "Light Mocap:
+Apache-2.0 (see LICENSE)"), `docs/KNOWN_LIMITS.md`.  The Human3.6M-trained
+lifter weights (MotionBERT-Lite, VideoPose3D) stay **research-only** and are
+explicitly not covered by the project licence (noted in `LICENSE`, README,
+`MODELS.md`, the About box and the M3 config warning).  Test:
+`tests/test_lifter.py::test_project_license_is_apache_2_and_third_party_footage_is_removed`
++ the About summary check.  No NOTICE file (no third-party code is bundled;
+dependencies are pip-installed and their licences are listed in
+`THIRD_PARTY.md`).
+
+(F2) **Third-party footage removed from the repository** (owner: "i dont
+have copyright for them").  Removed from the tree and rewrite of all history
+(`git filter-branch --index-filter`, every commit re-written; the object
+store was pruned): `samples/walk_6s.mp4`, `samples/walk_6s_rot.mov`,
+`samples/walk_18s.mp4`, `samples/demo.mp4` (cropped from the OpenMMLab
+MMPose demo video / undocumented looped still), and the four screenshots
+rendered on real footage `docs/screenshots/09_compare_real_clip.png`,
+`10_compare_real_highlight.png`, `11_compare_real_table.png`,
+`20_gui_quality_m4.png`.  `samples/synthetic_walk.mp4` (generated locally),
+the other 16 screenshots (rendered on the synthetic clip) and the owner's
+gitignored `samples/real/dance_street.mp4` / `dance_urban.mp4` stay.  Local
+gitignored scratch derived from the same footage was deleted too:
+`samples/static_for_speed_only/` (exports of walk_6s), `samples/real/dance_street.bvh`
++ `.kp2d.npz` and `tmp/exporttoblender/DOOOM.*` (outputs derived from the
+owner's clips; no other copy exists).  `docs/USER_GUIDE.md` no longer embeds
+the removed screenshots; `scripts/make_screenshots.py` no longer adds
+`walk_6s.mp4` to the batch tab; `docs/STATUS.md` inventory updated; the older
+numbers in this file measured on the removed clips stay as history.  Git
+history rewrite: all 11 pre-Part-F commits re-written; old -> new hashes:
+Part A `45016eb -> 50b3809`, B `c9e0f47 -> f0a991b`, C `4870581 -> 1180095`,
+D `0285d5d -> 3f9b600`, E `dfe5bad -> 754c4f0`; the Part F commit is the tip of
+`master` (the no-rewrite equivalent of the old `dfe5bad`, same message; roll
+back with `git revert master` or `git reset --hard 754c4f0`); provenance notes
+for the removed assets are kept in `docs/STATUS.md` ("Samples and test assets
+inventory (Step 9 Part D; updated Step 9 Part F)").  Verification: before the
+final clean-up the local refs that still held pre-rewrite commits were deleted
+(`refs/original/*` from filter-branch, the temporary `refs/backup/pre-partf`,
+the 18 harness checkpoint refs `refs/t3/orchestration-v2/checkpoints/...`
+-written by the agent harness, not project branches, and the stale
+`refs/remotes/origin/*` tracking refs re-fetched from GitHub), then `git reflog
+expire --expire=now --expire-unreachable=now --all` + `git gc --prune=now
+--aggressive`: object store 6.5 MB, 397 objects in one pack; `git log --all
+--name-only` and `git rev-list --objects --all` contain none of the removed
+paths / blobs; the working tree of the rewritten Part E equals the old Part E
+except the 8 deleted files; suite re-run (see the report).  **Pushed copies
+are unaffected until force-pushed** (the removed file paths are still named in this entry, in older docs entries and in the Part F commit message; the blobs themselves are gone) - the GitHub remote `origin/master` still
+at `0285d5d` until the owner force-pushes `master`; the remote's own object
+store is not accessible from here.
+
 ## Step 9 — Part E: standard BVH/glTF export FK, Z-up sign fix, T-pose rest fix, Blender-verified
 
 **What changed.** (E1) **Export FK convention = standard BVH.** The fitter
@@ -150,9 +205,11 @@ long-form content moved to `docs/STATUS.md`, `docs/KNOWN_LIMITS.md`,
 `docs/USER_GUIDE.md`; new `THIRD_PARTY.md` (dependency/runtime licence table);
 a samples/test-asset inventory with provenance and redistribution notes is in
 `docs/STATUS.md` -> "Samples and test assets inventory (Step 9 Part D)".  No
-file in `samples/` or `docs/screenshots/` was deleted; the open question
-(git-lfs vs removing the OpenMMLab-derived `walk_*.mp4` clips and the
-real-footage screenshots from the public repo) is left to the owner.  The
+file in `samples/` or `docs/screenshots/` was deleted at that point; the open
+question (git-lfs vs removing the OpenMMLab-derived `walk_*.mp4` clips and the
+real-footage screenshots from the public repo) was left to the owner and
+**decided in Step 9 Part F: removed from the tree and from git history** (see
+the Part F entry).  The
 clean-clone test found a repo-hygiene bug: the `.gitignore` rule `_*` also
 matched every Python package `__init__.py` and `mocap/gui/__main__.py`, so a
 fresh clone had no `mocap/__init__.py` (`mocap.__version__`, `python -m mocap.gui`

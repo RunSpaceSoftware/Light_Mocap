@@ -4,7 +4,9 @@ Offline, CPU-only markerless motion capture: pre-recorded single-camera video
 in, 3D skeleton animation out (BVH, plus glTF `.glb` + retarget maps).
 No GPU or network is needed at runtime, after a one-time model download.
 
-**License: to be decided by the owner** (no licence has been chosen yet).
+**License: Apache License 2.0** (see `LICENSE`).  The Human3.6M-trained
+temporal lifter weights are research-only and not covered by this licence
+(see `MODELS.md`).
 
 > The output is a fitted skeleton, not ground-truth mocap.  Numbers in this
 > project are **fit fidelity** (FK round-trip error against the detector's
@@ -72,7 +74,7 @@ files-written + read-back panel; compare table), **Batch** (queue; also
 export glTF), **Log**.  Settings live in `%APPDATA%\LightMocap\gui_settings.json`.
 No network at runtime (the only network step is the one-time model download),
 no telemetry.  See `docs/USER_GUIDE.md` and
-`docs/screenshots/`.
+`docs/screenshots/` (rendered on the synthetic clip).
 
 More than one person in the clip: the first-frame preview draws numbered boxes
 - click the person to track (or `mocap people` / `--person x,y`); identity is
@@ -125,11 +127,12 @@ imports are unverified.
 
 `samples/` holds test assets; `samples/real/` is gitignored for your own
 clips (drop a moving-person video there; see `samples/real/README.md`).
-Inventory, sizes, provenance and the **open question about redistributing
-third-party footage** (walk_*.mp4 cropped from the OpenMMLab MMPose demo
-video; screenshots rendered on real clips) are in `docs/STATUS.md` ->
-"Samples and test assets inventory".  Nothing has been deleted; the owner's
-decision (git-lfs vs removing those clips from the public repo) is pending.
+The only test clip shipped in the repository is the generated
+`samples/synthetic_walk.mp4` (made locally by `scripts/make_synthetic_clip.py`).
+Third-party sample footage (the old `walk_*.mp4` / `demo.mp4` clips) and
+screenshots rendered on real footage were **removed from the repository** at
+the owner's request (Step 9 Part F); the provenance notes are kept in
+`docs/STATUS.md` -> "Samples and test assets inventory".
 
 ## Where to read more
 

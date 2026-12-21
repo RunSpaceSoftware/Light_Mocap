@@ -140,7 +140,8 @@ def test_summary_text_variants():
     assert s.startswith("camera static") and "3.0%" in s
 
 
-@pytest.mark.skipif(not REAL.is_file(), reason="real clip not present")
+@pytest.mark.skipif(not REAL.with_suffix(".kp2d.npz").is_file(),
+                    reason="real clip cache (dance_street.kp2d.npz) not present")
 def test_real_clip_measured_static():
     """dance_street.mp4: background judged static (0->N matching: <0.5 px, 0.1%)."""
     kpz = np.load(REAL.with_suffix(".kp2d.npz"))

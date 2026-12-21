@@ -217,8 +217,8 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   **Download now**, and the rest stays offline.  The RTMPose hand model and
   the two lifter ONNX files are not offered by the dialog (they need
   `--only hands` / `rtmpose` / `lifter` or manual placement); the lifters are
-  research-only (Human3.6M) and must not be redistributed without the owner's
-  licence decision.
+  research-only (Human3.6M): they are not covered by the project's Apache-2.0
+  licence (`LICENSE`) and must not be redistributed commercially.
 
 ## Recording tips
 

@@ -28,11 +28,15 @@ def license_entries() -> list[dict]:
     ]
 
 
+APP_LICENSE = "Apache-2.0"
+
+
 def license_summary() -> str:
     rows = []
     for e in license_entries():
         warn = "<b style='color:#e05a5a'>RESEARCH ONLY (Human3.6M)</b> - " if e["research_only"] else ""
         rows.append(f"<li>{warn}{e['name']}: {e['license']}</li>")
-    return ("<b>Models</b><ul>" + "".join(rows) + "</ul>"
+    return ("<b>Light Mocap</b>: Apache-2.0 (see LICENSE).<br>"
+            "<b>Models</b><ul>" + "".join(rows) + "</ul>"
             "<i>Research-only weights are for evaluation only; do not use them commercially "
             "without a licence.</i>")

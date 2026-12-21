@@ -1,9 +1,9 @@
 # Third-party components
 
-Light Mocap's own code is unlicensed for now (see README: "License: to be
-decided by the owner").  The project bundles or depends on the following
-third-party components.  Model weights are listed separately in `MODELS.md`
-(source, size, licence and usage restrictions).
+Light Mocap's own code is licensed under the **Apache License 2.0** (see
+`LICENSE`; chosen by the project owner in Step 9 Part F).  The project bundles
+or depends on the following third-party components.  Model weights are listed
+separately in `MODELS.md` (source, size, licence and usage restrictions).
 
 ## Python packages at runtime
 

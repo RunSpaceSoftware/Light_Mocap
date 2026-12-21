@@ -79,7 +79,7 @@ def main() -> int:
     win.tabs.setCurrentIndex(1)
     pump(app, 0.2)
     win.grab().save(str(out / "06_export_compare.png"))
-    win.add_batch_files([a.video, "samples/walk_6s.mp4"])
+    win.add_batch_files([a.video])
     win.tabs.setCurrentIndex(2)
     pump(app, 0.2)
     win.grab().save(str(out / "07_batch.png"))
