@@ -3,12 +3,16 @@
 Skeleton:
   - one glTF node per joint (the 24-joint body skeleton, or the 64-joint
     skeleton with fingers when hand fitting is enabled);
-  - the project's BVH convention rotates each joint's own OFFSET by its own
-    local rotation: pos[j] = pos[parent] + R_world[j] @ offset[j].  glTF
-    nodes use the standard TRS convention, so every joint node gets an
-    animated translation R_local[t, j] @ offset[j] plus its rotation
-    (the root's translation is the root path).  Read-back FK therefore
-    reproduces the BVH positions exactly.
+  - STANDARD skeleton transforms (the same convention as the BVH files):
+    every node's (constant) translation is its rest offset, its rotation is
+    the animated local rotation, and the root's translation carries the root
+    path.  World transform: pos[j] = pos[parent] + R_world[parent] @ offset[j]
+    (a joint's rotation orients its children).  `mocap.export.rest.to_standard`
+    converts the fitter's internal rotations before writing, so the .glb and
+    the BVH carry the same standard skeleton and `verify_glb` compares them
+    directly.  Blender imports the rest pose from the node transforms
+    (T-pose with the default T-pose offsets) and the animation from the
+    rotation tracks.
   - a skinned marker mesh (one small octahedron per joint, 100% weighted to
     that joint) so Blender/Unity/Unreal import an armature/skeleton instead
     of disconnected animated nodes.  It is a placeholder visual, not a body
@@ -263,13 +267,16 @@ def write_gltf(fit, names: list[str], parents: list[int], out_path: str | Path,
     """Write a .glb (glTF 2.0 binary) from a fitted motion.  Returns a small
     info dict (sizes, node/mesh/animation counts).
 
-    offsets / euler / 
-oot_translation override the fit's rest offsets,
+    offsets / euler / root_translation override the fit's rest offsets,
     local rotations and root path (the GUI exports the T-pose BVH rest and
-    the root-motion / units / axis options this way).  scale multiplies all
-    lengths (node translations, root translation, node rest positions).
-    axis_convention == "Z-up" rotates the whole motion -90 deg about X
-    (Y-up -> Z-up, same convention as the BVH writer): rotations only."""
+    the root-motion / units / axis options this way).  `euler` are STANDARD
+    local rotations (a joint's rotation orients its children), as produced by
+    `mocap.export.rest.to_standard`.  scale multiplies all lengths (node
+    translations, root translation, node rest positions).
+    axis_convention == "Z-up" rotates the whole motion +90 deg about X (Y-up
+    -> Z-up: (x, y, z) -> (x, -z, y), same convention as the BVH writer):
+    the root rotation gets R_up on the left and the root translation is
+    rotated; node offsets are unchanged."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     names = [str(n) for n in names]
@@ -295,15 +302,12 @@ oot_translation override the fit's rest offsets,
 
     local_R = euler_to_matrix(euler, channels)          # (T, J, 3, 3)
     if str(axis_convention).upper() == "Z-UP" and T > 0:
-        # rotate the whole motion -90 deg about X (Y-up -> Z-up, the BVH
-        # writer's convention): the root local rotation gets R_up on the left
-        # on every frame and the root translation is rotated.  The offsets are
-        # LEFT UNCHANGED: with local'[root] = R_up @ local[root] and every
-        # child local unchanged, the world rotations become R_up @ R and
-        # local'[j] @ offset[j] (non-root node translations are local @ offset)
-        # already equals R_up @ (local[j] @ offset[j]).  Rotating the offsets
-        # too would rotate every bone twice (see bvh.write_bvh).
-        R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+        # rotate the whole motion +90 deg about X: (x, y, z) -> (x, -z, y),
+        # Y-up -> Z-up (same as bvh.write_bvh): the root local rotation gets
+        # R_up on the left on every frame and the root translation is rotated.
+        # Standard FK then rotates every world rotation and position by R_up;
+        # node offsets are LEFT UNCHANGED.
+        R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
         local_R = local_R.copy()
         for j in range(J):
             if parents[j] < 0:
@@ -317,22 +321,17 @@ oot_translation override the fit's rest offsets,
     offsets_s = offsets * scale
     rest_pos_s = rest_pos * scale
     root_s = root_tr * scale
-    # node translations: R_local @ offset (non-root), root path (root)
-    trans = np.empty((T, J, 3), dtype=np.float64)
-    for j in range(J):
-        if parents[j] < 0:
-            trans[:, j] = root_s
-        else:
-            trans[:, j] = np.einsum("tij,j->ti", local_R[:, j], offsets_s[j])
 
     g = _GLB()
     time_acc = g.add(np.arange(T, dtype=np.float64) / float(max(fps, 1e-6)), 5126,
                      "SCALAR", minmax=True)
     rot_acc = []
-    trans_acc = []
     for j in range(J):
         rot_acc.append(g.add(quat[:, j, :], 5126, "VEC4"))
-        trans_acc.append(g.add(trans[:, j, :], 5126, "VEC3"))
+    # only the root has an animated translation (the root path); every other
+    # node's translation is its constant rest offset (in the node TRS)
+    root_is_animated = parents[0] < 0
+    root_trans_acc = g.add(root_s, 5126, "VEC3") if root_is_animated else None
 
     nodes = []
     children = [[] for _ in range(J)]
@@ -340,7 +339,12 @@ oot_translation override the fit's rest offsets,
         if parents[j] >= 0:
             children[parents[j]].append(j)
     for j in range(J):
-        node = {"name": names[j], "translation": [float(x) for x in offsets_s[j]]}
+        if parents[j] < 0:
+            # root: default translation = first root position (the animation
+            # overrides it per frame); offset stays 0
+            node = {"name": names[j], "translation": [float(x) for x in root_s[0]]}
+        else:
+            node = {"name": names[j], "translation": [float(x) for x in offsets_s[j]]}
         if children[j]:
             node["children"] = children[j]
         nodes.append(node)
@@ -381,10 +385,11 @@ oot_translation override the fit's rest offsets,
                               "interpolation": "LINEAR"})
         anim_channels.append({"sampler": len(anim_samplers) - 1,
                               "target": {"node": j, "path": "rotation"}})
-        anim_samplers.append({"input": time_acc, "output": trans_acc[j],
+    if root_is_animated:
+        anim_samplers.append({"input": time_acc, "output": root_trans_acc,
                               "interpolation": "LINEAR"})
         anim_channels.append({"sampler": len(anim_samplers) - 1,
-                              "target": {"node": j, "path": "translation"}})
+                              "target": {"node": 0, "path": "translation"}})
 
     # face: placeholder head mesh with 52 morph targets + weights animation
     face_info = {"morph_targets": 0, "blendshape_names": [], "weights_channel": False}

@@ -817,7 +817,12 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         "axis_convention": str(out.get("axis_convention", "Y-up")),
         "base_name": None,
     }
-    export_opts.update({k: v for k, v in (cfg.get("export") or {}).items() if k in export_opts})
+    exp_cfg = cfg.get("export") or {}
+    export_opts.update({k: v for k, v in exp_cfg.items()
+                        if k in export_opts and k != "glb"})
+    # glTF can be requested by the config export block or by output.gltf.enabled
+    # (the `run --gltf` flag sets the latter); either one enables it
+    export_opts["glb"] = bool(gcfg.get("enabled", False) or exp_cfg.get("glb", False))
     if not (export_opts["bvh"] or export_opts["glb"]):
         export_opts["bvh"] = True
     report = write_export(result, fit, write_names, write_parents, skel.channels,
@@ -838,13 +843,21 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
     without the finger joints), root_motion (bool), scale (m per unit: 1.0 m,
     0.01 cm), axis_convention ('Y-up' | 'Z-up'), base_name (str | None).
 
-    Returns a report: files [{path, kind, bytes, frames}], rest_pose report,
+    The fitter's internal own-rotation rotations are converted to the
+    STANDARD BVH/glTF convention (a joint's rotation orients its children)
+    with `mocap.export.rest.to_standard` for the chosen rest skeleton before
+    writing, so the BVH and .glb carry the same standard skeleton that
+    Blender imports upright with the correct poses.
+
+    Returns a report: files [{path, kind, bytes, frames}], rest_pose report
+    (convention, posed_fk_max_abs_m = parsed-file standard FK round trip,
+    standard_vs_fit_mean_m / max_m = standard vs fitter internal positions),
     gltf report, readback {bvh: {...}, glb: {...}} (independent FK check of
     the written BVH, and verify_glb of the written .glb against it).
     result.gltf_report / result.rest_pose_report / result.export_report
     are set."""
-    from .export.bvh import fk_from_parsed, parse_bvh, write_bvh
-    from .export.rest import rotate_local_to_rest, tpose_offsets
+    from .export.bvh import fk_from_parsed, fk_standard, parse_bvh, write_bvh
+    from .export.rest import internal_positions, to_standard, tpose_offsets
     from .skeleton.hand_model import default_hand_local
 
     opt = {"bvh": True, "glb": False, "retarget_map": True, "rest_pose": "tpose",
@@ -881,18 +894,44 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
     T = int(euler.shape[0])
     root_tr = None if fit.root_translation is None else np.asarray(fit.root_translation, dtype=np.float64)
     rest_pose = str(opt["rest_pose"]).lower()
-    w_offsets, w_euler = offsets, euler
-    rest_rep = {"rest_pose": rest_pose, "joints": int(J)}
+    rest_rep = {"rest_pose": rest_pose, "joints": int(J),
+                "convention": "standard_bvh"}
+    if rest_pose not in ("tpose", "frame0"):
+        raise ValueError(f"unknown output.bvh.rest_pose '{rest_pose}' (tpose | frame0)")
     if rest_pose == "tpose":
-        w_offsets = tpose_offsets(offsets, names2, parents2,
-                                  hand_fn=lambda side: default_hand_local(side, 0.0))
-        w_euler = rotate_local_to_rest(euler, offsets, w_offsets, parents2, channels)
+        # finger joints: keep the subject's tracked hand geometry (the
+        # canonical rest hand from the hand fit) in the T-pose hand frame
+        sides = (getattr(fit, "hand_report", None) or {}).get("sides") or {}
+
+        def _hand_fn(side: str):
+            rl = (sides.get(side) or {}).get("rest_landmarks_local_m")
+            if rl is not None:
+                arr = np.asarray(rl, dtype=np.float64)
+                if arr.shape == (21, 3) and np.isfinite(arr).all():
+                    return arr
+            return default_hand_local(side, 0.0)
+
+        w_offsets = tpose_offsets(offsets, names2, parents2, hand_fn=_hand_fn)
         rest_rep["bone_lengths_unchanged"] = bool(
             np.allclose(np.linalg.norm(w_offsets, axis=1), np.linalg.norm(offsets, axis=1), atol=1e-9))
-    elif rest_pose != "frame0":
-        raise ValueError(f"unknown output.bvh.rest_pose '{rest_pose}' (tpose | frame0)")
+    else:
+        # frame0 rest: the fit's own frame-0-direction offsets are the rest
+        # skeleton (still re-expressed in the standard convention)
+        w_offsets = offsets
+        rest_rep["bone_lengths_unchanged"] = True
+    # re-express the fitter's internal rotations in the STANDARD BVH / glTF
+    # convention (a joint's rotation orients its children) for this rest
+    # skeleton; the rigid-skeleton restriction changes the posed positions
+    # slightly (see rest.to_standard) - report how much
+    w_euler = to_standard(euler, offsets, w_offsets, parents2, names2, channels)
     if not opt["root_motion"]:
         root_tr = np.zeros((T, 3)) if root_tr is not None else None
+    p_internal = internal_positions(euler, offsets, parents2, root_tr, channels)
+    p_std = fk_standard(w_offsets, w_euler, parents2, root_tr, channels)
+    if T > 0:
+        dev = np.linalg.norm(p_std - p_internal, axis=2)
+        rest_rep["standard_vs_fit_mean_m"] = float(dev.mean())
+        rest_rep["standard_vs_fit_max_m"] = float(dev.max())
     files: list[dict] = []
     base = Path(opt["base_name"]).name if opt.get("base_name") else out_path.stem
     if base in ("", ".", ".."):
@@ -917,29 +956,26 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
             axis_convention=str(opt["axis_convention"]),
         )
         _rec(bvh_path, "bvh")
-        if rest_pose == "tpose":
-            from .skeleton.rotations import euler_to_matrix
-
-            d_new = parse_bvh(str(bvh_path))
-            p_new = fk_from_parsed(d_new)
-            _R = euler_to_matrix(euler, channels)
-            _W = np.zeros_like(_R)
-            _P = np.zeros((_R.shape[0], J, 3))
-            _root = root_tr if root_tr is not None else np.zeros((_R.shape[0], 3))
-            for _j, _p in enumerate(parents2):
-                _W[:, _j] = _R[:, _j] if _p < 0 else _W[:, _p] @ _R[:, _j]
-                _off_w = np.einsum("tij,j->ti", _W[:, _j], offsets[_j])
-                _P[:, _j] = _root + _off_w if _p < 0 else _P[:, _p] + _off_w
-            _scale = float(opt["scale"])
-            # the BVH writer emits joints in depth-first order (children
-            # before the next sibling), so a parsed file's joint order can
-            # differ from the index order of names2; match by joint name
-            p_names = list(d_new.get("names", []))
-            if p_names and len(p_names) == J and p_new.shape == _P.shape:
-                idx_p = [p_names.index(n) for n in names2]
-                p_new = p_new[:, idx_p]
-            rest_rep["posed_fk_max_abs_m"] = (float(np.abs(p_new - _P * _scale).max())
-                                               if p_new.shape == _P.shape else float("inf"))
+        # read the new file back: its standard FK must reproduce the expected
+        # standard positions (before the axis rotation / unit scale); the
+        # deviation from the internal fit positions is reported above
+        d_new = parse_bvh(str(bvh_path))
+        p_new = fk_from_parsed(d_new)
+        _scale = float(opt["scale"])
+        _exp = p_std.copy()
+        if str(opt["axis_convention"]).upper() == "Z-UP":
+            R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+            _exp = _exp @ R_up.T
+        _exp = _exp * _scale
+        # the BVH writer emits joints in depth-first order (children before
+        # the next sibling), so a parsed file's joint order can differ from
+        # the index order of names2; match by joint name
+        p_names = list(d_new.get("names", []))
+        if p_names and len(p_names) == J and p_new.shape == _exp.shape:
+            idx_p = [p_names.index(n) for n in names2]
+            p_new = p_new[:, idx_p]
+        rest_rep["posed_fk_max_abs_m"] = (float(np.abs(p_new - _exp).max())
+                                           if p_new.shape == _exp.shape else float("inf"))
     face_path = None
     if result.face_report and result.face_report.get("files"):
         fj = result.face_report["files"].get("json") if isinstance(result.face_report["files"], dict) else None

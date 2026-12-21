@@ -26,7 +26,7 @@ DEFAULTS: dict = {
     "body_height_m": 1.6,
     "output_fps": 0,               # 0 = keep the clip's fps
     "scale": 1.0,                  # metres -> output unit (1.0 m, 0.01 cm)
-    "axis_convention": "Y-up",     # Y-up (BVH as written) | Z-up (rotated on export)
+    "axis_convention": "Y-up",     # Y-up (BVH/glTF standard, Blender importer converts) | Z-up (raw Z-up coords)
     "output_folder": "",           # "" = next to the video
     # Export section defaults (also used by Run and the Batch queue)
     "export_bvh": True,           # write <base>.bvh

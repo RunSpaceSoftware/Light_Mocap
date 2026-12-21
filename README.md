@@ -95,19 +95,31 @@ Both are **provisional** (2 real clips, no ground truth) - see
 
 ## What you get
 
-- **BVH** (24 joints, T-pose rest, ZXY channels, Y-up world, metres,
+- **BVH** (24 joints, T-pose rest by default — legs straight down, hips
+  lateral, arms horizontal, feet forward; ZXY channels, Y-up world, metres,
   approximate root motion; `output.bvh.rest_pose: tpose|frame0`) - 64 joints
-  with fingers when hands are on.
-- **glTF 2.0 `.glb`** (`--gltf` / `output.gltf.enabled`) with a skinned marker
-  mesh and, with face on, a placeholder head with 52 ARKit morph targets.
+  with fingers when hands are on.  Written in the **standard BVH convention**
+  (a joint's rotation orients its children, as Blender / Maya import it);
+  the pipeline converts the fitter's internal rotations with
+  `mocap.export.rest.to_standard`.
+- **glTF 2.0 `.glb`** (`--gltf` / `output.gltf.enabled`) with the same
+  standard skeleton (constant rest-offset node translations, animated joint
+  rotations, root translation animation only), a skinned marker mesh and,
+  with face on, a placeholder head with 52 ARKit morph targets.
 - **Retarget maps** `<name>.retarget.json` for Mixamo / Rigify / Unity
   Humanoid / Unreal.
 - `.face.json` / `.face.csv` blendshape sidecar when the face stage is on.
 - `mocap compare` report (markdown + JSON) across backends.
 
-Blender steps (BVH import, numerical check `scripts/blender_check_bvh.py`,
-retargeting, face blendshapes) are in `docs/STATUS.md`.  Blender / Mixamo /
-Unity / Unreal are not installed here, so their imports are unverified.
+Blender: keep the axis setting at **Y-up** (the default) — Blender's BVH and
+glTF importers convert Y-up to Blender's Z-up, and the files import upright
+with the pose bones matching the exported positions to < 2e-6 m (Blender
+5.3.1, MCP-checked).  Z-up files carry raw Z-up coordinates: import a Z-up
+BVH with `axis_forward='Y'`, `axis_up='Z'`, and rotate a Z-up `.glb` object
++90° about X after import.  Blender steps (BVH import, numerical check
+`scripts/blender_check_bvh.py`, retargeting, face blendshapes) are in
+`docs/STATUS.md`.  Mixamo / Unity / Unreal are not installed here, so their
+imports are unverified.
 
 ## Samples
 

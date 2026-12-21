@@ -654,7 +654,9 @@ class MainWindow(QMainWindow):
         self.w_axis = _ElidedComboBox()
         self.w_axis.setEditable(True)
         self.w_axis.addItems(["Y-up", "Z-up"])
-        self.w_axis.setToolTip("World up axis of the exported files (Z-up = rotated -90 deg about X).")
+        self.w_axis.setToolTip("World up axis of the exported files. Y-up is the BVH/glTF standard that Blender's "
+                               "importers convert to Blender's Z-up; Z-up writes raw Z-up coordinates (rotated +90 deg "
+                               "about X) for tools that expect them.")
         _add_row(fa, "Axis convention", self.w_axis)
         self.w_out_base = QLineEdit()
         self.w_out_base.setPlaceholderText("video file name")
@@ -862,7 +864,9 @@ class MainWindow(QMainWindow):
         self.w_exp_units.setToolTip("Length unit of the exported files (metres x1, centimetres x0.01).")
         self.w_exp_axis = _ElidedComboBox()
         self.w_exp_axis.addItems(["Y-up", "Z-up"])
-        self.w_exp_axis.setToolTip("World up axis of the exported files (Z-up = rotated -90 deg about X).")
+        self.w_exp_axis.setToolTip("World up axis of the exported files. Y-up is the BVH/glTF standard that Blender's "
+                                   "importers convert to Blender's Z-up; Z-up writes raw Z-up coordinates (rotated +90 "
+                                   "deg about X) for tools that expect them.")
         units_row.addWidget(self.w_exp_units, 1)
         units_row.addWidget(self.w_exp_axis, 1)
         _add_row(exp_form, "Units / axis", units_row)

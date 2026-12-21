@@ -3,16 +3,30 @@
 Writer: hierarchy from parents + rest OFFSETs (parent-relative, never
 stretched), per-joint rotation channels in the configured order (default ZXY:
 first letter outermost, R = Rz @ Rx @ Ry), root Xposition Yposition Zposition
-(file units, * scale, zeroed when root_motion=False).  Every joint ends in an
-End Site.  Euler angles are written from the fitted motion in degrees.
+(file units, * scale, zeroed when root_motion=False).  Every leaf joint gets
+an End Site offset along its rest bone direction (non-zero so Blender does not
+warn about zero-length leaf bones / invent a 0.1 m tail).  Euler angles are
+written from the fitted motion in degrees, in the standard BVH convention
+below (the pipeline converts the fitter's internal rotations with
+`mocap.export.rest.to_standard` before writing).
+
+FK convention (STANDARD BVH, what Blender / Maya / MotionBuilder implement):
+    pos[j] = pos[parent] + rot[parent] @ offset[j]
+    rot[j] = rot[parent] @ local[j]
+(the root adds its translation to its offset).  A joint's own rotation orients
+its children's bones.  The pipeline's `write_export` re-expresses the fitter's
+internal own-rotation representation into this convention before calling
+`write_bvh` (see `mocap.export.rest.to_standard`).
 
 Reader: parse_bvh(path) returns the hierarchy and the motion rows (exact
 channel order from the file header), plus euler (T, J, 3) radians in the
-file's channel order and root translation.  Used by the FK round-trip test.
+file's channel order and root translation.  `fk_from_parsed` implements the
+standard FK above.  Used by the FK round-trip tests and the preview/GUI.
 
-Keyframes: export_keyframe_bvh writes source frames with the given
-interpolation; currently linear interpolation of all channels between the
-key frames (M2 gap-fill cuts), i.e. the file holds only the key frames.
+Z-up: the whole Y-up motion is rotated +90 deg about X: (x, y, z) ->
+(x, -z, y) (old +Y up becomes +Z up, old +Z forward becomes -Y).  This is the
+right-handed Y-up -> Z-up mapping; Blender's own glTF/BVH importer converts
+Y-up -> Z-up with the same mapping (x, -z, y), so keep Y-up for Blender.
 """
 from __future__ import annotations
 
@@ -37,20 +51,23 @@ def write_bvh(path: str, offsets: np.ndarray, euler: np.ndarray,
               root_translation: np.ndarray | None = None, scale: float = 1.0,
               channels: str = "ZXY", root_motion: bool = True,
               axis_convention: str = "Y-up") -> None:
-    """Write a BVH file. euler: (T, J, 3) radians in `channels` order.
+    """Write a BVH file. euler: (T, J, 3) radians in `channels` order,
+    STANDARD BVH local rotations (a joint's rotation orients its children).
 
-    axis_convention: "Y-up" writes the data as given (the project convention).
-    "Z-up" rotates the whole skeleton -90 deg about X (y-up -> z-up: old +Y
-    becomes +Z, old +Z becomes -Y): the root local rotation gets R_up on the
-    left on EVERY frame (unwrapped so the Euler channels stay continuous) and
-    the root translation is rotated; every other joint's local rotation and
-    the offsets are unchanged (with rot' = R_up @ rot, rot' @ offset already
-    equals R_up @ (rot @ offset)).
+    axis_convention: "Y-up" writes the data as given.
+    "Z-up" rotates the whole skeleton +90 deg about X (Y-up -> Z-up:
+    (x, y, z) -> (x, -z, y), old +Y up becomes +Z up, old +Z forward becomes
+    -Y): the root local rotation gets R_up on the left on EVERY frame
+    (unwrapped so the Euler channels stay continuous) and the root translation
+    is rotated; every other joint's local rotation and the offsets are
+    unchanged.  In the standard FK, world rotations become R_up @ rot[j] and
+    child positions become R_up @ p, so the whole pose is one rigid rotation.
     """
     z_up = axis_convention.upper() == "Z-UP"
     if z_up:
         eu0 = np.asarray(euler, dtype=np.float64)
-        R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+        # (x, y, z) -> (x, -z, y): +Y(up) -> +Z, +Z(front) -> -Y
+        R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
         eu = eu0.copy()
         if eu.shape[0] > 0:
             from ..skeleton.rotations import euler_to_matrix, matrix_to_euler, unwrap_euler
@@ -58,15 +75,6 @@ def write_bvh(path: str, offsets: np.ndarray, euler: np.ndarray,
             eu_new, fl = matrix_to_euler(R_up @ R0, channels, return_flips=True)
             eu[:, 0] = unwrap_euler(eu_new, channels, flips=fl)
         euler = eu
-        # FK convention: pos[j] = pos[parent] + rot[j] @ offset[j] with
-        # rot[j] = rot[parent] @ local[j].  With rot'[root] = R_up @ rot[root]
-        # (every child local unchanged) the world rotations become
-        # rot'[j] = R_up @ rot[j], so rot'[j] @ offset[j] = R_up @ (rot[j] @
-        # offset[j]) with the offsets LEFT UNCHANGED.  Only the root
-        # translation is rotated: root' = R_up @ root (row vector @ R_up.T).
-        # (Rotating the offsets too would rotate the limb vectors a second
-        # time; checked by FK against the Y-up file:
-        # max |p_z - R_up p_y| = 2e-16 m on the calibration set.)
         if root_translation is not None:
             root_translation = np.asarray(root_translation, dtype=np.float64) @ R_up.T
     return _write_bvh(path, offsets, euler, parents, names, fps,
@@ -130,9 +138,21 @@ def _write_bvh(path: str, offsets: np.ndarray, euler: np.ndarray,
         for c in children[j]:
             emit(c, depth + 1)
         if not children[j]:
+            # End Site extends the leaf bone along its rest bone direction
+            # (non-zero: Blender warns about / invents tails for zero-length
+            # node offsets).  The tail is in the joint's local frame, rotated
+            # with the joint: 25% of the leaf bone length clamped to
+            # 15..80 mm.
+            v = off[j]
+            lv = float(np.linalg.norm(v))
+            if lv > 1e-9:
+                tl = min(max(0.25 * lv, 0.015), 0.08)
+                e = v / lv * tl * scale
+            else:
+                e = np.array([0.0, 0.02 * scale, 0.0])
             lines.append(ind + "\tEnd Site")
             lines.append(ind + "\t{")
-            lines.append(f"{ind}\t\tOFFSET 0.000000 0.000000 0.000000")
+            lines.append(f"{ind}\t\tOFFSET {e[0]:.6f} {e[1]:.6f} {e[2]:.6f}")
             lines.append(ind + "\t}")
         lines.append(ind + "}")   # close the joint block
 
@@ -152,37 +172,49 @@ def _write_bvh(path: str, offsets: np.ndarray, euler: np.ndarray,
         fh.write("\n".join(lines) + "\n")
 
 
-def fk_from_parsed(d: dict) -> np.ndarray:
-    """Forward kinematics from a parsed BVH dict (written by write_bvh):
-    returns (T, J, 3) joint positions in the parsed joint order, using the
-    project's convention pos[j] = pos[parent] + rot[j] @ offset[j],
-    rot[j] = rot[parent] @ local[j]."""
+def fk_standard(offsets: np.ndarray, euler: np.ndarray, parents,
+                root_translation: np.ndarray | None = None,
+                channels: str = "ZXY") -> np.ndarray:
+    """Standard BVH forward kinematics: pos[j] = pos[parent] +
+    rot[parent] @ offsets[j], rot[j] = rot[parent] @ local[j]; the root is at
+    its translation plus its offset.  euler: (T, J, 3) radians in `channels`
+    order.  Returns (T, J, 3) positions."""
     from ..skeleton.rotations import euler_to_matrix
 
-    eu = d["euler"]
-    rot_order = d["rot_order"]
-    off = np.asarray(d["offsets"], dtype=np.float64)
-    parents = np.asarray(d["parents"], dtype=int)
-    n = len(parents)
+    eu = np.asarray(euler, dtype=np.float64)
+    off = np.asarray(offsets, dtype=np.float64)
+    par_list = [int(p) for p in parents]
+    n = len(par_list)
     T = eu.shape[0]
+    if T == 0:
+        return np.zeros((0, n, 3))
+    root = (np.zeros((T, 3)) if root_translation is None
+            else np.asarray(root_translation, dtype=np.float64))
+    local = euler_to_matrix(eu, channels)
+    rot = np.empty((T, n, 3, 3))
     out = np.zeros((T, n, 3))
-    for t in range(T):
-        rot = np.zeros((n, 3, 3))
-        for j in range(n):
-            par = parents[j]
-            local = euler_to_matrix(eu[t, j], rot_order)
-            if par < 0:
-                rot[j] = local
-                out[t, j] = d["root"][t]
-            else:
-                rot[j] = rot[par] @ local
-                out[t, j] = out[t, par] + rot[j] @ off[j]
+    for j in range(n):
+        par = par_list[j]
+        if par < 0:
+            rot[:, j] = local[:, j]
+            out[:, j] = root + off[j]
+        else:
+            rot[:, j] = np.matmul(rot[:, par], local[:, j])
+            out[:, j] = out[:, par] + np.einsum("tij,j->ti", rot[:, par], off[j])
     return out
 
 
+def fk_from_parsed(d: dict) -> np.ndarray:
+    """Standard BVH forward kinematics from a parsed BVH dict: returns
+    (T, J, 3) joint positions in the parsed joint order,
+    pos[j] = pos[parent] + rot[parent] @ offset[j] (the root is at its
+    translation plus its offset), rot[j] = rot[parent] @ local[j]."""
+    return fk_standard(d["offsets"], d["euler"], d["parents"], d["root"], d["rot_order"])
+
+
 def world_rotations_from_parsed(d: dict) -> np.ndarray:
-    """World rotation matrices of every joint, (T, J, 3, 3), same convention
-    as fk_from_parsed: rot[j] = rot[parent] @ local[j]."""
+    """World rotation matrices of every joint, (T, J, 3, 3):
+    rot[j] = rot[parent] @ local[j] (the standard BVH joint frames)."""
     from ..skeleton.rotations import euler_to_matrix
 
     eu = d["euler"]

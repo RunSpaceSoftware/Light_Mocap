@@ -82,7 +82,7 @@ def import_bvh(path: Path):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     op = None
     try:
-        bpy.ops.import_anim.bvh(filepath=str(path), use_fps=False, global_scale=1.0,
+        bpy.ops.import_anim.bvh(filepath=str(path), use_fps_scale=False, global_scale=1.0,
                                 axis_forward="-Z", axis_up="Y")
         op = "import_anim.bvh"
     except Exception as exc:  # older Blender
@@ -121,14 +121,21 @@ def rest_bone_positions(arm):
 
 
 def rectify(blender_names, our_names):
-    """Map Blender bone names to our joint names (suffix differences)."""
+    """Map Blender bone names to our joint names (prefer an exact match, then
+    the longest name that is a prefix, so `head_top` maps to `head_top` and
+    not to `head`)."""
     mapping = {}
     for bn in blender_names:
         base = bn.replace(".", "_")
+        if base in our_names:
+            mapping[bn] = base
+            continue
+        best = None
         for nm in our_names:
-            if base == nm or base.startswith(nm + "_") or base.startswith(nm):
-                mapping[bn] = nm
-                break
+            if base.startswith(nm) and (best is None or len(nm) > len(best)):
+                best = nm
+        if best is not None:
+            mapping[bn] = best
     return mapping
 
 
@@ -136,15 +143,25 @@ def main():
     bvh, out, expected, frames = parse_args()
     arm, op = import_bvh(bvh)
     scene = bpy.context.scene
-    n_blender_frames = scene.frame_end - scene.frame_start + 1
+    # the action's own frame range (the BVH importer keeps the file's frames
+    # 1..N, with file frame 0 at the action's first frame)
+    act = (arm.animation_data.action
+           if arm.animation_data and arm.animation_data.action else None)
+    if act is not None:
+        a0, a1 = float(act.frame_range[0]), float(act.frame_range[1])
+        action_frames = [int(round(a0)), int(round(a1))]
+    else:
+        action_frames = [int(scene.frame_start), int(scene.frame_end)]
+        a0 = float(action_frames[0])
     names = [pb.name for pb in arm.pose.bones]
     if frames is None:
-        frames = sorted({0, max(0, scene.frame_start), max(0, scene.frame_end),
-                         max(0, (scene.frame_start + scene.frame_end) // 2)})
+        f0, f1 = action_frames
+        frames = sorted({f0, f1, (f0 + f1) // 2, max(f0, f1 - 1)})
     poses = pose_world_positions(arm, frames)
     result = {
         "bvh": str(bvh), "blender_version": bpy.app.version_string, "importer": op,
         "scene_frame_range": [int(scene.frame_start), int(scene.frame_end)],
+        "action_frame_range": action_frames,
         "n_bones": len(names), "bones": names,
         "pose_world": {str(f): poses[f] for f in frames},
         "rest": rest_bone_positions(arm),
@@ -169,8 +186,12 @@ def main():
             mapping = rectify(names, our_joints)
             rev = {v: k for k, v in mapping.items()}
             ref = []
+            # The BVH importer places the first motion row (file frame 0) on
+            # the action's first frame (usually 1): Blender frame = file
+            # frame + 1 (verified on Blender 5.3.1).
             for fi, f in enumerate(frames):
-                t = min(fi, len(ex_pos) - 1)
+                t = int(round(f - a0))
+                t = min(max(t, 0), len(ex_pos) - 1)
                 ref.append({nm: Vector(ex_pos[t][k]) for k, nm in enumerate(our_joints) if nm in rev})
             mismatches = sorted(set(our_joints) - set(rev))
             result["expected"] = {"file": str(expected), "unmapped_joints": mismatches}
@@ -181,7 +202,7 @@ def main():
                     bl = poses[f]
                     for nm, p in ref[fi].items():
                         q = Vector(bl[rev[nm]])
-                        e = vector = yup_to_zup(p) if align == "yup_to_zup" else p
+                        e = yup_to_zup(p) if align == "yup_to_zup" else p
                         errs.setdefault(nm, []).append((q - e).length)
                 if errs:
                     per = {nm: max(v) for nm, v in errs.items()}

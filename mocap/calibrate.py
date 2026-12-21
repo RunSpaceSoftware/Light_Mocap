@@ -13,9 +13,12 @@ forward, metres), written to JSON next to the BVHs:
 
 `mocap calibrate-bvh --out DIR` writes DIR/<case>.bvh + DIR/<case>.expected.json
 and DIR/calibration_expected.json.  The pose is built directly from a chosen
-rest skeleton (T-pose offsets) and per-joint local rotations, so the expected
-positions are the FK of those rotations (an independent code path from the
-fitter: `fk_from_parsed` reads the BVH text back and must reproduce them).
+rest skeleton (T-pose offsets) and per-joint local rotations in the STANDARD
+BVH convention (a joint's rotation orients its children's offsets; see
+`mocap.export.bvh`), so the expected positions are the FK of those rotations
+(an independent code path from the fitter: `fk_from_parsed` reads the BVH
+text back and must reproduce them).  The expected positions are verified in
+Blender itself by `scripts/blender_check_bvh.py`.
 """
 from __future__ import annotations
 
@@ -82,9 +85,10 @@ def _rot(axis: str, deg: float) -> np.ndarray:
 
 def fk_independent(offsets: np.ndarray, euler: np.ndarray, parents: list[int],
                    chans: list[str], root: np.ndarray) -> np.ndarray:
-    """Independent forward kinematics from channel angles (no code shared
-    with the fitter): R(t, j) = R(t, par) @ R_c0 @ R_c1 @ R_c2 (single-axis
-    rotations in channel order); pos(j) = pos(par) + R(t, j) @ offset(j)."""
+    """Independent standard-BVH forward kinematics from channel angles (no
+    code shared with the fitter): R(t, j) = R(t, par) @ R_c0 @ R_c1 @ R_c2
+    (single-axis rotations in channel order); a joint's rotation carries its
+    children's offsets: pos(j) = pos(par) + R(t, par) @ offset(j)."""
     eu = np.asarray(euler, dtype=np.float64)
     T, J, _ = eu.shape
     out = np.zeros((T, J, 3))
@@ -97,10 +101,10 @@ def fk_independent(offsets: np.ndarray, euler: np.ndarray, parents: list[int],
             par = parents[j]
             if par < 0:
                 R[j] = M
-                out[t, j] = root[t]
+                out[t, j] = root[t] + offsets[j]
             else:
                 R[j] = R[par] @ M
-                out[t, j] = out[t, par] + R[j] @ offsets[j]
+                out[t, j] = out[t, par] + R[par] @ offsets[j]
     return out
 
 

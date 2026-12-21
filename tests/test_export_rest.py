@@ -11,9 +11,9 @@ import pytest
 
 from mocap.calibrate import JOINTS, write_calibration
 from mocap.config import load_config
-from mocap.export.bvh import fk_from_parsed, parse_bvh, write_bvh
+from mocap.export.bvh import fk_from_parsed, fk_standard, parse_bvh, write_bvh
 from mocap.export.independent_fk import check_bvh, fk_independent_tokens, parse_independent
-from mocap.export.rest import rotate_local_to_rest, tpose_offsets
+from mocap.export.rest import to_standard, tpose_offsets
 from mocap.skeleton.definition import from_config
 from mocap.skeleton.hand_model import default_hand_local
 from mocap.self_collision import resolve
@@ -36,8 +36,12 @@ def test_calibration_cases_and_expected_positions(tmp_path):
     # T-pose: left arm +X, right arm -X, mirrored
     assert chk["tpose_l_elbow_x"] == pytest.approx(0.43, abs=1e-6)
     assert chk["tpose_r_elbow_x"] == pytest.approx(-0.43, abs=1e-6)
-    # left arm forward 90 deg -> wrist 0.16 + 0.27 + 0.25 in front (+Z)
-    assert chk["arm_forward_l_wrist_z"] == pytest.approx(0.68, abs=1e-6)
+    # left arm forward 90 deg: the l_shoulder rotation orients its children
+    # (standard BVH convention: the thorax->shoulder offset 0.16 m is NOT
+    # rotated by l_shoulder), so the elbow/wrist are 0.27 + 0.25 m in front
+    # of the shoulder (z = 0.52); the old own-rotation convention added the
+    # 0.16 m shoulder offset (0.68).
+    assert chk["arm_forward_l_wrist_z"] == pytest.approx(0.52, abs=1e-6)
     assert chk["knee_bent_r_ankle_z"] == pytest.approx(-0.42, abs=1e-6)
     # spine twist 45 deg: left shoulder turns towards -Z by 0.16*sin(45)
     assert chk["spine_twist_l_shoulder"][0] == pytest.approx(0.16 * np.cos(np.radians(45)), abs=1e-5)
@@ -60,41 +64,63 @@ def test_independent_fk_agrees_on_calibration_and_expected(tmp_path):
     assert t["mirror_ok"] and t["arms_horizontal"]
 
 
-def test_tpose_rest_export_preserves_posed_positions(tmp_path):
-    # a synthetic BVH with arbitrary frame-0 directions (the legacy export)
-    src = tmp_path / "f0.bvh"
-    names = list(JOINTS)
-    from mocap.calibrate import PARENTS, LENGTHS, parent_indices
+def test_tpose_rest_export_matches_standard_fk(tmp_path):
+    # a fitted synthetic walk: the frame0 rest export and the T-pose rest
+    # export must both round-trip through a BVH file with standard FK exactly
+    # and stay close to the fit's own (internal) positions
+    from mocap.export.rest import internal_positions
+    from mocap.skeleton.fit import fit_rotations
+    from tests.test_fit import _animated, _skel
 
-    par = parent_indices()
-    rng = np.random.default_rng(3)
-    T = 12
-    # frame-0 directions: random unit vectors per parent-relative bone
-    off = np.zeros((len(names), 3))
-    for j, nm in enumerate(names):
-        if par[j] < 0:
-            continue
-        v = rng.normal(size=3)
-        v /= np.linalg.norm(v)
-        off[j] = v * LENGTHS[nm]
-    eu = rng.normal(scale=0.4, size=(T, len(names), 3))
-    root = rng.normal(scale=0.1, size=(T, 3))
-    write_bvh(str(src), off, eu, par, names, fps=30.0, root_translation=root, channels="ZXY")
-    d = parse_bvh(str(src))
-    # build the T-pose export
-    tp = tpose_offsets(d["offsets"], list(d["names"]), list(d["parents"]))
-    eu_tp = rotate_local_to_rest(d["euler"], d["offsets"], tp, list(d["parents"]), d["rot_order"])
-    out = tmp_path / "tp.bvh"
-    write_bvh(str(out), tp, eu_tp, list(d["parents"]), list(d["names"]), fps=30.0,
-              root_translation=d["root"], channels=d["rot_order"])
-    e = parse_bvh(str(out))
-    P0 = fk_from_parsed(d)
-    P1 = fk_from_parsed(e)
-    assert np.abs(P0 - P1).max() < 1e-4
+    skel = _skel()
+    fit = fit_rotations(_animated(skel), skel)
+    names = list(skel.joints)
+    par = list(skel.parents)
+    O = np.asarray(fit.offsets, dtype=np.float64)
+    tp = tpose_offsets(O, names, par)
+    p_int = internal_positions(fit.euler, O, par, fit.root_translation, skel.channels)
+    for tag, F in (("frame0", O), ("tpose", tp)):
+        eu = to_standard(fit.euler, O, F, par, names, skel.channels)
+        out = tmp_path / f"{tag}.bvh"
+        write_bvh(str(out), F, eu, par, names, fps=30.0, root_translation=fit.root_translation,
+                  channels=skel.channels)
+        e = parse_bvh(str(out))
+        idx = [e["names"].index(n) for n in names]
+        P = fk_from_parsed(e)[:, idx]
+        exp = fk_standard(F, eu, par, fit.root_translation, skel.channels)
+        assert np.abs(P - exp).max() < 1e-5, tag
+        dev = np.linalg.norm(P - p_int, axis=2)
+        # measured on this synthetic test motion (arms-down rest skeleton,
+        # bent torso at frame 0): frame0 mean 1.03 cm / max 1.92 cm; tpose
+        # mean 5.22 cm / max 9.50 cm.  A standard rig cannot reproduce the
+        # fitter's independent sibling angles, so multi-child joints (root,
+        # thorax) take the best rigid compromise; the real synthetic walk
+        # clip is much closer (measured 0.33 cm mean / 3.01 cm max, see
+        # test_export_gui.py and docs/DECISIONS.md).
+        assert float(dev.mean()) < 0.02 if tag == "frame0" else float(dev.mean()) < 0.06, tag
+        assert float(dev.max()) < 0.03 if tag == "frame0" else float(dev.max()) < 0.10, tag
+        st = check_bvh(out)["rest_state"]
+        assert st["mirror_ok"], tag
+        if tag == "tpose":
+            assert st["arms_horizontal"]
     # rest pose is the canonical T-pose scaled to the legacy lengths
-    assert np.allclose(np.linalg.norm(tp, axis=1), np.linalg.norm(d["offsets"], axis=1), atol=1e-9)
-    st = check_bvh(out)["rest_state"]
-    assert st["mirror_ok"] and st["arms_horizontal"]
+    assert np.allclose(np.linalg.norm(tp, axis=1), np.linalg.norm(O, axis=1), atol=1e-9)
+    # T-pose rest geometry: legs point down, arms horizontal lateral, feet forward
+    rp = np.zeros_like(tp)
+    for j in range(len(names)):
+        rp[j] = tp[j] if par[j] < 0 else rp[par[j]] + tp[j]
+    i = {n: k for k, n in enumerate(names)}
+    assert rp[i["l_hip"], 0] > 0.05 and rp[i["r_hip"], 0] < -0.05
+    for side in ("l", "r"):
+        assert rp[i[f"{side}_knee"], 1] < rp[i[f"{side}_hip"], 1] - 0.3
+        assert abs(rp[i[f"{side}_knee"], 0] - rp[i[f"{side}_hip"], 0]) < 1e-6
+        assert rp[i[f"{side}_ankle"], 1] < rp[i[f"{side}_knee"], 1] - 0.3
+        assert abs(rp[i[f"{side}_ankle"], 0] - rp[i[f"{side}_knee"], 0]) < 1e-6
+        assert abs(rp[i[f"{side}_toe"], 1] - rp[i[f"{side}_ankle"], 1]) > 0.05
+        assert rp[i[f"{side}_toe"], 2] > 0.05
+        assert abs(rp[i[f"{side}_elbow"], 1] - rp[i[f"{side}_shoulder"], 1]) < 1e-6
+    assert rp[i["l_elbow"], 0] > rp[i["l_shoulder"], 0] > 0
+    assert rp[i["r_elbow"], 0] < rp[i["r_shoulder"], 0] < 0
 
 
 def test_rest_pose_option_frame0_keeps_legacy_offsets():
@@ -202,17 +228,78 @@ def test_self_collision_gui_setting_and_toggle(tmp_path):
     assert cfg2["m4"]["self_collision"]["enabled"] is False
 
 
-def test_pipeline_rest_pose_report_and_tpose_export(tmp_path):
-    # real pipeline on the synthetic walk is slow; use the calibration case as
-    # the export path via the same functions the pipeline calls
-    from mocap.export.rest import rotate_local_to_rest as rl2
+def _glb_json(path):
+    import struct
 
-    d, _ = _calib_dir(tmp_path)
-    src = parse_bvh(str(d / "swing.bvh"))
-    tp = tpose_offsets(src["offsets"], list(src["names"]), list(src["parents"]))
-    eu = rl2(src["euler"], src["offsets"], tp, list(src["parents"]), src["rot_order"])
-    out = tmp_path / "out.bvh"
-    write_bvh(str(out), tp, eu, list(src["parents"]), list(src["names"]), fps=30.0,
-              root_translation=src["root"], channels=src["rot_order"])
-    got = parse_bvh(str(out))
-    assert np.abs(fk_from_parsed(got) - fk_from_parsed(src)).max() < 1e-5
+    data = path.read_bytes()
+    magic, version, _length = struct.unpack_from("<4sII", data, 0)
+    assert magic == b"glTF" and version == 2
+    clen, ctype = struct.unpack_from("<I4s", data, 12)
+    assert ctype == b"JSON"
+    return json.loads(data[20:20 + clen].decode("utf-8"))
+
+
+def test_export_standard_writer_and_report(tmp_path):
+    """The shared export path (pipeline.write_export) writes a standard BVH and
+    a standard glTF: node translations are constant rest offsets, only the root
+    translation is animated, and both agree with each other and their reports."""
+    from types import SimpleNamespace
+
+    from mocap.pipeline import write_export
+    from mocap.skeleton.fit import fit_rotations
+    from tests.test_fit import _animated, _skel
+
+    skel = _skel()
+    fit = fit_rotations(_animated(skel), skel)
+    res = SimpleNamespace(face_report={}, face_tracks=None, gltf_report=None,
+                          rest_pose_report=None, export_report=None)
+    names = list(skel.joints)
+    par = list(skel.parents)
+    for rest_pose in ("tpose", "frame0"):
+        for axis in ("Y-up", "Z-up"):
+            out = tmp_path / f"{rest_pose}_{axis}.bvh"
+            rep = write_export(res, fit, names, par, skel.channels, out,
+                               {"bvh": True, "glb": True, "retarget_map": False,
+                                "rest_pose": rest_pose, "include_fingers": False,
+                                "root_motion": True, "scale": 1.0,
+                                "axis_convention": axis}, fps=30.0)
+            rp = rep["rest_pose"]
+            assert rp["convention"] == "standard_bvh"
+            assert rp["bone_lengths_unchanged"] is True
+            # the parsed file's standard FK reproduces the expected standard FK
+            assert rp["posed_fk_max_abs_m"] < 1e-4, (rest_pose, axis, rp)
+            # the standard export stays close to the fitter's own positions
+            # (this synthetic test motion is the adversarial arms-down / bent
+            # case: 9.50 cm worst; the real synthetic walk clip measures
+            # 3.01 cm, checked in test_export_gui.py)
+            assert rp["standard_vs_fit_max_m"] < 0.10, (rest_pose, axis, rp)
+            rb = rep["readback"]
+            assert rb["bvh"]["ok"], rb
+            assert rb["bvh"]["independent_vs_own_fk_max_m"] < 1e-5
+            if rest_pose == "tpose":
+                assert rb["bvh"]["rest_state"]["arms_horizontal"]
+            assert rb["bvh"]["rest_state"]["mirror_ok"]
+            assert rb["glb"]["ok"], rb
+            assert rb["glb"]["position_error_mm"]["max"] < 0.05
+            assert rb["glb"]["n_animation_channels"] == len(names) + 1
+            gj = _glb_json(out.with_suffix(".glb"))
+            nodes = gj["nodes"]
+            # non-root nodes carry constant rest-offset translations; only the
+            # root gets an animated translation, every joint gets a rotation
+            paths = {}
+            for ch in gj["animations"][0]["channels"]:
+                paths.setdefault(ch["target"]["node"], []).append(ch["target"]["path"])
+            assert paths[0] == ["rotation", "translation"]
+            for j in range(1, len(names)):
+                assert paths.get(j) == ["rotation"], (j, names[j], paths.get(j))
+            d = parse_bvh(str(out))
+            offs = np.asarray(d["offsets"])  # file order, depth-first
+            nidx = {n["name"]: n for n in nodes}
+            for n in names:
+                if n.lower() == "pelvis":
+                    continue
+                assert np.allclose(nidx[n]["translation"], offs[d["names"].index(n)], atol=1e-5)
+    # Z-up: the figure is upright along +Z (pelvis height > 0.5 m along Z)
+    est = parse_bvh(str(tmp_path / "tpose_Z-up.bvh"))
+    P = fk_from_parsed(est)
+    assert float(P[:, 0, 2].mean()) > 0.5

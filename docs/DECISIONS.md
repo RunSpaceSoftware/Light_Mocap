@@ -2,6 +2,146 @@
 
 One entry per design decision or measurement, newest first.
 
+## Step 9 — Part E: standard BVH/glTF export FK, Z-up sign fix, T-pose rest fix, Blender-verified
+
+**What changed.** (E1) **Export FK convention = standard BVH.** The fitter
+keeps its internal own-rotation convention (a joint's world rotation carries
+its own incoming offset; unchanged, all fitter/hand/face tests untouched), but
+`mocap.export.rest.to_standard(euler, offsets, rest_offsets, parents, names,
+channels)` re-expresses every fitted motion in the STANDARD BVH/glTF
+convention BEFORE writing (`pipeline.write_export`): `pos[j] = pos[parent] +
+W[parent] @ OFFSET[j]`, `W[j] = W[parent] @ L[j]`, a joint's own rotation
+orients its children's bones — what Blender's BVH importer, Maya,
+MotionBuilder and glTF nodes do.  `write_export` calls it for both rest modes
+(`tpose` with `tpose_offsets`, `frame0` with the fitted offsets) and passes
+the result to the BVH writer, the glTF writer and the read-back checks.
+`to_standard` rules: root = Kabsch of the rest offsets of its non-spine
+children onto the measured directions; joints with >= 2 children = Kabsch of
+the children's rest offsets onto their measured directions (rigid sibling
+compromise); a parent with one child takes the child's internal bone rotation
+(then the child lands exactly on its fit position); leaf joints keep their
+internal rotation re-expressed; the head keeps its internal orientation (face
+yaw/pitch/roll); the root translation is unchanged.  (E2) **Z-up sign bug.**
+`write_bvh` and `write_gltf` rotated Z-up by `(x, z, -y)` (R_x(-90 deg)) while
+Blender's importers convert Y-up -> Z-up by `(x, -z, y)` (R_x(+90 deg)), so
+Z-up files imported lying on the back facing up.  Both writers now use
+`R_up = [[1,0,0],[0,0,-1],[0,1,0]]` (root local rotation `R_up @ L[0]` + root
+translation rotated, offsets unchanged); the glTF writer docstring/comment and
+GUI tooltips updated (Y-up is the config default and what Blender expects;
+Z-up is raw Z-up coordinates for tools that expect them).  (E3) **glTF is a
+standard TRS skeleton now.**  Before, the .glb emulated the own-rotation FK
+with per-node animated translations `R_local[t,j] @ offset[j]` (48 channels
+for 24 joints).  Now every non-root node's translation is its constant rest
+offset, rotations are animated on every joint, and only the root translation
+is animated: `n_animation_channels = J + 1` (25 for 24 joints, 65 for 64+head).
+(E4) **T-pose rest skeleton.**  `TPOSE_DIRS` had `l_hip/r_hip = (0, -1, 0)`
+(hip joints below the pelvis centre -> both legs on the centre line, hips
+`[0,-0.1,0]`) and `l_ankle/r_ankle = (0, 0, 1)` (shins horizontal, ankles at
+`[0,-0.52,0.42]`); now `l_hip/r_hip = (1, 0, 0) / (-1, 0, 0)` (hips lateral),
+`l_knee/l_ankle = (0, -1, 0)` (thigh/shin straight down), feet
+`l_toe/r_toe = (0, -0.9, 1)` and `l_heel/r_heel = (0, -1, -0.15)` (toe forward
+with a downward slope, heel back and slightly down; chosen so the T-pose
+rest conversion residual on the synthetic walk stays low — the first version
+`(0,-0.55,1)` / `(0,-0.95,-0.35)` gave 0.49 / 3.32 cm mean/max, the final
+foot directions 0.33 / 3.01 cm).  In the T-pose export with fingers the
+finger joints use the subject's tracked canonical rest hand
+(`fit.hand_report["sides"][side]["rest_landmarks_local_m"]`, fallback
+`default_hand_local`).  (E5) **Non-zero End Sites.** Every leaf End Site now
+has a 15..80 mm offset along its rest bone direction (or `[0, 0.02, 0]`), so
+Blender's BVH importer no longer warns "zero length node found" / invents
+0.1 m tails (it warned for `hand_l hand_r head_top l_heel r_heel l_toe r_toe`).
+(E6) **Shared FK consumers fixed to standard.** `bvh.fk_standard` (new) and
+`fk_from_parsed`; `independent_fk.fk_independent_tokens` (child position uses
+`rot[parent] @ offset`); `calibrate.fk_independent` (same).  The old
+`rest.rotate_local_to_rest` (own-rotation rest re-parameterisation) is
+removed.  (E7) **`run --gltf` fix.** The config `export:` block (`glb:
+false`) overrode the `--gltf` flag's `output.gltf.enabled = true`, so the CLI
+wrote no `.glb`; `export_bvh` now enables glb when either is set.  (E8)
+**`scripts/blender_check_bvh.py`**: Blender 5.3 `import_anim.bvh` rejects the
+old `use_fps` kwarg (-> `use_fps_scale=False`); it now uses the action's
+frame range (the importer places the file's frame 0 on Blender frame 1)
+instead of the default scene range 1..250, maps bone names exactly first (so
+`head_top` no longer maps to `head`), and maps expected rows by
+`file frame = Blender frame - action_start`.  Calibration `arm_forward`
+`l_wrist.z`: 0.68 -> 0.52 m (standard FK: the l_shoulder rotation no longer
+rotates the 0.16 m thorax->shoulder offset); `knee_bent r_ankle.z` stays
+-0.42 m (r_knee now at y -0.42 m).  Calibration expected positions unchanged
+in every other check.
+
+**Measured — Blender 5.3.1 (installed at
+`D:\SteamLibrary\steamapps\common\Blender\blender.exe`), MCP for Blender
+(localhost:9876, addon v2.2) `execute_code` + standalone `blender -b
+--factory-startup --python scripts/blender_check_bvh.py`, synthetic walk
+(180 frames, 24-joint body, T-pose rest), Blender pose-bone heads vs the
+exported JSON expected positions (Y-up -> Blender `(x, -z, y)`).**
+
+| Import (fresh post-fix files, `tmp/fix2`) | Before (HEAD `0285d5d`) | After |
+| --- | --- | --- |
+| Y-up BVH (T-pose rest) vs expected, Blender frames 1..179 | pelvis matched, **0.929 m max error** at r_heel (l_heel 0.92, r_ankle 0.856, l_ankle 0.852, l_toe 0.706) — own-rotation FK mismatch | **max 2.2e-7 m, mean 9.3e-8 m** (file frame = Blender frame - 1) |
+| Y-up BVH (frame0 rest) | — | max 2.7e-6 m, mean 6.2e-7 m |
+| Y-up glTF at Blender 30 fps | pose matched | max 1.4e-6 m (file frame = Blender frame) |
+| Y-up BVH, 64 joints with hands+face, T-pose rest | — | max 1.8e-7 m, mean 7.4e-8 m |
+| Y-up glTF, 64 joints with hands+face | — | max 1.8e-6 m, mean 7.1e-7 m; `face_head` node to head bone 4.7e-10 m; 53 shape keys |
+| Z-up BVH imported with defaults `-Z`/`Y` | pelvis `[0.002, +0.823, 0.026]` (height on Y = lying on the back, facing up) | pelvis `[0.002, -0.823, -0.026]` (height on -Y); with import `axis_forward="Y"`, `axis_up="Z"` (Z-up input) pelvis `[0.002, -0.026, 0.823]` **upright**, max 5.6e-7 m |
+| Z-up glTF imported with defaults | pelvis `[0.002, 0.822, 0.026]` lying on the back | pelvis `[0.002, -0.822, -0.026]`; skeleton_markers bbox Z -0.417..0.290, Y -1.472..-0.021 |
+| Y-up T-pose rest: arms horizontal / legs straight / mirror (Blender rest bones) | l_elbow and r_elbow at [0, 0, -0.1107] (arms on the floor), shins horizontal | `rest_arms_horizontal_z` 0.0, `rest_legs_straight_x` 0.0, `mirror_ok` true; hips +-0.1107 on X, knees/ankles straight down (z -0.386 / -0.752), toes forward (-Y) |
+| BVH importer warnings "zero length node found" | 7 leaves | none (standalone `blender -b` import stdout clean) |
+| `scripts/blender_check_bvh.py` on calibration `tpose` / `arm_forward` / `swing` | script failed in Blender 5.3 (bad `use_fps` kwarg); then it compared against default scene frames | `yup_to_zup` **max error 0.000 / 0.000 / 0.002 mm** |
+| GUI Z-up export + default Blender import (the user's saved GUI setting is Z-up) | lay on the back | lies on the back (default importer assumes Y-up); import with axis Z up (`axis_forward="Y"`, `axis_up="Z"`) is upright to 5.6e-7 m — see USER_GUIDE |
+
+**Measured — standard export vs the fitter's own positions (rigid-skeleton
+residual of `to_standard`), synthetic walk, 180 frames (fit fidelity, not
+accuracy).**  Body only: T-pose rest mean 0.33 cm / max 3.01 cm (head_top
+3.01, l_heel 1.93, l_toe 1.07, neck/head 1.13, thorax/shoulders 0.84 cm,
+hips 0.47 cm, ankles 0.47 cm, toes 0.41 cm), frame0 rest mean 0.32 cm / max
+2.17 cm.  With hands+face (64 joints, T-pose rest): mean 1.56 cm / max 4.83
+cm (worst finger joints 1.9..4.8 cm, head_top 3.01 cm, wrist/arm 0.85 cm;
+the tracked-rest-hand T-pose straightens the fingers along +-X while the
+fitted hand curls them).  T-pose vs frame0 exports of the same clip differ by
+max 1.6 cm.  The fitter's own fit error on the same clip is 1.33 cm mean
+(unchanged; the residual of the standard export against the 3D targets is
+not re-measured here).  `pipeline.write_export` reports `convention:
+"standard_bvh"`, `posed_fk_max_abs_m` (parsed BVH round trip, 1.1e-6 m
+body / 1.7e-6 m 64 joints), `standard_vs_fit_mean_m`, `standard_vs_fit_max_m`;
+glTF read-back vs BVH position error max 0.0015 mm, rotation 0.000 deg.
+
+**Measured — file sizes / counts (synthetic walk, 180 frames, T-pose
+rest).**  24 joints: `walk.bvh` 136,803 B (frame0 rest 132,334 B), `walk.glb`
+88,888 B with 25 animation channels (24 rotations + root translation; the
+old own-rotation glTF needed 48 channels), retarget map 4,617 B.  64 joints
++ face: `walk.bvh` 360,302 B, `walk.glb` 377,036 B (66 animation channels:
+64 rotations + root translation + face weights), 64 retarget joints.  glTF
+node translations: non-root = constant rest offsets, root = animated path;
+verified by reading the JSON chunk.
+
+**Tests.**  Updated to the standard convention: `tests/test_rotations.py`
+(Z-up = `(x,-z,y)`, T-pose export via `to_standard` checks the standard FK
+round trip and that Z-up height is at +Z), `tests/test_bvh_roundtrip.py`
+(standard `_fk_from_parse`, frame0 export deviation 1.03 cm mean / 1.92 cm
+max, new `test_standard_fk_matches_blender_formula`), `tests/test_export_rest.py`
+(calibration 0.52 m, T-pose rest leg/arm directions, `test_export_standard_writer_and_report`
+= write_export BVH+glb tpose/frame0 Y-up/Z-up: report fields, glTF channels
+J+1, constant node translations, Z-up upright), `tests/test_bvh.py`
+(non-zero End Sites), `tests/test_export_gui.py` (25 channels, standard
+round-trip + 3.01 cm tolerance, Z-up sign, new `--gltf`/`export.glb:false`
+precedence test), `tests/test_hands_face.py` (standard 64-joint export round
+trip, step-cap test now checks the fitted local rotations where the cap is
+applied, glTF 5 channels with constant non-root translations).  Full suite:
+**238 passed** (baseline 235 + 3 new; `QT_QPA_PLATFORM=offscreen`, ~95-118 s).
+Note: tests/test_fit.py's synthetic rest skeleton (arms down, bent torso at
+frame 0) is an adversarial case for the standard conversion (frame0 1.03 cm,
+tpose 5.22 cm mean / 9.50 cm max) and its tests document those measured
+numbers; the synthetic walk clip (used by test_export_gui.py) measures 3.01
+cm max.  Unverified: real clips in Blender (the user's `DOOOM.bvh` was
+exported by the old code; re-export it), Mixamo/Unity/Unreal import, GUI
+interactive preview of the new BVH (headless only), retargeting onto a
+character rig.  The running Blender instance's scene was cleared and replaced
+by the diagnostic imports (the scene held only default/add-on objects at the
+time; the last imported file is `tmp/fix2/yup64/walk.glb`, not saved to any
+.blend).  The calibration `arm_forward` check `l_wrist.z` changed 0.68 ->
+0.52 m (standard FK, see E6); the `self_collision` arm_torso count (6) was
+re-measured under the new standard FK and is unchanged.
+
 ## Step 9 — Part D: repo hygiene, person selection, speed, Windows one-folder build
 
 **What changed.** (D1) Repo hygiene: `README.md` is a short front page with

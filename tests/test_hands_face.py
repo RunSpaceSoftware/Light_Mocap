@@ -540,18 +540,28 @@ def test_extended_skeleton_and_apply_hands_fingers_bvh_roundtrip(tmp_path):
     assert fit2.hand_report["fit_error_cm"]["l"] < 15.0
     # stretch ratio of the extended target (should be ~1 for consistent bones)
     assert 0.8 < fit2.stretch_ratio < 1.2
-    # export with the extended hierarchy and FK round trip
+    # export with the extended hierarchy in the standard BVH convention and
+    # FK round trip (frame0 rest: the fitted rest offsets are the rest skeleton)
+    from mocap.export.bvh import fk_standard
+    from mocap.export.rest import to_standard
+
     out = tmp_path / "hands.bvh"
-    write_bvh(str(out), fit2.offsets, fit2.euler, fit2.hand_report["parents"],
-              fit2.hand_report["joints"], fps=30.0, root_translation=fit2.root_translation,
+    names = fit2.hand_report["joints"]
+    F = np.asarray(fit2.offsets, dtype=np.float64)
+    eu = to_standard(fit2.euler, F, F, fit2.hand_report["parents"], names, skel.channels)
+    write_bvh(str(out), F, eu, fit2.hand_report["parents"],
+              names, fps=30.0, root_translation=fit2.root_translation,
               channels=skel.channels)
     d = parse_bvh(str(out))
     assert len(d["names"]) == 64 and d["n_frames"] == T
-    names = fit2.hand_report["joints"]
     perm = [names.index(n) for n in d["names"]]
     fk = fk_from_parsed(d)
+    exp = fk_standard(F, eu, fit2.hand_report["parents"], fit2.root_translation, skel.channels)
+    assert np.abs(fk - exp[:, perm]).max() < 1e-5
+    # stays close to the fit's own positions (measured on this synthetic hand
+    # test: mean ~0.2 cm; multi-child wrist/root/thorax take a rigid compromise)
     err = np.linalg.norm(fk - fit2.positions[:, perm, :], axis=2) * 100.0
-    assert err.mean() < 1e-3 and err.max() < 1e-2
+    assert err.mean() < 1.0 and err.max() < 8.0
     # parents order: hand joints before finger joints, body order unchanged
     assert names[:24] == list(skel.joints)
     assert fit2.hand_report["parents"][:1] == [-1]
@@ -560,8 +570,10 @@ def test_extended_skeleton_and_apply_hands_fingers_bvh_roundtrip(tmp_path):
 def test_hand_return_after_long_gap_respects_step_cap(tmp_path):
     """A hand that disappears (> predict_frames) and comes back with a
     different pose must not pop: the return blend and wrist frame obey the
-    configured max_step_deg cap."""
-    from mocap.export.bvh import rotation_steps_per_joint, write_bvh
+    configured max_step_deg cap (checked on the fitted local rotations, where
+    the cap is applied)."""
+    from mocap.skeleton.hand_model import all_finger_joints
+    from mocap.skeleton.rotations import euler_to_matrix
     from mocap.tracking.hands import (
         STATE_BLEND, STATE_FADED, STATE_PREDICTED, STATE_RELAXED, STATE_TRACKED,
     )
@@ -587,19 +599,18 @@ def test_hand_return_after_long_gap_respects_step_cap(tmp_path):
     assert st[18] == STATE_BLEND
     fit2, rep = apply_hands(fit, tracks, cfg, 30.0, cfg["skeleton"], skel)
     names = fit2.hand_report["joints"]
-    out = tmp_path / "ret.bvh"
-    write_bvh(str(out), fit2.offsets, fit2.euler, fit2.hand_report["parents"],
-              names, fps=30.0, root_translation=fit2.root_translation,
-              channels=skel.channels)
-    d = parse_bvh(str(out))
-    per = rotation_steps_per_joint(d)
-    dn = list(d["names"])
-    from mocap.skeleton.hand_model import all_finger_joints
+    R = euler_to_matrix(fit2.euler, skel.channels)          # (T, J, 3, 3)
+    dR = np.matmul(R[1:].transpose(0, 1, 3, 2), R[:-1])
+    tr = dR[..., 0, 0] + dR[..., 1, 1] + dR[..., 2, 2]
+    per = np.degrees(np.arccos(np.clip((tr - 1.0) / 2.0, -1.0, 1.0)))
     hand_joints = {f"hand_{s}" for s in ("l", "r")} | {j[0] for j in all_finger_joints()}
     max_step = float(cfg["tracking"]["hands"]["smooth"]["max_step_deg"])
-    for j, n in enumerate(dn):
-        if n in hand_joints and per is not None:
+    checked = 0
+    for j, n in enumerate(names):
+        if n in hand_joints:
+            checked += 1
             assert float(np.nanmax(per[:, j])) <= max_step + 1e0, (n, float(np.nanmax(per[:, j])))
+    assert checked > 40
 
 
 def test_apply_hands_body_only_mode_keeps_24_joints_and_wrist_twist():
@@ -1222,8 +1233,17 @@ def test_gltf_export_roundtrip_and_morph_weights(tmp_path):
     assert js["asset"]["version"] == "2.0"
     assert js["skins"][0]["joints"] == [0, 1, 2]
     assert len(js["animations"]) == 1
-    # 3 joints x (rotation + translation) + 1 face weights channel
-    assert len(js["animations"][0]["channels"]) == 7
+    # 3 joint rotation channels + 1 root translation channel (non-root node
+    # translations are constant rest offsets) + 1 face weights channel
+    assert len(js["animations"][0]["channels"]) == 5
+    for k in range(1, 3):
+        assert np.allclose(js["nodes"][k]["translation"], offsets[k], atol=1e-9)
+    anim = js["animations"][0]
+    root_tr_ch = [c for c in anim["channels"]
+                  if c["target"]["node"] == 0 and c["target"]["path"] == "translation"]
+    assert len(root_tr_ch) == 1
+    out_tr = gl["arrays"][anim["samplers"][root_tr_ch[0]["sampler"]]["output"]]
+    assert np.allclose(out_tr, root_tr, atol=1e-6)
     face_mesh = [m for m in js["meshes"] if m["name"] == "face_head"][0]
     assert len(face_mesh["primitives"][0]["targets"]) == 52
     assert face_mesh["extras"]["targetNames"] == list(ARKIT_52)

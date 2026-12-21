@@ -78,7 +78,7 @@ them; they are also saved when the window closes. Each control maps to a
 | Subject height (Advanced) | `root_motion.body_height_m`, `pose2d.rtmpose.body_height_m` |
 | Output frame rate (Advanced) | `output.fps` (0 = clip fps, written as `null`) |
 | Output scale (Advanced) | `output.scale` (1.0 metres, 0.01 centimetres) |
-| Axis convention (Advanced) | `output.axis_convention` (Y-up as written, or Z-up: root rotated -90° about X on export) |
+| Axis convention (Advanced) | `output.axis_convention`: **Y-up** (default; the BVH/glTF standard that Blender's BVH and glTF importers convert to Blender's Z-up — import with the importer defaults, upright) or **Z-up** (raw Z-up coordinates, rotated +90° about X: old +Y up -> +Z). A Z-up BVH imported with Blender's default Y-up importer lies on its back; import it with the importer's axis set to Z-up (`axis_forward='Y'`, `axis_up='Z'`) — verified upright to 0.0006 mm. A Z-up `.glb` needs a Y-up->Z-up rotation on the imported armature object (or use Y-up for Blender). |
 | Output folder | where the BVH (and diagnostics) are written; default next to the video |
 | Threads: Balanced (4) / All cores / Custom (Advanced) | `bench.threads` (4 / 0 / n) |
 | Memory limit (Advanced) | `bench.memory_limit_mb` |

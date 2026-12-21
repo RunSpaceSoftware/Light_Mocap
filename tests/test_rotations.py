@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from mocap.config import load_config
+from mocap.skeleton.definition import from_config
+from mocap.skeleton.fit import fit_rotations
 from mocap.skeleton.rotations import (continuous_euler, euler_alternatives, euler_to_matrix,
                                       matrix_to_euler, unwrap_euler)
 
@@ -122,33 +125,48 @@ def test_continuous_euler_plain_motion_is_unchanged():
 
 
 def test_rest_reparam_and_zup_keep_rotation_exact_on_calibration(tmp_path):
-    """Regression (Part C): the rest-pose reparametrisation writes continuous
-    Euler channels and the Z-up transform is a rigid rotation of the Y-up FK
-    (p_z = p_y @ R_up.T), offsets unchanged.  Checked on the calibration
-    'swing' case (a real gimbal-crossing joint produced 180 deg branch jumps
-    before the flip-aware unwrap)."""
-    from mocap.calibrate import write_calibration
-    from mocap.export.bvh import fk_from_parsed, parse_bvh, write_bvh
-    from mocap.export.rest import rotate_local_to_rest, tpose_offsets
+    """Regression (Part C + standard BVH fix): a T-pose rest export of a
+    motion (converted with `to_standard` from the fitter's internal rotation
+    convention) writes continuous Euler channels and the Z-up transform is a
+    rigid rotation of the Y-up FK (p_z = p_y @ R_up.T, with R_up the correct
+    Y-up -> Z-up rotation (x, y, z) -> (x, -z, y)), offsets unchanged.
+    Checked on a fitted synthetic motion (a real gimbal-crossing joint
+    produced 180 deg branch jumps before the flip-aware unwrap)."""
+    from mocap.export.bvh import fk_from_parsed, fk_standard, parse_bvh, write_bvh
+    from mocap.export.rest import to_standard, tpose_offsets
+    from tests.test_fit import _animated
 
-    d = write_calibration(tmp_path / "calib")
-    src = parse_bvh(str(tmp_path / "calib" / "swing.bvh"))
-    names = list(src["names"])
-    par = [int(x) for x in src["parents"]]
-    tp = tpose_offsets(src["offsets"], names, par)
-    eu = rotate_local_to_rest(src["euler"], src["offsets"], tp, par, src["rot_order"])
+    names_skel = load_config()["skeleton"]
+    skel = from_config(names_skel)
+    tgt = _animated(skel)
+    fit = fit_rotations(tgt, skel)
+    names = list(skel.joints)
+    par = list(skel.parents)
+    tp = tpose_offsets(fit.offsets, names, par)
+    eu = to_standard(fit.euler, fit.offsets, tp, par, names, skel.channels)
     out_y = tmp_path / "y.bvh"
     out_z = tmp_path / "z.bvh"
-    write_bvh(str(out_y), tp, eu, par, names, fps=30.0, root_translation=src["root"], channels=src["rot_order"])
-    write_bvh(str(out_z), tp, eu, par, names, fps=30.0, root_translation=src["root"], channels=src["rot_order"],
-              axis_convention="Z-up")
+    write_bvh(str(out_y), tp, eu, par, names, fps=30.0, root_translation=fit.root_translation,
+              channels=skel.channels)
+    write_bvh(str(out_z), tp, eu, par, names, fps=30.0, root_translation=fit.root_translation,
+              channels=skel.channels, axis_convention="Z-up")
     py = fk_from_parsed(parse_bvh(str(out_y)))
     pz = fk_from_parsed(parse_bvh(str(out_z)))
-    # T-pose rest reparametrisation preserves the posed positions
-    assert np.abs(py - fk_from_parsed(src)).max() < 1e-5
-    # Z-up = Y-up rotated -90 deg about X
-    R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+    # the standard export matches the standard FK written from the same
+    # (converted) rotations; it is NOT compared with the fitter's own-rotation
+    # positions here (this synthetic target has simultaneous spine twist +
+    # forward lean, which the rigid sibling constraints of a standard rig
+    # cannot reproduce exactly - the deviation is reported as
+    # `standard_vs_fit_*` in the export report)
+    d = parse_bvh(str(out_y))
+    idx = [d["names"].index(n) for n in names]
+    p_std = fk_standard(tp, eu, par, fit.root_translation, skel.channels)
+    assert np.abs(py[:, idx] - p_std).max() < 1e-5
+    # Z-up = Y-up rotated +90 deg about X: (x, y, z) -> (x, -z, y)
+    R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
     assert np.abs(pz - py @ R_up.T).max() < 1e-5
+    # a standing figure's height (old +Y up) becomes +Z up
+    assert float(pz[:, 0, 2].mean()) > 0.5
     dz = parse_bvh(str(out_z))
     # offsets are left in the Y-up skeleton frame (they equal the Y-up ones)
     assert np.abs(dz["offsets"] - parse_bvh(str(out_y))["offsets"]).max() < 1e-9

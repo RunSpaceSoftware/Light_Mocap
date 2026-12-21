@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -92,6 +93,28 @@ def test_scale_and_root_motion_off(tmp_path):
     write_bvh(str(out2), off, eu, parents, joints, fps=30, root_translation=root, scale=100, root_motion=True)
     _, _, ch2, rows2 = _parse(out2)
     assert _root_xyz(rows2, ch2, 2) == pytest.approx([200, 0, 0])
+
+
+def test_leaf_end_sites_have_nonzero_offsets(tmp_path):
+    """Blender's BVH importer warns 'zero length node found' (and invents a
+    tiny tail) when a leaf joint's End Site offset is zero; every written End
+    Site must have a real offset."""
+    joints, parents = _skel()
+    off = _offsets(joints, parents)
+    # zero incoming offsets on some leaves (e.g. a root-only skeleton)
+    off[1:] = 0.0
+    eu = np.zeros((2, len(joints), 3))
+    out = tmp_path / "e.bvh"
+    write_bvh(str(out), off, eu, parents, joints, fps=30)
+    lines = Path(out).read_text(encoding="utf-8").splitlines()
+    n_end = 0
+    for i, line in enumerate(lines):
+        if line.strip() == "End Site":
+            n_end += 1
+            off_line = next(l for l in lines[i:i + 5] if "OFFSET" in l)
+            v = [float(x) for x in off_line.split()[1:]]
+            assert float(np.linalg.norm(v)) > 0.01, v
+    assert n_end > 0
 
 
 def test_rejects_nan_and_bad_shapes(tmp_path):

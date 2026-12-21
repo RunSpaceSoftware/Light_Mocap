@@ -1,30 +1,49 @@
-"""Rest-pose handling for BVH export.
+"""Rest-pose handling for BVH / glTF export.
+
+The exported files use the STANDARD BVH skeleton convention (what Blender,
+Maya, MotionBuilder and every BVH player implement):
+
+    pos[j] = pos[parent] + W[parent] @ OFFSET[j]
+    W[j]   = W[parent] @ L[j]            (L[j] = the joint's own rotation)
+
+i.e. a joint's rotation orients its children's bones, not its own incoming
+offset.  The fitter's internal representation (`FitResult.euler`) is the
+opposite ("own-rotation") convention pos[j] = pos[parent] + W[j] @ offset[j],
+which keeps every bone direction under one joint's rotation.  `to_standard`
+re-expresses a fitted motion from the internal convention into the standard
+one for a chosen rest skeleton (T-pose offsets or the internal frame-0
+offsets); `write_export` calls it before writing the BVH, the glTF and the
+read-back checks.
 
 `output.bvh.rest_pose`:
-  - "frame0" (legacy): the rest offsets take the frame-0 bone DIRECTIONS and
-    the median bone LENGTHS.  Frame 0 is an arbitrary pose (a dancer's arms up),
-    so the rest skeleton is a dancer pose, not a T-pose; retargeting such a
-    BVH onto a normal character gives twisted limbs.  Kept as an option.
+  - "frame0": the standard rest skeleton uses the fit's own (frame-0
+    direction, median length) offsets as they are.  No re-parameterisation.
   - "tpose" (default): a canonical T-pose skeleton scaled to the subject's
-    median bone lengths, with every frame's rotations recomputed so that the
-    POSED world positions are IDENTICAL to the legacy export (zero fit change).
+    median bone lengths (rest directions from `TPOSE_DIRS`).
 
-How the re-parameterisation works
---------------------------------
-The legacy world positions satisfy  P[t,j] = P[t,parent] + W[t,j] @ O[j]
-with O[j] the legacy (frame-0-direction) offset.  The T-pose export keeps the
-same world positions, with new offsets F[j] (T-pose directions, legacy
-lengths).  For each joint j we need a world rotation W'[t,j] with
-    W'[t,j] @ F[j] = W[t,j] @ O[j]      (the posed bone direction is kept)
-i.e. W'[t,j] is the minimal rotation taking F[j] to the posed direction
-D[t,j] = W[t,j] @ O[j] (unit).  (A rotation about F[j] is free; we choose the
-minimal rotation.  The free twist is included in the child's relative
-rotation, so children are unaffected.)  The local rotation is then
-    L'[t,j] = W'[t,parent]^T @ W'[t,j],
-and the root keeps its legacy local rotation.  For a parent with exactly one
-child, W'[t,j] is forced to equal the child's direction, so no twist ever
-enters that joint — this is exactly the "child-preserving" rest transfer.
-Frame 0 is a pure re-expression of the rotation (zero pose change).
+`to_standard` is not exact: the standard convention moves the rotation that
+orients a bone from the child joint to the parent joint, so a joint with
+several children has only one rotation for all of them.  The restrictions are
+resolved as follows (they are small on real motion; measured on the synthetic
+walk body skeleton: T-pose rest mean 0.33 cm / max 3.01 cm against the fit's
+own positions, frame0 rest mean 0.32 cm / max 2.17 cm; with fingers+face on:
+mean 1.56 cm / max 4.83 cm; see docs/DECISIONS.md):
+  - root: Kabsch rotation aligning the rest cluster (rest offset vectors of
+    the root's children) with the measured cluster (parent -> child direction
+    times the rest length) — preserves the length and position of the
+    pelvis -> hip / spine groups;
+  - joints with one child: the parent rotation is the child's own rotation
+    mapped from the old bone to the new rest bone, so the child bone lands
+    exactly on its posed position (when the old and new rest bone lengths are
+    equal, as for frame0 and for the body bones of the T-pose);
+  - joints with several children: Kabsch rotation of the children's rest
+    offsets onto their measured directions;
+  - leaf joints: the internal rotation, only re-expressed on the new rest
+    bone (only the End Site / a leaf bone of the leaf moves if the rest
+    bone direction changed);
+  - the head keeps its internal orientation (so face-derived yaw/pitch/roll
+    still show on the head node in the glTF and on the head gizmo);
+  - root translation (root motion) is unchanged.
 """
 from __future__ import annotations
 
@@ -33,18 +52,23 @@ import numpy as np
 # canonical T-pose bone directions (unit vectors, world axes: Y-up, +X left,
 # +Z forward).  Fingers are placed in the T-pose hand frame: fingers along
 # +-X, palm down (back of the hand up).
+#  l_hip / r_hip: lateral +-X (pelvis -> hip joint), so the legs hang straight
+#    in the rest pose; the hip joint's own offset is straight down (-Y).
+#  l_ankle / r_ankle: the shin (knee -> ankle) points straight down, from the
+#    T-pose shin offset; l_toe / r_toe: the foot (ankle -> toe) points forward
+#    with a slight downward slope, l_heel / r_heel: back and down.
 TPOSE_DIRS = {
     "pelvis": (0.0, 1.0, 0.0), "spine": (0.0, 1.0, 0.0), "thorax": (0.0, 1.0, 0.0),
     "neck": (0.0, 1.0, 0.0), "head": (0.0, 1.0, 0.0), "head_top": (0.0, 1.0, 0.0),
     "l_shoulder": (1.0, 0.0, 0.0), "r_shoulder": (-1.0, 0.0, 0.0),
     "l_elbow": (1.0, 0.0, 0.0), "r_elbow": (-1.0, 0.0, 0.0),
     "l_wrist": (1.0, 0.0, 0.0), "r_wrist": (-1.0, 0.0, 0.0),
-    "l_hip": (0.0, -1.0, 0.0), "r_hip": (0.0, -1.0, 0.0),
-    "l_knee": (0.0, -1.0, 0.0), "r_knee": (0.0, -1.0, 0.0),
-    "l_ankle": (0.0, 0.0, 1.0), "r_ankle": (0.0, 0.0, 1.0),   # foot forward (+Z)
-    "l_toe": (0.0, 0.0, 1.0), "r_toe": (0.0, 0.0, 1.0),
-    "l_heel": (0.0, 0.0, -1.0), "r_heel": (0.0, 0.0, -1.0),
     "hand_l": (1.0, 0.0, 0.0), "hand_r": (-1.0, 0.0, 0.0),
+    "l_hip": (1.0, 0.0, 0.0), "r_hip": (-1.0, 0.0, 0.0),
+    "l_knee": (0.0, -1.0, 0.0), "r_knee": (0.0, -1.0, 0.0),
+    "l_ankle": (0.0, -1.0, 0.0), "r_ankle": (0.0, -1.0, 0.0),
+    "l_toe": (0.0, -0.9, 1.0), "r_toe": (0.0, -0.9, 1.0),
+    "l_heel": (0.0, -1.0, -0.15), "r_heel": (0.0, -1.0, -0.15),
 }
 
 _FINGERS = ("thumb", "index", "middle", "ring", "pinky")
@@ -129,37 +153,148 @@ def _min_rots(v: np.ndarray, u: np.ndarray) -> np.ndarray:
     return R
 
 
-def rotate_local_to_rest(euler: np.ndarray, offsets: np.ndarray, tpose_off: np.ndarray,
-                         parents: list[int], channels: str = "ZXY") -> np.ndarray:
-    """Recompute the legacy local rotations as local rotations relative to the
-    T-pose rest skeleton.  Posed world positions are preserved exactly.
-    Returns euler (T, J, 3) in `channels` order, continuous in time."""
+def internal_positions(euler: np.ndarray, offsets: np.ndarray, parents: list[int],
+                       root_translation: np.ndarray | None = None,
+                       channels: str = "ZXY") -> np.ndarray:
+    """The fitter's internal own-rotation FK:
+    rot[j] = rot[parent] @ local[j];  pos[j] = pos[parent] + rot[j] @ offset[j]
+    (root: root_translation).  Returns (T, J, 3)."""
+    from ..skeleton.rotations import euler_to_matrix
+
+    eu = np.asarray(euler, dtype=np.float64)
+    off = np.asarray(offsets, dtype=np.float64)
+    local = euler_to_matrix(eu, channels)
+    T, J = eu.shape[:2]
+    root = (np.zeros((T, 3)) if root_translation is None
+            else np.asarray(root_translation, dtype=np.float64))
+    W = np.empty_like(local)
+    P = np.zeros((T, J, 3))
+    for j in range(J):
+        par = int(parents[j])
+        W[:, j] = local[:, j] if par < 0 else np.matmul(W[:, par], local[:, j])
+        P[:, j] = (root if par < 0 else P[:, par]) + np.einsum("tij,j->ti", W[:, j], off[j])
+    return P
+
+
+def _kabsch(F: np.ndarray, D: np.ndarray) -> np.ndarray:
+    """Rotation Q minimising sum_k |Q F[k] - D[k]|^2 (3x3 proper rotation)."""
+    M = np.zeros((3, 3))
+    for f, d in zip(F, D):
+        M += np.outer(f, d)
+    U, _S, Vt = np.linalg.svd(M)
+    V = Vt.T
+    det = float(np.linalg.det(V @ U.T))
+    Dm = np.diag([1.0, 1.0, 1.0 if det >= 0.0 else -1.0])
+    return V @ Dm @ U.T
+
+
+def _clusters(parents: list[int]) -> dict[int, tuple[int, ...]]:
+    """(joint, children tuple) pairs handled by the Kabsch cluster fit: the
+    root and every joint with two or more children."""
+    children: dict[int, list[int]] = {}
+    for j, p in enumerate(parents):
+        if p >= 0:
+            children.setdefault(p, []).append(j)
+    out: dict[int, tuple[int, ...]] = {}
+    for j, p in enumerate(parents):
+        kids = children.get(j, [])
+        if p < 0 or len(kids) >= 2:
+            out[j] = tuple(kids)
+    return out
+
+
+def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray,
+                parents: list[int], names: list[str], channels: str = "ZXY",
+                head_name: str | None = "head") -> np.ndarray:
+    """Re-express internal ("own-rotation") local rotations as STANDARD BVH
+    local rotations for the rest skeleton `rest_offsets` (parent-relative,
+    same units as `offsets`).
+
+    Internal convention (fitter):  W[j] = W[par] @ L[j];
+        P[j] = P[par] + W[j] @ offsets[j]          (a joint rotates its own bone)
+    Standard convention (BVH, Blender, glTF):  Q[j] = Q[par] @ L'[j];
+        P[j] = P[par] + Q[par] @ rest_offsets[j]   (a joint rotates its children)
+
+    The world rotations Q[t, j] of the standard skeleton are built from the
+    internal world rotations W[t, a(c)] (a = parent of the rest child c, whose
+    posed bone P[c] - P[a] the standard bone Q[a] @ rest_offsets[c] has to
+    reproduce -- the internal bone of a joint c is exactly the direction the
+    old rest offset of c took); see the module docstring.  Returns euler
+    (T, J, 3) in `channels` order, continuous in time (unwrap_euler).
+
+    `names` are used to find the head joint (`head_name` keeps the internal
+    head orientation).
+    """
     from ..skeleton.rotations import euler_to_matrix, matrix_to_euler, unwrap_euler
 
     eu = np.asarray(euler, dtype=np.float64)
     R = euler_to_matrix(eu, channels)              # (T, J, 3, 3)
-    off = np.asarray(offsets, dtype=np.float64)
-    tp = np.asarray(tpose_off, dtype=np.float64)
+    O = np.asarray(offsets, dtype=np.float64)
+    F = np.asarray(rest_offsets, dtype=np.float64)
     J = len(parents)
     T = R.shape[0]
-    W = np.zeros_like(R)
+    if T == 0:
+        return np.zeros_like(eu)
+    if F.shape != (J, 3) or O.shape != (J, 3):
+        raise ValueError(f"offsets must be ({J}, 3), got {O.shape} / {F.shape}")
+    W = np.empty_like(R)
     for j in range(J):
         W[:, j] = R[:, j] if parents[j] < 0 else np.matmul(W[:, parents[j]], R[:, j])
-    Wp = np.zeros_like(R)
-    for j in range(J):
-        if parents[j] < 0:
-            Wp[:, j] = R[:, j]
-            continue
-        posed = np.einsum("tij,j->ti", W[:, j], off[j])     # posed bone vector
-        Wp[:, j] = _min_rots(np.broadcast_to(tp[j] / max(np.linalg.norm(tp[j]), 1e-12), (T, 3)), posed)
-    Lp = np.zeros_like(R)
+    P = np.zeros((T, J, 3))
     for j in range(J):
         par = parents[j]
-        Lp[:, j] = Wp[:, j] if par < 0 else np.matmul(np.swapaxes(Wp[:, par], -1, -2), Wp[:, j])
-    # continuity in time: unwrap Euler triples (per channel, mod 360) — this
-    # does not change the rotation matrix, only the reported angles
-    eu_new, fl = matrix_to_euler(Lp, channels, return_flips=True)
-    return unwrap_euler(eu_new, channels, flips=fl)
+        vec = np.einsum("tij,j->ti", W[:, j], O[j])
+        P[:, j] = vec if par < 0 else P[:, par] + vec
+    # A[c]: minimal rotation new rest bone F[c] -> old rest bone O[c]
+    # (so W[c] @ A[c] carries the new rest bone of c onto its posed direction)
+    A = np.zeros((J, 3, 3))
+    for j in range(1, J):
+        no, nf = float(np.linalg.norm(O[j])), float(np.linalg.norm(F[j]))
+        if no > 1e-9 and nf > 1e-9:
+            A[j] = _min_rots((F[j] / nf)[None], (O[j] / no)[None])[0]
+        else:
+            A[j] = np.eye(3)
+    Q = np.zeros_like(R)
+    clusters = _clusters(parents)
+    for j, kids in clusters.items():
+        if kids:
+            # cluster orientation: Kabsch of the rest offsets onto the posed
+            # (parent -> child) directions scaled back to the rest lengths
+            Fv = F[list(kids)]
+            nF = np.linalg.norm(Fv, axis=1, keepdims=True)
+            D = P[:, list(kids)] - P[:, j][:, None, :]
+            nD = np.linalg.norm(D, axis=2, keepdims=True)
+            D = D / np.maximum(nD, 1e-12) * nF[None]
+            for t in range(T):
+                Q[t, j] = _kabsch(Fv, D[t])
+        else:
+            Q[:, j] = W[:, j] @ A[j]
+    # remaining joints: head keeps the internal head orientation; a parent
+    # with one child takes the child's internal bone rotation (exact child
+    # direction); a leaf takes its own internal rotation re-expressed
+    done = set(clusters.keys())
+    children: dict[int, list[int]] = {}
+    for j, p in enumerate(parents):
+        if p >= 0:
+            children.setdefault(p, []).append(j)
+    for j in range(J):
+        if j in done:
+            continue
+        if head_name is not None and names[j] == head_name:
+            Q[:, j] = W[:, j] @ A[j]
+            continue
+        kids = children.get(j, [])
+        if len(kids) == 1:
+            Q[:, j] = np.matmul(W[:, kids[0]], A[kids[0]])
+        else:
+            Q[:, j] = W[:, j] @ A[j]
+    # local rotations of the standard skeleton
+    Lp = np.empty_like(Q)
+    for j in range(J):
+        par = parents[j]
+        Lp[:, j] = Q[:, j] if par < 0 else np.matmul(np.swapaxes(Q[:, par], -1, -2), Q[:, j])
+    eu_raw, fl = matrix_to_euler(Lp, channels, return_flips=True)
+    return unwrap_euler(eu_raw, channels, flips=fl)
 
 
 def min_rot(u: np.ndarray, v: np.ndarray) -> np.ndarray:

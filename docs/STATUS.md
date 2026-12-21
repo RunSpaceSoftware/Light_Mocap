@@ -283,22 +283,39 @@ are **RESEARCH ONLY** (Human3.6M) - see `MODELS.md`.
 
 ## Blender import (Gate 1 check)
 
-The BVH rest skeleton is now a **canonical T-pose** scaled to the subject's
-median bone lengths (`output.bvh.rest_pose: tpose`, default; `frame0` keeps
-the old frame-0 rest directions). The posed motion is identical either way
-(verified: posed FK max difference 1.4e-6 m on the real street clip), only the
-rest pose and local Euler values change. T-pose rest means the imported
-armature stands in a T-pose and retargets onto a normal T-pose character
-without twisted limbs.
+The exported BVH and glTF use the **standard BVH convention** (a joint's
+rotation orients its children's bones — what Blender's importers implement):
+`pos[j] = pos[parent] + R_world[parent] @ OFFSET[j]`.  The pipeline converts
+the fitter's internal rotations with `mocap.export.rest.to_standard` before
+writing.  The BVH rest skeleton is a **canonical T-pose** scaled to the
+subject's median bone lengths (`output.bvh.rest_pose: tpose`, default): legs
+straight down, hips lateral (+-X), arms horizontal along +-X, feet forward;
+`frame0` keeps the fitted frame-0 rest directions.  Both rest modes give a
+standard-convention pose that round-trips exactly through standard FK; the
+T-pose and frame-0 exports differ by at most 1.6-3 cm on the synthetic walk
+(a standard rig cannot reproduce the fitter's independent sibling angles
+exactly; measured T-pose vs the fitter's own positions: mean 0.33 cm / max
+3.01 cm body, 1.56 / 4.83 cm with hands+face).
 
-1. File > Import > Motion Capture (.bvh)... (add-on "Import-Export: Motion
-   Capture" is enabled by default; if you drag the file into the viewport it
-   uses the default settings).
-2. Set Orientation = Y, Scale = 1.0, Frame Rate = 30, Start frame = 0, and
-   clear the rotation field.
-3. Press Space. The figure should stand upright (rotate the armature 90 deg
-   about X if your scene is Z-up) and the limbs visibly swing; the root stays
-   near the origin plus the approximate root path (see above).
+1. Keep the Export **Axis** at **Y-up** (the default).  Blender's BVH and
+   glTF importers convert Y-up -> Blender Z-up `(x, -z, y)` themselves.
+2. File > Import > Motion Capture (.bvh)... with the importer defaults
+   (`axis_forward='-Z'`, `axis_up='Y'`); for a `.glb`: File > Import >
+   glTF 2.0.  Leave the armature rotation at 0.
+3. Press Space. The figure stands upright (Blender Z up), the rest pose is
+   the T-pose (arms horizontal, legs straight), the pose bones match the
+   exported joint positions to < 2e-6 m (Blender 5.3.1, MCP-checked), and the
+   limbs visibly swing; the root stays near the origin plus the approximate
+   root path (see above).  The BVH importer places the clip's frame 0 on
+   Blender frame 1 (action 1..N); the glTF animation starts at 0 at the
+   scene's frame rate (set the scene to the clip's fps, e.g. 30, before
+   importing a `.glb` — default 24 plays it 1.25x slower).
+4. **Z-up setting** (advanced): a Z-up BVH holds raw Z-up coordinates.  The
+   default Y-up importer then puts it lying on its back.  Import it with
+   `axis_forward='Y'`, `axis_up='Z'` (verified upright to 0.0006 mm), or
+   simply export Y-up for Blender.  A Z-up `.glb` imports consistently with
+   the Y-up one except for a +-90 deg rotation: rotate the armature object
+   +90 deg about X (or use Y-up).
 
 ### Check the import numerically (`scripts/blender_check_bvh.py`)
 
@@ -311,22 +328,28 @@ blender --background --python scripts/blender_check_bvh.py -- out/dance.bvh danc
 ```
 
 The script imports with the standard Blender BVH importer, evaluates every
-pose bone's world head position at the chosen frames, compares with the
-expected JSON (calibration set written by `mocap calibrate-bvh --out tmp/calibration`)
-under both the as-written and the Y-up -> Z-up alignment, reports per-joint
-max/mean error, the best alignment, and the left/right mirror check of the
-imported rest armature. Without `--expected` it still writes Blender's raw
-pose-bone world positions so we can compare them to `mocap check-bvh <file>.bvh`.
+pose bone's world head position at the action's frames (the importer puts the
+file's frame 0 on Blender frame 1; the script maps expected rows by
+`frame - action_start`), compares with the expected JSON (calibration set
+written by `mocap calibrate-bvh --out tmp/calibration`) under both the
+as-written and the Y-up -> Z-up alignment, reports per-joint max/mean error,
+the best alignment, and the left/right mirror check of the imported rest
+armature. Without `--expected` it still writes Blender's raw pose-bone world
+positions so we can compare them to `mocap check-bvh <file>.bvh`.
 
-**Unverified here:** Blender is not installed in this environment, so the
-actual import, the script's bpy calls and the alignment result are unchecked
-until you run it. `mocap check-bvh` covers the independent pure-Python FK
-(second parser, agrees to 0.0 m on the calibration set).
+**Verified on Blender 5.3.1 (installed here at
+`D:\SteamLibrary\steamapps\common\Blender\blender.exe`; MCP for Blender on
+localhost:9876):** calibration `tpose` / `arm_forward` / `swing` -> best
+alignment `yup_to_zup`, max error 0.000 / 0.000 / 0.002 mm; Y-up T-pose BVH
+of the synthetic walk -> max 2.2e-7 m (frame0 rest 2.7e-6 m), 64-joint
+hands+face BVH -> 1.8e-7 m, glTF -> 1.4e-6 m (64 joints 1.8e-6 m), face node
+on the head bone, no "zero length node" warnings.  `mocap check-bvh` covers
+the independent pure-Python FK (second parser, agrees to 0.0 m).
 
 ### Retarget to a standard T-pose character (Blender)
 
-1. Import the BVH (above). The armature rest pose is the T-pose; bone lengths
-   follow the subject (metres, 1 unit = 1 m).
+1. Import the BVH (above, Y-up). The armature rest pose is the T-pose; bone
+   lengths follow the subject (metres, 1 unit = 1 m).
 2. Select your character's armature, then the imported armature, and use
    Pose Mode > Constraints > Add > Copy Rotation (or a Constraint set /
    `Retarget` add-on), mapping each BVH joint to the character bone of the same
@@ -340,9 +363,10 @@ until you run it. `mocap check-bvh` covers the independent pure-Python FK
 4. If the character's rest pose is a T-pose with palms down and arms along
    +-X like ours, no rest-offset correction is needed; otherwise enable the
    constraint's "Offset" or use the retarget add-on's rest-pose alignment.
-5. Because the rest pose is now a true T-pose, a Mixamo/Rigify/Mixamo-style
-   humanoid does not need the body rotated by hand; only the scene Z-up
-   conversion (armature rotation X +90) applies.
+5. No manual body rotation is needed for scene Z-up when importing Y-up
+   (Blender's importer already puts the figure upright in Blender's Z-up).
+   The retarget itself (Copy Rotation onto a character) is **unverified**
+   (no character rig tested here).
 
 ## Face blendshapes in Blender (`.face.json` -> shape keys)
 
@@ -394,9 +418,10 @@ written (path, size, frames) and the read-back result:
   the project's own parser (`independent FK diff 0.0 m`), plus the rest-state
   check (arms horizontal, mirror).
 - glTF read-back: `verify_glb` recomputes FK from the `.glb` nodes + animation
-  channels and compares against the BVH (position max 0.0014 mm, rotation max
-  0.000 deg on the synthetic walk; 25 nodes, 48 channels, 0 morphs without
-  face).
+  channels and compares against the BVH (position max 0.0015 mm, rotation max
+  0.000 deg on the synthetic walk; 25 nodes, 25 channels = 24 rotations + root
+  translation, 0 morphs without face; non-root node translations are the
+  constant rest offsets).
 
 The same options live in the Settings panel (root motion, units, axis, base
 name, folder are kept in sync).  The Batch tab has "Also export glTF (.glb)" (off by default: batch writes the
@@ -406,24 +431,31 @@ CLI equivalent: `mocap run clip.mp4 --gltf` (or `output.gltf.enabled` in
 `output.bvh.rest_pose`.
 
 Measured on `samples/synthetic_walk.mp4` (180 frames, 24 body joints, no
-hands/face): `.bvh` 141.0 kB, `.glb` 143.5 kB, `.retarget.json` 4.6 kB;
-BVH read-back independent FK diff 0.0 m; glTF vs BVH position max 0.0014 mm,
-rotation max 0.000 deg.  `Export selected` runs the pipeline in the worker
-process (same as **Run**), then writes the selected files and shows the
-read-back lines under the file list.  Known limits: Z-up rotation is applied
-to the root joint (all frames) and the root translation; the BVH offsets are
-left in the Y-up skeleton frame (the FK convention makes that correct);
-glTF Z-up is checked against our own BVH only, **not in Blender/Unity**;
-"Root motion off" zeroes the root translation; "Include fingers off" drops
-the 40 finger joints (24-joint skeleton; the two hand joints stay); units cm
-scales the BVH offsets/root and the glTF translations by 0.01.
+hands/face, T-pose rest, standard convention): `.bvh` 136.8 kB, `.glb` 88.9 kB,
+`.retarget.json` 4.6 kB; BVH read-back independent FK diff 0.0 m, standard FK
+round trip 1.1e-6 m; glTF vs BVH position max 0.0015 mm, rotation max 0.000
+deg; Blender import pose-bone error max 2.2e-7 m (BVH) / 1.4e-6 m (glTF).
+`Export selected` runs the pipeline in the worker process (same as **Run**),
+then writes the selected files and shows the read-back lines under the file
+list.  Known limits: Z-up = raw Z-up coordinates (root rotation + root
+translation rotated +90 deg about X, heights at +Z); Blender's default
+importers assume Y-up, so a Z-up BVH needs `axis_forward='Y'`,
+`axis_up='Z'` and a Z-up `.glb` needs a +90 deg X rotation of the armature
+object after import (verified upright with those settings; Mixamo/Unity/
+Unreal untested); "Root motion off" zeroes the root translation; "Include
+fingers off" drops the 40 finger joints (24-joint skeleton; the two hand
+joints stay); units cm scales the BVH offsets/root and the glTF translations
+by 0.01.  `mocap run clip.mp4 --gltf` now writes the `.glb` even though the
+config `export.glb` default is false.
 
 ## glTF (.glb) export, retarget maps, validation, stress test (Step 8)
 
 - **`.glb`** (`mocap/export/gltf.py`; `output.gltf.enabled: true` or
   `mocap run clip.mp4 --gltf`): glTF 2.0 binary with one node per joint (64
-  with fingers on, 24 body-only), local rotation + translation
-  (`R_local @ offset`, the BVH FK convention) animation at the clip fps, a
+  with fingers on, 24 body-only), standard TRS skeleton (constant rest-offset
+  node translations, animated local rotation per joint, animated root
+  translation only — the same standard convention as the BVH, converted by
+  `rest.to_standard`) at the clip fps, a
   skinned marker mesh (one octahedron per joint so an armature/skeleton is
   imported), and — when the face stage ran — a placeholder head ellipsoid
   with the 52 ARKit blendshapes as morph targets and a `weights` animation
@@ -439,16 +471,21 @@ scales the BVH offsets/root and the glTF translations by 0.01.
   three phalanges per finger, with unmapped helpers (`hand_l/hand_r`, heels,
   finger tips) and axis notes.  The target rig's own retargeter still does
   the axis alignment.
-- **Blender steps (.glb)**: `File > Import > glTF 2.0` the `.glb`; it arrives
-  as an armature (`pelvis` ... `r_pinky_tip`) plus a `skeleton_markers` mesh
-  parented to it, and (with face data) a `face_head` mesh with 52 shape keys
-  whose weights are animated.  For Mixamo/Rigify/Unity/Unreal use
+- **Blender steps (.glb)**: set the scene frame rate to the clip fps (e.g.
+  30), then `File > Import > glTF 2.0` the `.glb`; it arrives upright as an
+  armature (`pelvis` ... `r_pinky_tip`, T-pose rest) plus a
+  `skeleton_markers` mesh parented to it, and (with face data) a `face_head`
+  mesh with 52 shape keys whose weights are animated and whose node follows
+  the head bone.  Verified on Blender 5.3.1 (MCP): pose bones match the
+  exported positions to 1.4e-6 m (24 joints) / 1.8e-6 m (64 joints).  For
+  Mixamo/Rigify/Unity/Unreal use
   `<name>.retarget.json` as the bone map in their retargeter (Blender:
   Rigify/auto-rig or a Copy Rotation constraint per mapped pair; Mixamo:
   upload the BVH and map `mixamorig:` names; Unity: Humanoid avatar
-  auto-map by name; Unreal: IK Retargeter with the map).  **Blender, Mixamo,
-  Unity and Unreal are not installed here: the imports and retargets are
-  unverified**; only the own `.glb` read-back and the map contents are tested.
+  auto-map by name; Unreal: IK Retargeter with the map).  **Mixamo,
+  Unity and Unreal are not installed here: those imports and retargets are
+  unverified**; the Blender import, the own `.glb` read-back and the map
+  contents are tested/verified.
 - **Validation clips** (`scripts/validate_hands_face.py`): put
   `samples/real/hands_gestures.mp4` and `samples/real/face_expressions.mp4`
   in place, run `python scripts/validate_hands_face.py --out validation_out`

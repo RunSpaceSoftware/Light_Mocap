@@ -9,10 +9,12 @@ would catch it.
 
 Semantics of the standard BVH rotation channels (also what Blender's importer
 implements): the channel triple (e.g. Zrotation Xrotation Yrotation) means the
-rotation matrix R = R_Z @ R_X @ R_Y, applied to the joint's own OFFSET before
-it is added to the parent's world position:  pos[j] = pos[parent] + R_world[j] @ OFFSET[j],
-R_world[j] = R_world[parent] @ R_local[j].  The root adds Xposition Yposition
-Zposition (in that order) to its OFFSET (normally zero).
+rotation matrix R = R_Z @ R_X @ R_Y; a joint's world rotation R_world[j] =
+R_world[parent] @ R_local[j] carries the OFFSETS of its CHILDREN:
+pos[j] = pos[parent] + R_world[parent] @ OFFSET[j] (the root adds its
+Xposition Yposition Zposition channel to its OFFSET, normally zero).  An End
+Site offset is in its joint's own local frame: end[j] = pos[j] + R_world[j] @
+END_OFFSET[j].
 
 The check reports:
   - per-joint max/mean position error against a second BVH (e.g. the tpose and
@@ -164,7 +166,8 @@ def fk_independent_tokens(d: dict) -> dict:
             pos[:, j] = d["offsets"][j] + tr
         else:
             rot[:, j] = rot[:, par] @ R
-            pos[:, j] = pos[:, par] + np.einsum("tij,tj->ti", rot[:, j], d["offsets"][j][None, :] + tr)
+            pos[:, j] = pos[:, par] + np.einsum(
+                "tij,tj->ti", rot[:, par], d["offsets"][j][None, :] + tr)
         endp[:, j] = pos[:, j] + np.einsum("tij,j->ti", rot[:, j], d["ends"][j])
     return {"positions": pos, "rotations": rot, "ends": endp, "root": root}
 

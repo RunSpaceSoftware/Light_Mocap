@@ -134,12 +134,30 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   IMAGE mode and rejecting implausible detections were all A/B tested and
   are off by default (worse detection or flicker — see `docs/DECISIONS.md`).
   Head/face is off until validated on more clips; the blendshape files are a
-  separate JSON/CSV sidecar (BVH cannot carry them; glTF morph targets do
-  not exist yet) and `scripts/blender_apply_face.py` keys them onto a Blender
-  mesh (the in-Blender run is unchecked — Blender is not installed here).
+  separate JSON/CSV sidecar (BVH cannot carry them; the `.glb` carries them
+  as 52 morph targets on the placeholder head mesh) and
+  `scripts/blender_apply_face.py` keys them onto a Blender mesh (the
+  in-Blender keying run is unchecked; the `.glb` head node/morph targets were
+  imported in Blender 5.3.1 and follow the head bone).
   Hand/face models are optional downloads (`scripts/download_models.py
   --only hands` / `--only face`) and their weights need a model-card check
   before commercial bundling (see `MODELS.md`).
+- Export/standard skeleton: the BVH/glTF use the standard BVH FK convention
+  (a joint's rotation orients its children).  The fitter's internal
+  own-rotation representation cannot be reproduced exactly by a standard rig
+  at joints with several children (root, thorax, a wrist with fingers), so
+  the standard export deviates slightly from the fitter's own joint
+  positions: measured on the synthetic walk, T-pose rest mean 0.33 cm / max
+  3.01 cm (body), mean 1.56 cm / max 4.83 cm with hands+face (the fingers'
+  T-pose rest straightening), frame0 rest 0.32 / 2.17 cm; on the test_fit
+  synthetic rest skeleton (arms down, bent torso) up to 9.5 cm.  The
+  export report gives `standard_vs_fit_mean_m` / `max_m` per export.
+  Z-up export is raw Z-up coordinates: Blender's default importers expect
+  Y-up (keep the default Y-up for Blender; a Z-up BVH needs
+  `axis_forward='Y'`, `axis_up='Z'`, a Z-up `.glb` a +90 deg X armature
+  rotation after import).  A `.glb` plays at the Blender scene frame rate
+  (set the scene fps before importing; the file has no fps field).  The
+  Blender BVH importer puts the file's frame 0 on Blender frame 1.
 - GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
   (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
   457 frames of dance_street, removed on exit).  It is a lossy downscaled copy

@@ -106,7 +106,9 @@ def test_write_export_all_formats_and_readback(synth_run, tmp_path):
     assert rb["bvh"]["rest_state"]["mirror_ok"] is True
     # glTF read-back against the BVH
     gl = rb["glb"]
-    assert gl["ok"] and gl["n_nodes"] == 25 and gl["n_animation_channels"] == 48
+    # one rotation channel per joint + one root translation channel (the other
+    # node translations are the constant rest offsets)
+    assert gl["ok"] and gl["n_nodes"] == 25 and gl["n_animation_channels"] == 25
     assert gl["n_frames"] == res.n_frames and gl["n_morph_targets"] == 0
     assert gl["position_error_mm"]["max"] < 0.01
     assert gl["rotation_error_deg"]["max"] < 0.01
@@ -116,11 +118,19 @@ def test_write_export_all_formats_and_readback(synth_run, tmp_path):
     # the .glb parses independently
     glb = read_glb(kinds["gltf"])
     assert glb["json"]["asset"]["version"] == "2.0"
-    # posed positions of the T-pose export equal the fit's own positions (the
-    # BVH file lists joints in depth-first order, the fit in skeleton order)
+    # standard export: the parsed file's standard FK reproduces the expected
+    # standard motion (round-trip < 0.1 mm) and stays close to the fitter's
+    # own positions (measured on this synthetic walk: 0.33 cm mean / 3.01 cm
+    # max for the T-pose rest - the standard rig's multi-child joints take a
+    # rigid compromise; an exact re-expression is impossible)
+    rp = rep["rest_pose"]
+    assert rp["convention"] == "standard_bvh"
+    assert rp["posed_fk_max_abs_m"] < 1e-4
+    assert rp["standard_vs_fit_mean_m"] < 0.01
+    assert rp["standard_vs_fit_max_m"] < 0.035
     d = parse_bvh(str(kinds["bvh"]))
     _idx = [d["names"].index(n) for n in skel.joints]
-    assert np.abs(fk_from_parsed(d)[:, _idx] - res.fit.positions).max() < 1e-4
+    assert np.abs(fk_from_parsed(d)[:, _idx] - res.fit.positions).max() < 0.035
 
 
 @needs_model
@@ -141,7 +151,13 @@ def test_write_export_options_rest_pose_fingers_root_units_axis(synth_run, tmp_p
     # T-pose default
     rep_tp, d_tp = _go("tp", rest_pose="tpose")
     assert rep_tp["readback"]["bvh"]["rest_state"]["arms_horizontal"] is True
-    assert np.abs(fk_from_parsed(d) - fk_from_parsed(d_tp)).max() < 1e-4
+    # both rest modes are standard-convention exports that round-trip exactly
+    # through their own standard FK; their posed positions differ only by the
+    # standard-rig restriction (measured max 1.6 cm on this synthetic walk)
+    for r in (rep, rep_tp):
+        assert r["rest_pose"]["posed_fk_max_abs_m"] < 1e-4
+        assert r["rest_pose"]["standard_vs_fit_max_m"] < 0.035
+    assert np.abs(fk_from_parsed(d) - fk_from_parsed(d_tp)).max() < 0.03
     # root motion off: root stays at the origin
     rep, d = _go("noroot", root_motion=False)
     assert np.abs(d["root"]).max() < 1e-9
@@ -163,16 +179,16 @@ def test_write_export_options_rest_pose_fingers_root_units_axis(synth_run, tmp_p
     tr = [c for c in anim["channels"] if c["target"]["node"] == 0 and c["target"]["path"] == "translation"][0]
     out = gl["arrays"][anim["samplers"][tr["sampler"]]["output"]]
     assert np.allclose(out, d_m["root"] * 0.01, atol=1e-5)
-    # Z-up: y-up -> z-up (old +Y becomes +Z), root at -0.82 in Z for a Y-up
-    # pelvis height, glTF read-back still agrees with the BVH
+    # Z-up: Y-up -> Z-up rotation +90 deg about X: (x, y, z) -> (x, -z, y);
+    # a Y-up pelvis height (+0.82 m) becomes +Z, glTF read-back still agrees
     rep, d_z = _go("zup", axis_convention="Z-up")
     p_z = fk_from_parsed(d_z)
     d_o = parse_bvh(str(tmp_path / "root.bvh"))
-    R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
-    # Z-up: the BVH positions are the Y-up positions rotated -90 deg about X
+    R_up = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+    # Z-up: the BVH positions are the Y-up positions rotated +90 deg about X
     # (p_z = p_y @ R_up.T), offsets unchanged; the .glb matches the BVH
     assert np.abs(p_z - fk_from_parsed(d_o) @ R_up.T).max() < 1e-3
-    assert float(p_z[:, 0, 2].mean()) < -0.5
+    assert float(p_z[:, 0, 2].mean()) > 0.5
     assert rep["readback"]["glb"]["ok"] and rep["readback"]["glb"]["position_error_mm"]["max"] < 0.01
     assert rep["readback"]["glb"]["rotation_error_deg"]["max"] < 0.01
     # base name changes the .glb / retarget map names but not the BVH path
@@ -249,6 +265,25 @@ def test_cfg_export_options_applied_by_export_bvh(synth_run, tmp_path):
     d = parse_bvh(str(out))
     assert np.abs(d["root"]).max() < 1e-9
     assert r2.rest_pose_report["rest_pose"] == "frame0" and r2.rest_pose_report["joints"] == 24
+
+
+@needs_model
+def test_export_bvh_output_gltf_enabled_wins_over_config_export_glb_false(synth_run, tmp_path):
+    """`run --gltf` sets output.gltf.enabled=True; the config `export:` block
+    has glb: false by default and must not override that request."""
+    import dataclasses
+
+    res, skel, cfg = synth_run
+    cfg2 = json.loads(json.dumps({"skeleton": cfg["skeleton"], "output": cfg["output"],
+                                  "export": {"glb": False}}))
+    cfg2["output"]["gltf"] = dict(cfg2["output"].get("gltf") or {})
+    cfg2["output"]["gltf"]["enabled"] = True
+    r2 = dataclasses.replace(res, warnings=[], export_report={}, gltf_report={}, fit=res.fit)
+    out = tmp_path / "cli_gltf.bvh"
+    export_bvh(r2, cfg2, out)
+    kinds = {f["kind"] for f in r2.export_report["files"]}
+    assert "gltf" in kinds and out.with_suffix(".glb").is_file()
+    assert r2.export_report["readback"]["glb"]["ok"]
 
 
 # --------------------------------------------------------------- GUI
