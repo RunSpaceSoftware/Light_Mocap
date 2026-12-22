@@ -2,6 +2,37 @@
 
 One entry per design decision or measurement, newest first.
 
+## Hand-size floor for arms pointing at the camera (owner clip DOOOOM.mp4)
+
+Owner added `samples/real/DOOOOM.mp4` (1920x1080, 230 frames @30 fps) and
+reported hand tracking failing entirely when bringing the arm forward.
+Diagnosis (pipeline diagnostics + overlay/zoom renders): with the arm
+pointing at the camera the projected forearm collapses, so the crop's
+forearm-based hand size collapses with it (median hs_spec/hs_body 0.46 in
+the left arm-forward segment f178–218) while the hand itself is closer to
+the camera and appears *larger*.  The crop (2.5x that size) clipped the
+hand and the landmarker missed: left detection in f178–218 was 31.7%.
+
+Fix: floor the crop hand size at the body-height estimate
+(`tracking.hands.hand_size_body_floor_factor: 1.0` x
+`hand_size_body_ratio` x body height) in `hand_crop_spec`.  A/B on
+DOOOOM: factor 1.0 -> segment detection 31.7% -> 92.7% (wrapper) / 90.2%
+(production code; run-to-run variance of a few frames); factor 1.3
+rejected — crops too large, wrong-hand rejections 6 -> 85.  A gated
+variant (floor only when hs < 0.65 x hs_body) was also measured: no
+better (DOOOOM equal, street slightly worse) — rejected for simplicity.
+
+Measured after (hands on; detection proxies, no ground truth):
+DOOOOM R 89.6% -> 92.6%, L 82.6% -> 91.3%; dance_street R 72.9% -> 76.1%,
+L 84.7% -> 87.5% (wrong-hand rejections unchanged at 8; reported ranges
+296–309 8/14, 363–391 17/29, 451–456 1/6 unchanged, 401–437 29/37 vs
+32/37 before — within the observed run-to-run variance and offset by the
+overall gain); dance_urban R 98.8% -> 100%, L 97.3% -> 100% (0 wrong-hand
+rejections).  Zoom renders at f195/f205 confirm detections now sit on the
+forward hands.  Regression added to
+`test_hand_crop_elbow_confidence_threshold` (collapsed-forearm floor).
+Full suite: **241 passed, 1 skipped**.
+
 ## Right-hand/arm fixes for the reported dance_street frames (296–309, 363–391, 401–437, 451–456)
 
 Owner-reported ranges on `dance_street` (30 fps timeline) diagnosed with

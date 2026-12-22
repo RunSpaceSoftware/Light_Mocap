@@ -393,6 +393,15 @@ def test_hand_crop_elbow_confidence_threshold():
     assert np.allclose(spec["dir"], sw)
     exp_c = kp[idx["r_wrist"]] + 0.35 * spec["hand_size"] * sw
     assert np.allclose([spec["cx"], spec["cy"]], exp_c)
+    # forearm projected short (arm pointing at the camera) with a confident
+    # elbow: the forearm-based size collapses, so the body-height floor wins
+    # (measured on samples/real/DOOOOM.mp4 arm-forward segment)
+    kp_f = kp.copy()
+    kp_f[idx["r_elbow"]] = [305, 655]
+    spec = hand_crop_spec(kp_f, conf, "r", hcfg)
+    assert spec is not None and spec["source"] == "body_height"
+    flen_f = float(np.linalg.norm(kp_f[idx["r_wrist"]] - kp_f[idx["r_elbow"]]))
+    assert spec["hand_size"] > float(hcfg["hand_size_forearm_ratio"]) * flen_f
 
 
 def test_hand_plausibility_checks():

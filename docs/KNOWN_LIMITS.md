@@ -128,8 +128,10 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   fists, motion blur, hands behind the body, hands crossing or in front of
   the face fail (MediaPipe returns the wrong hand or landmarks); such frames
   are flagged by the shape check, rejected if the score is low, or predicted
-  / faded / relaxed.  Hand detection on `dance_street` with the heavy body model + per-hand
-  VIDEO mode: R 72.9%, L 84.7% (urban R 98.8%, L 97.3%), so the >= 70%
+  / faded / relaxed.  Hand detection with the heavy body model + per-hand VIDEO mode:
+  dance_street R 76.1%, L 87.5%; dance_urban R 100%, L 100%; the owner's
+  `DOOOOM.mp4` R 92.6%, L 91.3% (its left arm-forward segment f178–218
+  was 31.7% before the hand-size floor below).  So the >= 70%
   detection target is met on both clips — but detection is not
   correctness (no ground truth), and the < 15% non-real-frame target is
   still **not met** for the street right hand: long predicted stretches
@@ -141,7 +143,10 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   "Right-hand/arm fixes"), and landmarks with visibility 0.3–0.5 still
   track the arm (`pose2d.mediapipe.min_visibility` 0.3) although hand
   crops distrust the elbow below 0.5 (`tracking.hands.
-  min_elbow_confidence`).  The RTMPose
+  min_elbow_confidence`).  Hand size is also floored at the body-height
+  estimate (`hand_size_body_floor_factor` 1.0) so a foreshortened forearm
+  (arm pointing at the camera) does not shrink the crop below the
+  apparent hand.  The RTMPose
   hand backend was evaluated and rejected (always returns a pose, ~2.4x
   slower, 2x jitter, no 3D); upright crop rotation, predicted-centre crops,
   IMAGE mode and rejecting implausible detections were all A/B tested and

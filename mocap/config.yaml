@@ -109,6 +109,9 @@ tracking:
     crop_scale: 2.5            # crop side = crop_scale x estimated hand length (full-res px)
     hand_size_forearm_ratio: 0.75   # hand length / forearm length (anatomy ~0.7-0.8)
     hand_size_body_ratio: 0.11      # fallback when the forearm is unreliable: hand length / body height
+    hand_size_body_floor_factor: 1.0  # hand size floor = this x the body-height estimate
+                                      # (arm pointing at the camera collapses the
+                                      # projected forearm; 1.3 measured much worse)
     rotate_upright: false      # rotate the crop so the hand points up (measured worse than axis-aligned)
     orientations: [0, 90, 180, 270]   # crop rotations (degrees, relative to upright if enabled) tried in order
     max_orientation_retries: 0       # extra orientations tried when the first one misses or fails the shape check

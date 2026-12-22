@@ -105,6 +105,21 @@ def hand_crop_spec(kp2d: np.ndarray, conf: np.ndarray, side: str, cfg: dict) -> 
             return None
         hand_size = float(cfg.get("hand_size_body_ratio", 0.11)) * bh
         source = "body_height"
+    else:
+        # Floor the forearm-based size at the body-height estimate: when the
+        # arm points at the camera the projected forearm collapses, so the
+        # forearm-based hand size (and crop) shrinks far below the apparent
+        # hand, which is closer to the camera and looks larger, not smaller.
+        # Measured on samples/real/DOOOOM.mp4 (arm forward, left hand):
+        # floor factor 1.0 lifted segment detection 31.7% -> 92.7%; 1.3
+        # over-enlarged crops and wrong-hand hits exploded (6 -> 85).
+        bh = body_height_px(kp2d, conf)
+        if bh is not None:
+            hs_body = float(cfg.get("hand_size_body_ratio", 0.11)) * bh
+            floor = float(cfg.get("hand_size_body_floor_factor", 1.0)) * hs_body
+            if floor > hand_size:
+                hand_size = floor
+                source = "body_height"
     if float(conf[e_i]) >= min_ec and flen > 1e-6:
         direction = forearm / flen
     else:
