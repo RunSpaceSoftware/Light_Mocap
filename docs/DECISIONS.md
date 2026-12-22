@@ -2,6 +2,38 @@
 
 One entry per design decision or measurement, newest first.
 
+## GUI visual redesign (theme module, cards, app bar)
+
+**What changed.** The GUI was restyled without changing the pipeline or the
+widget names the tests use.  New `mocap/gui/theme.py` centralises the palette
+(deep navy surfaces, blue accent), typography (Segoe UI 13 px, Consolas for the
+log), and the Qt stylesheet.  The four small control glyphs (combo chevron,
+spin up/down, check tick) are painted with QPainter once into
+`%TEMP%/lightmocap_theme/` at startup - no image assets or new dependencies.
+`main_window.py`: new 56 px app bar (logo mark, title, version badge, Help menu
+button, Open video / Run / Cancel), a clip card with an inset drop target and
+file + tracking summary, the main row becomes three cards (Settings, Preview,
+transport with the redesigned timeline bar and a hidden-text 10 px progress
+bar), and the right-hand tabs (Quality / Export & Compare / Batch / Log) get
+titled sections with consistent margins.  The native menu bar is hidden (its
+two actions live in the Help button menu).  Side columns are widened to 300 /
+404 px so the denser 13 px UI does not clip buttons; the Export format
+checkboxes wrap to two rows (BVH + glTF, then Retarget map).  `face_panel.py`
+and `skeleton3d.py` draw from the same palette; the 3D floor grid, axes and
+root trail use the accent/success/danger colours.  No behaviour, worker,
+config or export changes.
+
+**Layout / cost.** Window minimum at 1366x768 is 1361x758 (fits the
+`test_gui_layout` sizes without clipping; FacePanel minimum height 150 -> 110
+and the export files pane 84 -> 68 to keep 768 px height).  Offscreen
+screenshot run: GUI RSS 148 MB (limit 300 MB).  `docs/screenshots/01..08`
+regenerated with the new theme; `12..19` (scale/compare captures) still show
+the old theme and were not re-rendered.  Test side: `test_gui_layout`'s compare
+view test now waits for the background stream thread (`qtbot.waitUntil`) before
+checking the highlight flag (it was a fixed 50 ms pump race, not a changed
+assertion).  Full suite: 238 passed, 1 skipped.
+
+
 ## Step 9 — Part F: licence Apache-2.0, third-party samples removed
 
 **Owner's decisions (asked in the Part D gate, answered now).** (F1) **Project

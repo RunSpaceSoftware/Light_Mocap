@@ -21,12 +21,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QProcess, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QProcess, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QSlider, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
@@ -37,6 +37,7 @@ from ..config import load_config, project_root, resolve
 from ..io import video_reader
 from ..real_clips import real_dir, startup_check, tracking_model_message, tracking_model_status
 from . import settings as gs
+from . import theme
 from .preview import CompareData, PreviewData, draw_keypoints
 from .skeleton3d import SkeletonView
 
@@ -101,8 +102,8 @@ class TimelineBar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(30)
-        self.setMaximumHeight(34)
+        self.setMinimumHeight(38)
+        self.setMaximumHeight(42)
         self._n = 0
         self._frame = 0
         self._marks: set[int] = set()
@@ -135,41 +136,56 @@ class TimelineBar(QWidget):
 
     def paintEvent(self, ev):  # noqa: N802
         p = QPainter(self)
-        w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor("#2a2f37"))
-        g = 16
-        if self._n > 1:
-            span = w - 2 * g
-            mid = h * 0.55
-            p.setPen(QPen(QColor("#4a5260"), 3))
-            p.drawLine(g, mid, g + span, mid)
-            # green ticks above the track for foot-contact frames (merge dense
-            # frames into bands so a long contact is a solid bar)
-            p.setPen(QPen(QColor("#5ec27a"), 2))
-            last_x = None
-            for m in sorted(m for m in self._contact if 0 <= m < self._n):
-                x = g + span * m / (self._n - 1)
-                if last_x is not None and abs(x - last_x) < 1.2:
-                    continue
-                last_x = x
-                p.drawLine(int(x), 3, int(x), int(mid - 3))
-            # red ticks for problem frames (merge dense marks into bands)
-            p.setPen(QPen(QColor("#e05a5a"), 2))
-            marks = sorted(m for m in self._marks if 0 <= m < self._n)
-            last_x = None
-            for m in marks:
-                x = g + span * m / (self._n - 1)
-                if last_x is not None and abs(x - last_x) < 1.2:
-                    continue
-                last_x = x
-                p.drawLine(int(x), 4, int(x), h - 4)
-            # playhead
-            x = g + span * self._frame / (self._n - 1)
-            p.setPen(QPen(QColor("#4f9cf0"), 3))
-            p.drawLine(int(x), 2, int(x), h - 2)
-        p.setPen(QColor("#c8d0dc"))
-        p.drawText(g, h - 2, f"{self._frame}/{max(self._n, 1)}")
-        p.end()
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            w, h = self.width(), self.height()
+            g = 12
+            mid = h * 0.52
+            if self._n > 1:
+                span = w - 2 * g
+                track_pen = QPen(QColor(theme.BORDER_STRONG), 4)
+                track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(track_pen)
+                p.drawLine(g, int(mid), g + span, int(mid))
+                # played portion of the track
+                x_play = g + span * self._frame / (self._n - 1)
+                played_pen = QPen(QColor(theme.ACCENT), 4)
+                played_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(played_pen)
+                p.drawLine(g, int(mid), int(x_play), int(mid))
+                # green ticks above the track for foot-contact frames (merge
+                # dense frames into bands so a long contact is a solid bar)
+                p.setPen(QPen(QColor(theme.SUCCESS), 2))
+                last_x = None
+                for m in sorted(m for m in self._contact if 0 <= m < self._n):
+                    x = g + span * m / (self._n - 1)
+                    if last_x is not None and abs(x - last_x) < 1.2:
+                        continue
+                    last_x = x
+                    p.drawLine(int(x), 4, int(x), int(mid - 5))
+                # red ticks below the track for problem frames
+                p.setPen(QPen(QColor(theme.DANGER), 2))
+                marks = sorted(m for m in self._marks if 0 <= m < self._n)
+                last_x = None
+                for m in marks:
+                    x = g + span * m / (self._n - 1)
+                    if last_x is not None and abs(x - last_x) < 1.2:
+                        continue
+                    last_x = x
+                    p.drawLine(int(x), int(mid + 5), int(x), h - 13)
+                # playhead: accent line + round handle
+                p.setPen(QPen(QColor(theme.ACCENT_HOVER), 2))
+                p.drawLine(int(x_play), 2, int(x_play), h - 11)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(theme.TEXT_BRIGHT))
+                p.drawEllipse(QPointF(x_play, mid), 4.5, 4.5)
+            p.setPen(QColor(theme.TEXT_MUTED))
+            f = p.font()
+            f.setPointSize(8)
+            p.setFont(f)
+            p.drawText(g, h - 2, f"{self._frame}/{max(self._n, 1)}")
+        finally:
+            p.end()
 
     def mousePressEvent(self, ev):  # noqa: N802
         if self._n:
@@ -194,11 +210,13 @@ class DropArea(QLabel):
         super().__init__(text)
         self.setAcceptDrops(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumHeight(40)
-        self.setMaximumHeight(44)
+        self.setMinimumHeight(44)
+        self.setMaximumHeight(50)
         self.setStyleSheet(
-            "QLabel{border:2px dashed #5a6474;border-radius:6px;color:#c8d0dc;padding:6px;}"
-            "QLabel:hover{border-color:#4f9cf0;}")
+            f"QLabel{{border:1px dashed {theme.BORDER_STRONG};border-radius:9px;"
+            f"color:{theme.TEXT_MUTED};background:{theme.BG_DEEP};padding:8px;font-size:12px;}}"
+            f"QLabel:hover{{border-color:{theme.ACCENT};color:{theme.TEXT};"
+            f"background:{theme.SURFACE_ALT};}}")
         self.setWordWrap(True)
 
     def dragEnterEvent(self, ev):  # noqa: N802
@@ -224,8 +242,8 @@ class DropArea(QLabel):
             self.clicked.emit()
 
 
-LEFT_PANEL_W = 286
-RIGHT_PANEL_W = 360
+LEFT_PANEL_W = 300
+RIGHT_PANEL_W = 404
 
 
 class _ElidedLabel(QLabel):
@@ -299,7 +317,8 @@ class _ElidedComboBox(QComboBox):
 def _add_row(form: QFormLayout, label: str, field) -> None:
     """Add a form row that never forces the column wider: the label elides
     (short fixed label column) and the field gets a small minimum width."""
-    lab = _ElidedLabel(label, min_w=82 if label else 0)
+    lab = _ElidedLabel(label, min_w=100 if label else 0)
+    lab.setProperty("formLabel", True)
     if isinstance(field, QHBoxLayout):
         holder = QWidget()
         holder.setLayout(field)
@@ -318,7 +337,7 @@ class ComparePaneView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setStyleSheet("background:#15181d;")
+        self.setStyleSheet(f"background:{theme.SURFACE};")
         lay = QGridLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setHorizontalSpacing(3)
@@ -328,7 +347,7 @@ class ComparePaneView(QWidget):
         for i in range(2):
             v = QLabel(f"backend {i + 1}")
             v.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            v.setStyleSheet("background:#111418;")
+            v.setStyleSheet(f"background:{theme.BG_DEEP};color:{theme.TEXT_FAINT};")
             v.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
             v.setMinimumSize(120, 100)
             s = SkeletonView()
@@ -431,71 +450,117 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
     def _apply_theme(self) -> None:
-        self.setStyleSheet("""
-            QWidget { background: #20242b; color: #d6dce6; font-size: 12px; }
-            QGroupBox { border: 1px solid #3a424e; border-radius: 5px; margin-top: 8px; padding-top: 8px; }
-            QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #9fb3c8; }
-            QPushButton { background: #2f3844; border: 1px solid #4a5668; border-radius: 4px; padding: 5px 10px; }
-            QPushButton:hover { background: #3a4657; }
-            QPushButton:disabled { color: #6a7482; }
-            QPushButton#primary { background: #2e5c9a; border-color: #4f9cf0; font-weight: bold; }
-            QPushButton#primary:hover { background: #3a6db5; }
-            QPlainTextEdit, QListWidget, QTableWidget { background: #171a1f; border: 1px solid #333b46; }
-            QProgressBar { border: 1px solid #3a424e; border-radius: 4px; text-align: center; background: #171a1f; }
-            QProgressBar::chunk { background: #4f9cf0; }
-            QScrollArea { border: none; }
-        """)
+        self.setStyleSheet(theme.stylesheet())
 
     def _build_ui(self) -> None:
         central = QWidget()
+        central.setObjectName("rootCentral")
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(4)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # ---- top: drop area + file info + buttons ---------------------------
-        top = QHBoxLayout()
-        left_top = QVBoxLayout()
-        self.drop = DropArea("Drop a video here (or click) - Open video")
+        # ---- application bar: brand, clip actions, run controls -------------
+        bar = QFrame()
+        bar.setObjectName("appBar")
+        bar.setFixedHeight(56)
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(16, 7, 16, 7)
+        bl.setSpacing(12)
+        bl.addWidget(theme.LogoMark(34))
+        titles = QVBoxLayout()
+        titles.setContentsMargins(0, 0, 0, 0)
+        titles.setSpacing(1)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        app_title = QLabel("Light Mocap")
+        app_title.setObjectName("appTitle")
+        title_row.addWidget(app_title)
+        ver = QLabel(f"v{__version__}")
+        ver.setObjectName("versionBadge")
+        title_row.addWidget(ver, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        titles.addLayout(title_row)
+        subtitle = QLabel("Single-camera video  →  full-body 3D animation")
+        subtitle.setObjectName("appSubtitle")
+        titles.addWidget(subtitle)
+        bl.addLayout(titles)
+        bl.addStretch(1)
+        self.btn_help = QPushButton("Help")
+        self.btn_help.setObjectName("ghost")
+        help_menu = QMenu(self)
+        act_about = QAction("About / licenses", self)
+        act_about.triggered.connect(self.show_about)
+        help_menu.addAction(act_about)
+        act_real = QAction("Real clips folder...", self)
+        act_real.triggered.connect(self._show_real_folder)
+        help_menu.addAction(act_real)
+        self.btn_help.setMenu(help_menu)
+        bl.addWidget(self.btn_help)
+        self.btn_open = QPushButton("Open video")
+        self.btn_open.setMinimumHeight(30)
+        self.btn_open.clicked.connect(self._on_open_video)
+        bl.addWidget(self.btn_open)
+        self.btn_run = QPushButton("Run")
+        self.btn_run.setObjectName("primary")
+        self.btn_run.setMinimumHeight(30)
+        self.btn_run.clicked.connect(self.run_current)
+        bl.addWidget(self.btn_run)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setObjectName("danger")
+        self.btn_cancel.setMinimumHeight(30)
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self.cancel_run)
+        bl.addWidget(self.btn_cancel)
+        root.addWidget(bar)
+
+        # ---- page body -------------------------------------------------------
+        body = QWidget()
+        body_l = QVBoxLayout(body)
+        body_l.setContentsMargins(14, 10, 14, 8)
+        body_l.setSpacing(8)
+        root.addWidget(body, 1)
+
+        # clip card: drop target + file / tracking-stage summary
+        clip_card = theme.make_card()
+        cl = QHBoxLayout(clip_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(12)
+        self.drop = DropArea("Drop a video here\nor click to browse")
+        self.drop.setFixedWidth(240)
         self.drop.fileDropped.connect(self.open_video)
         self.drop.clicked.connect(self._on_open_video)
-        left_top.addWidget(self.drop)
+        cl.addWidget(self.drop)
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(3)
         self.info_label = QLabel("No video loaded")
+        self.info_label.setObjectName("clipTitle")
         self.info_label.setWordWrap(True)
-        left_top.addWidget(self.info_label)
         # Hands/Face stage status in the header: on/off and model found (never
         # "experimental/off" ambiguity when a stage is switched on)
         self.track_status = QLabel("")
         self.track_status.setWordWrap(True)
-        left_top.addWidget(self.track_status)
-        top.addLayout(left_top, 1)
-        btns = QVBoxLayout()
-        self.btn_open = QPushButton("Open video")
-        self.btn_open.clicked.connect(self._on_open_video)
-        btns.addWidget(self.btn_open)
-        self.btn_run = QPushButton("Run")
-        self.btn_run.setObjectName("primary")
-        self.btn_run.clicked.connect(self.run_current)
-        btns.addWidget(self.btn_run)
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_cancel.setEnabled(False)
-        self.btn_cancel.clicked.connect(self.cancel_run)
-        btns.addWidget(self.btn_cancel)
-        top.addLayout(btns, 0)
-        root.addLayout(top)
+        info_col.addStretch(1)
+        info_col.addWidget(self.info_label)
+        info_col.addWidget(self.track_status)
+        info_col.addStretch(1)
+        cl.addLayout(info_col, 1)
+        body_l.addWidget(clip_card)
 
         # ---- main row: fixed left column | centre preview | fixed right column
         # (no splitter handles on the sides; only the video | 3D splitter in
         # the centre keeps a handle)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        body_l.addLayout(row, 1)
         left_col = QWidget()
         left_col.setFixedWidth(LEFT_PANEL_W)
         left_l = QVBoxLayout(left_col)
         left_l.setContentsMargins(0, 0, 0, 0)
-        left_l.setSpacing(2)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        root.addLayout(row, 1)
+        left_l.setSpacing(8)
         row.addWidget(left_col, 0)
         centre_holder = QWidget()
         row.addWidget(centre_holder, 1)
@@ -517,19 +582,20 @@ class MainWindow(QMainWindow):
         self.settings_body = QWidget()
         self.settings_body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         form = QVBoxLayout(self.settings_body)
-        form.setContentsMargins(4, 4, 4, 4)
-        form.setSpacing(4)
+        form.setContentsMargins(2, 6, 2, 2)
+        form.setSpacing(8)
         self.settings_scroll.setWidget(self.settings_body)
         box_l = QVBoxLayout(self.settings_box)
-        box_l.setContentsMargins(4, 4, 4, 4)
+        box_l.setContentsMargins(8, 8, 8, 8)
         box_l.addWidget(self.settings_scroll)
         left_l.addWidget(self.settings_box, 1)
         # Person selection: the people on the first frame are shown on the
         # video preview; clicking one tracks that person (display video pixels).
         pl = QHBoxLayout()
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(4)
+        pl.setSpacing(6)
         self.person_label = _ElidedLabel("Person: auto (largest on frame 0)")
+        self.person_label.setObjectName("subtleText")
         self.person_label.setToolTip(
             "Person to track. Default (auto): the largest person on the first frame. "
             "Click a person in the first-frame preview to track that person instead.\n"
@@ -537,6 +603,7 @@ class MainWindow(QMainWindow):
             "and re-acquisitions are flagged in the Quality tab and in the warnings.")
         self.person_label.setMinimumWidth(0)
         self.btn_person_clear = QPushButton("Clear")
+        self.btn_person_clear.setObjectName("tool")
         self.btn_person_clear.setFixedWidth(52)
         self.btn_person_clear.setToolTip("Back to automatic person choice (largest on the first frame)")
         self.btn_person_clear.clicked.connect(self.clear_person)
@@ -545,6 +612,7 @@ class MainWindow(QMainWindow):
         left_l.addLayout(pl)
 
         # -- settings widgets (Basic)
+        form.addWidget(theme.overline("Tracking"))
         f = QFormLayout()
         f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         f.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -608,12 +676,14 @@ class MainWindow(QMainWindow):
                                "validated on more real clips; adds processing time per frame.")
         self.w_face.toggled.connect(self._update_tracking_status)
         _add_row(f, "", self.w_face)
+        form.addWidget(theme.overline("Output"))
         out_row = QHBoxLayout()
         out_row.setContentsMargins(0, 0, 0, 0)
         self.w_out = _ElidedLabel("(next to the video)")
         self.w_out.setToolTip("Output folder for the BVH and keypoints (empty = next to the video).")
-        self.w_out.setStyleSheet("color:#9fb3c8;")
+        self.w_out.setObjectName("pathLabel")
         btn_out = QPushButton("...")
+        btn_out.setObjectName("tool")
         btn_out.setFixedWidth(28)
         btn_out.clicked.connect(self._on_pick_output)
         out_row.addWidget(self.w_out, 1)
@@ -623,6 +693,7 @@ class MainWindow(QMainWindow):
 
         # -- Advanced (collapsed by default)
         self.adv_box = QGroupBox("Advanced")
+        self.adv_box.setObjectName("advancedBox")
         self.adv_box.setCheckable(True)
         self.adv_box.setChecked(False)
         self.adv_body = QWidget()
@@ -684,9 +755,11 @@ class MainWindow(QMainWindow):
         form.addWidget(self.adv_box)
 
         self.btn_save_settings = QPushButton("Save settings")
+        self.btn_save_settings.setObjectName("tool")
         self.btn_save_settings.clicked.connect(self._save_settings)
         form.addWidget(self.btn_save_settings)
         self.btn_reset_settings = QPushButton("Reset to defaults")
+        self.btn_reset_settings.setObjectName("ghost")
         self.btn_reset_settings.clicked.connect(self._reset_settings)
         form.addWidget(self.btn_reset_settings)
         form.addStretch(1)
@@ -697,7 +770,8 @@ class MainWindow(QMainWindow):
         self.video_label.clicked.connect(self._on_video_click)
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(200, 180)
-        self.video_label.setStyleSheet("background:#111418;")
+        self.video_label.setStyleSheet(
+            f"background:{theme.BG_DEEP};color:{theme.TEXT_FAINT};")
         self.video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.skel_view = SkeletonView()
         self.preview_splitter.addWidget(self.video_label)
@@ -713,52 +787,90 @@ class MainWindow(QMainWindow):
         self.centre_stack.addWidget(self.compare_pane)
         cvs = QVBoxLayout(centre_holder)
         cvs.setContentsMargins(0, 0, 0, 0)
-        cvs.setSpacing(4)
-        cvs.addWidget(self.centre_stack, 1)
-        self.timeline = TimelineBar()
-        cvs.addWidget(self.timeline)
+        cvs.setSpacing(8)
+
+        # preview card: video | 3D, hand-state strip and face blendshapes
+        preview_card = theme.make_card()
+        pv = QVBoxLayout(preview_card)
+        pv.setContentsMargins(8, 6, 8, 6)
+        pv.setSpacing(5)
+        ph = QHBoxLayout()
+        ph.setContentsMargins(2, 0, 2, 0)
+        ph.addWidget(theme.section_title(
+            "Preview", "Video + 2D keypoints  |  3D skeleton"))
+        ph.addStretch(1)
+        hint = QLabel("Drag to orbit · scroll to zoom")
+        hint.setObjectName("subtleText")
+        ph.addWidget(hint, 0, Qt.AlignmentFlag.AlignVCenter)
+        pv.addLayout(ph)
+        pv.addWidget(self.centre_stack, 1)
         from .face_panel import FacePanel, HandStateStrip
 
         self.hand_states = HandStateStrip()
-        cvs.addWidget(self.hand_states)
+        pv.addWidget(self.hand_states)
         self.face_panel = FacePanel()
         self.face_panel.setMaximumHeight(132)
-        cvs.addWidget(self.face_panel)
+        pv.addWidget(self.face_panel)
+        cvs.addWidget(preview_card, 1)
+
+        # transport card: scrubber + playback / problem-frame controls
+        transport_card = theme.make_card()
+        tl = QVBoxLayout(transport_card)
+        tl.setContentsMargins(10, 6, 10, 8)
+        tl.setSpacing(4)
+        self.timeline = TimelineBar()
+        tl.addWidget(self.timeline)
         pl = QHBoxLayout()
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(6)
         self.btn_play = QPushButton("Play")
+        self.btn_play.setObjectName("primary")
         self.btn_play.clicked.connect(self.toggle_play)
         pl.addWidget(self.btn_play)
         self.btn_prev = QPushButton("<<")
+        self.btn_prev.setObjectName("tool")
         self.btn_prev.clicked.connect(lambda: self.seek(self._frame_index - 1))
         pl.addWidget(self.btn_prev)
         self.btn_next = QPushButton(">>")
+        self.btn_next.setObjectName("tool")
         self.btn_next.clicked.connect(lambda: self.seek(self._frame_index + 1))
         pl.addWidget(self.btn_next)
         self.btn_prev_bad = QPushButton("Prev problem")
+        self.btn_prev_bad.setObjectName("tool")
         self.btn_prev_bad.clicked.connect(lambda: self.jump_problem(-1))
         pl.addWidget(self.btn_prev_bad)
         self.btn_next_bad = QPushButton("Next problem")
+        self.btn_next_bad.setObjectName("tool")
         self.btn_next_bad.clicked.connect(lambda: self.jump_problem(+1))
         pl.addWidget(self.btn_next_bad)
         self.btn_reset_view = QPushButton("Reset 3D view")
+        self.btn_reset_view.setObjectName("tool")
         self.btn_reset_view.clicked.connect(self.skel_view.reset_view)
         pl.addWidget(self.btn_reset_view)
         self.btn_compare_view = QPushButton("Back to single view")
+        self.btn_compare_view.setObjectName("ghost")
         self.btn_compare_view.setEnabled(False)
         self.btn_compare_view.clicked.connect(self._back_to_single_view)
         pl.addWidget(self.btn_compare_view)
         pl.addStretch(1)
-        cvs.addLayout(pl)
+        tl.addLayout(pl)
+        cvs.addWidget(transport_card)
 
         # -- right: tabs (Quality, Export, Batch, Compare, Log)
 
         # Quality tab
         qw = QWidget()
         ql = QVBoxLayout(qw)
+        ql.setContentsMargins(12, 10, 12, 10)
+        ql.setSpacing(8)
+        ql.addWidget(theme.section_title(
+            "Run quality", "Detection, fit and cleanup metrics for the current clip"))
         self.quality_labels: dict[str, QLabel] = {}
         qform = QFormLayout()
         qform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         qform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        qform.setVerticalSpacing(6)
+        qform.setHorizontalSpacing(8)
         for key, name, tip in (
             ("detection", "Detection", "Detection rate: frames with a detected person / all frames"),
             ("person", "Person", "Person selection and identity continuity (mocap/person.py): selected point (or auto = largest on frame 0), candidates on frame 0, frames tracked / identity lost / re-acquired (re-acquisition after a gap is NOT verified)"),
@@ -777,6 +889,7 @@ class MainWindow(QMainWindow):
             ("face", "Head / face", "Head/face tracking (tracking.face): detection rate, frames without a face or turned beyond the yaw/pitch limits, and head rotation twist; blendshapes are exported next to the BVH"),
         ):
             lab = QLabel("-")
+            lab.setProperty("metric", True)
             lab.setWordWrap(True)
             lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             lab.setMinimumWidth(0)
@@ -785,18 +898,20 @@ class MainWindow(QMainWindow):
             qform.labelForField(lab).setToolTip(tip)
         ql.addLayout(qform)
         self.warn_list = QListWidget()
+        self.warn_list.setObjectName("warnList")
         self.warn_list.setMaximumHeight(110)
         self.warn_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.warn_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.warn_list.setWordWrap(True)
-        ql.addWidget(QLabel("Warnings (result.warnings) and problems"))
+        ql.addWidget(theme.overline("Warnings and problems"))
         ql.addWidget(self.warn_list)
         self.problem_list = QListWidget()
+        self.problem_list.setObjectName("problemList")
         self.problem_list.setMaximumHeight(110)
         self.problem_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.problem_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.problem_list.itemClicked.connect(self._on_problem_clicked)
-        ql.addWidget(QLabel("Problem frames (red ticks) - click to jump"))
+        ql.addWidget(theme.overline("Problem frames (red ticks) - click to jump"))
         ql.addWidget(self.problem_list)
         ql.addStretch(1)
         # the Quality tab has many metric rows; scroll vertically instead of
@@ -812,20 +927,20 @@ class MainWindow(QMainWindow):
         # read-back ->) above the Compare section
         ew = QWidget()
         el = QVBoxLayout(ew)
-        el.setContentsMargins(4, 4, 4, 4)
-        el.setSpacing(4)
+        el.setContentsMargins(10, 8, 10, 8)
+        el.setSpacing(5)
         exp_box = QGroupBox("Export")
         exp_form = QFormLayout(exp_box)
-        exp_form.setContentsMargins(6, 4, 6, 4)
+        exp_form.setContentsMargins(10, 10, 10, 8)
         exp_form.setSpacing(3)
         exp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         exp_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         chk = QVBoxLayout()
         chk.setContentsMargins(0, 0, 0, 0)
-        chk.setSpacing(0)
+        chk.setSpacing(2)
         chk_row = QHBoxLayout()
         chk_row.setContentsMargins(0, 0, 0, 0)
-        chk_row.setSpacing(6)
+        chk_row.setSpacing(8)
         self.w_exp_bvh = QCheckBox("BVH")
         self.w_exp_glb = QCheckBox("glTF (.glb)")
         self.w_exp_rt = QCheckBox("Retarget map")
@@ -836,8 +951,15 @@ class MainWindow(QMainWindow):
         for w in (self.w_exp_bvh, self.w_exp_glb, self.w_exp_rt):
             w.setMinimumWidth(0)
             w.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            chk_row.addWidget(w, 1)
+        chk_row.addWidget(self.w_exp_bvh)
+        chk_row.addWidget(self.w_exp_glb)
+        chk_row.addStretch(1)
         chk.addLayout(chk_row)
+        rt_row = QHBoxLayout()
+        rt_row.setContentsMargins(0, 0, 0, 0)
+        rt_row.addWidget(self.w_exp_rt)
+        rt_row.addStretch(1)
+        chk.addLayout(rt_row)
         _add_row(exp_form, "Formats", chk)
         self.w_exp_rest = _ElidedComboBox()
         self.w_exp_rest.addItems(["T-pose rest (default)", "frame 0 rest (legacy)"])
@@ -873,9 +995,10 @@ class MainWindow(QMainWindow):
         folder_row = QHBoxLayout()
         folder_row.setContentsMargins(0, 0, 0, 0)
         self.w_exp_folder = _ElidedLabel("(next to the video)")
-        self.w_exp_folder.setStyleSheet("color:#9fb3c8;")
+        self.w_exp_folder.setObjectName("pathLabel")
         self.w_exp_folder.setToolTip("Output folder for the export (empty = next to the video). Also the Settings > Output folder.")
         btn_exp_folder = QPushButton("...")
+        btn_exp_folder.setObjectName("tool")
         btn_exp_folder.setFixedWidth(28)
         btn_exp_folder.setToolTip("Pick the output folder")
         btn_exp_folder.clicked.connect(self._on_pick_export_folder)
@@ -888,12 +1011,13 @@ class MainWindow(QMainWindow):
         _add_row(exp_form, "Base name", self.w_exp_base)
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(4)
+        btn_row.setSpacing(6)
         self.btn_export = QPushButton("Export selected")
         self.btn_export.setObjectName("primary")
         self.btn_export.setToolTip("Run the current video (if needed) and write the selected files with these options.")
         self.btn_export.clicked.connect(self.export_current_bvh)
         self.btn_exp_open = QPushButton("Open output folder")
+        self.btn_exp_open.setObjectName("tool")
         self.btn_exp_open.clicked.connect(self.open_output_folder)
         btn_row.addWidget(self.btn_export, 1)
         btn_row.addWidget(self.btn_exp_open, 1)
@@ -902,49 +1026,51 @@ class MainWindow(QMainWindow):
         self.export_summary = QLabel("")
         self.export_summary.setWordWrap(True)
         self.export_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.export_summary.setStyleSheet("color:#c8d6e4; font-size: 11px;")
+        self.export_summary.setObjectName("subtleText")
         el.addWidget(self.export_summary)
         self.export_files_label = QLabel("No export yet.")
         self.export_files_label.setWordWrap(True)
         self.export_files_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.export_files_label.setStyleSheet("font-size: 11px;")
+        self.export_files_label.setObjectName("subtleText")
         exp_scroll = QScrollArea()
         exp_scroll.setWidgetResizable(True)
         exp_scroll.setFrameShape(QFrame.Shape.NoFrame)
         exp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.export_files_view = exp_scroll
         exp_scroll.setWidget(self.export_files_label)
-        exp_scroll.setMinimumHeight(84)
-        exp_scroll.setMaximumHeight(150)
+        exp_scroll.setMinimumHeight(68)
+        exp_scroll.setMaximumHeight(140)
         exp_scroll.setToolTip("Files written by the last export and the read-back check (BVH via the independent FK, "
                               ".glb read back with verify_glb against the BVH)")
-        self.export_files_view = exp_scroll
-        exp_scroll.setWidget(self.export_files_label)
-        exp_scroll.setMinimumHeight(84)
-        exp_scroll.setMaximumHeight(150)
-        el.addWidget(QLabel("Files written and read-back check"))
+        el.addWidget(theme.overline("Files written and read-back check"))
         el.addWidget(exp_scroll, 0)
+        el.addWidget(theme.overline("Compare backends"))
         cmp_row = QHBoxLayout()
         cmp_row.setContentsMargins(0, 0, 0, 0)
-        cmp_row.setSpacing(4)
+        cmp_row.setSpacing(6)
         b = QPushButton("Compare backends")
+        b.setObjectName("tool")
         b.setToolTip("MediaPipe vs RTMPose + lifter on the current video (fit error is fidelity, NOT accuracy)")
         b.clicked.connect(self.run_compare)
         cmp_row.addWidget(b, 1)
         b = QPushButton("Compare view")
+        b.setObjectName("tool")
         b.setToolTip("Side-by-side synced compare players")
         b.clicked.connect(self.show_compare_view)
         cmp_row.addWidget(b, 1)
         b = QPushButton("Save diagnostics")
+        b.setObjectName("tool")
         b.setToolTip("Zip of metrics, BVH and settings for one clip")
         b.clicked.connect(self.save_diagnostics)
         cmp_row.addWidget(b, 1)
         el.addLayout(cmp_row)
         lab_cmp = QLabel("Compare metrics: fit error is fidelity to the detector, NOT accuracy")
+        lab_cmp.setObjectName("subtleText")
         lab_cmp.setWordWrap(True)
         lab_cmp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         el.addWidget(lab_cmp)
         self.compare_table = QTableWidget(0, 3)
+        self.compare_table.setMinimumHeight(56)
         self.compare_table.setHorizontalHeaderLabels(["metric", "mediapipe", "rtmpose"])
         self.compare_table.horizontalHeader().setStretchLastSection(True)
         el.addWidget(self.compare_table, 1)
@@ -985,14 +1111,22 @@ class MainWindow(QMainWindow):
         # Batch tab
         bw = QWidget()
         bl = QVBoxLayout(bw)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(8)
+        bl.addWidget(theme.section_title(
+            "Batch queue", "Run several clips with the current settings"))
         row = QHBoxLayout()
+        row.setSpacing(6)
         b = QPushButton("Add videos...")
+        b.setObjectName("tool")
         b.clicked.connect(self._on_add_batch)
         row.addWidget(b)
         b = QPushButton("Add samples/real/")
+        b.setObjectName("tool")
         b.clicked.connect(self._on_add_real)
         row.addWidget(b)
         b = QPushButton("Remove selected")
+        b.setObjectName("tool")
         b.clicked.connect(self._on_remove_batch)
         row.addWidget(b)
         bl.addLayout(row)
@@ -1000,10 +1134,13 @@ class MainWindow(QMainWindow):
         self.batch_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         bl.addWidget(self.batch_list, 1)
         row = QHBoxLayout()
+        row.setSpacing(6)
         self.btn_batch_run = QPushButton("Run queue")
+        self.btn_batch_run.setObjectName("primary")
         self.btn_batch_run.clicked.connect(self.run_queue)
         row.addWidget(self.btn_batch_run)
         b = QPushButton("Clear finished")
+        b.setObjectName("tool")
         b.clicked.connect(self._on_clear_finished)
         row.addWidget(b)
         bl.addLayout(row)
@@ -1017,7 +1154,7 @@ class MainWindow(QMainWindow):
         brow.addWidget(self.w_batch_glb, 1)
         self.batch_export_label = QLabel("")
         self.batch_export_label.setWordWrap(True)
-        self.batch_export_label.setStyleSheet("color:#c8d6e4; font-size: 11px;")
+        self.batch_export_label.setObjectName("subtleText")
         self.batch_export_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         brow.addWidget(self.batch_export_label, 1)
         bl.addLayout(brow)
@@ -1026,35 +1163,36 @@ class MainWindow(QMainWindow):
         # Log tab
         lw = QWidget()
         ll = QVBoxLayout(lw)
+        ll.setContentsMargins(12, 10, 12, 10)
+        ll.setSpacing(8)
+        ll.addWidget(theme.section_title("Worker log", "Messages from the GUI and the worker process"))
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
+        self.log_view.setStyleSheet(
+            f"font-family: {theme.MONO_FAMILY}, monospace; font-size: 11px;")
         ll.addWidget(self.log_view)
         self.tabs.addTab(lw, "Log")
 
         # status bar + progress
         self.status = self.statusBar()
+        self.status.setSizeGripEnabled(False)
         self.stage_label = QLabel("")
+        self.stage_label.setObjectName("subtleText")
         self.eta_label = QLabel("")
+        self.eta_label.setObjectName("subtleText")
         self.status.addPermanentWidget(self.stage_label)
         self.status.addPermanentWidget(self.eta_label)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setFixedHeight(14)
-        root.addWidget(self.progress)
+        self.progress.setFixedHeight(10)
+        self.progress.setTextVisible(False)
+        body_l.addWidget(self.progress)
 
         self.timeline.seekRequested.connect(self.seek)
 
-        # menu: About (licenses)
-        mb = self.menuBar()
-        helpm = mb.addMenu("Help")
-        act_about = QAction("About / licenses", self)
-        act_about.triggered.connect(self.show_about)
-        helpm.addAction(act_about)
-        act_real = QAction("Real clips folder...", self)
-        act_real.triggered.connect(self._show_real_folder)
-        helpm.addAction(act_real)
+        # the app-bar Help button carries the menu; hide the native menu bar
+        self.menuBar().setVisible(False)
 
     # ------------------------------------------------------- settings glue
     def _apply_settings_to_widgets(self) -> None:
@@ -1169,7 +1307,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "track_status"):
             self.track_status.setText(txt + ("   [model missing]" if not (st["hands"]["found"] and st["face"]["found"]) else ""))
             missing = [k for k in ("hands", "face") if not st[k]["found"]]
-            self.track_status.setStyleSheet("color:#e07a5f;" if missing else "color:#9aa4b2;")
+            self.track_status.setStyleSheet(
+                f"color:{theme.WARNING};" if missing else f"color:{theme.TEXT_MUTED};")
         return st
 
     def _tracking_missing_models(self) -> list[tuple[str, str]]:

@@ -15,6 +15,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from . import theme
+
 # MediaPipe face-mesh index chains (simplified outline)
 FACE_CHAINS = {
     # face-oval contour (image-left 127 ... chin 152 ... image-right 356)
@@ -71,7 +73,7 @@ class FacePanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(150)
+        self.setMinimumHeight(110)
         self._names: list[str] = []
         self._bs: np.ndarray | None = None
         self._states: np.ndarray | None = None
@@ -100,12 +102,12 @@ class FacePanel(QWidget):
 
     def _paint(self, p: QPainter) -> None:
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor("#1b1f24"))
+        p.fillRect(0, 0, w, h, QColor(theme.BG_DEEP))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(QColor("#9aa4b2"))
+        p.setPen(QColor(theme.TEXT_MUTED))
         p.drawText(8, 16, "Face blendshapes (current frame)" if self._bs is not None else "Face")
         if self._bs is None or not len(self._names):
-            p.setPen(QColor("#6f7b8a"))
+            p.setPen(QColor(theme.TEXT_FAINT))
             p.drawText(8, 36, self._title)
             return
         t = min(max(self._frame, 0), len(self._bs) - 1)
@@ -116,7 +118,7 @@ class FacePanel(QWidget):
             names = ("relaxed", "tracked", "held", "turned_away", "faded")
             s = int(self._states[t])
             state_txt = names[s] if 0 <= s < len(names) else str(s)
-        p.setPen(QColor("#c8d2de"))
+        p.setPen(QColor(theme.TEXT))
         p.drawText(8, 32, f"frame {t}" + (f"  state: {state_txt}" if state_txt else ""))
         y = 44
         label_w = 92
@@ -127,12 +129,12 @@ class FacePanel(QWidget):
             if name not in idx:
                 continue
             v = float(np.clip(row[idx[name]], 0.0, 1.0))
-            p.setPen(QColor("#9aa4b2"))
+            p.setPen(QColor(theme.TEXT_MUTED))
             p.drawText(8, y + row_h - 4, label)
-            p.fillRect(bar_x, y + 2, bar_w, max(row_h - 5, 3), QColor("#2a313a"))
-            col = QColor("#f0a040") if v > 0.05 else QColor("#3d6b8a")
+            p.fillRect(bar_x, y + 2, bar_w, max(row_h - 5, 3), QColor(theme.SURFACE_RAISED))
+            col = QColor(theme.WARNING) if v > 0.05 else QColor(theme.BORDER_STRONG)
             p.fillRect(bar_x, y + 2, int(v * bar_w), max(row_h - 5, 3), col)
-            p.setPen(QColor("#c8d2de"))
+            p.setPen(QColor(theme.TEXT))
             p.drawText(bar_x + bar_w + 4, y + row_h - 4, f"{v:.2f}")
             y += row_h
             if y > h - 8:
@@ -197,8 +199,8 @@ class HandStateStrip(QWidget):
         p = QPainter(self)
         try:
             w, h = self.width(), self.height()
-            p.fillRect(0, 0, w, h, QColor("#1b1f24"))
-            p.setPen(QColor("#9aa4b2"))
+            p.fillRect(0, 0, w, h, QColor(theme.BG_DEEP))
+            p.setPen(QColor(theme.TEXT_MUTED))
             p.drawText(6, 12, "Hand states: tracked solid, blend-in violet, predicted orange, faded red, relaxed grey")
             left = 6
             top = 18
@@ -207,11 +209,11 @@ class HandStateStrip(QWidget):
             n = max(self._n, 1)
             for k, side in enumerate(("l", "r")):
                 y = top + k * row_h
-                p.setPen(QColor("#9aa4b2"))
+                p.setPen(QColor(theme.TEXT_MUTED))
                 p.drawText(left, y + row_h - 2, side.upper())
                 x0 = left + 14
                 bw = max(bar_w - 14, 10)
-                p.fillRect(x0, y + 1, bw, max(row_h - 4, 3), QColor("#2a313a"))
+                p.fillRect(x0, y + 1, bw, max(row_h - 4, 3), QColor(theme.SURFACE_RAISED))
                 st = self._state.get(side)
                 if st is not None and len(st):
                     sx = bw / float(n)

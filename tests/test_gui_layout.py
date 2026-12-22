@@ -196,6 +196,8 @@ def test_compare_view_two_panes_synced(tmp_path, monkeypatch, qtbot):
         assert pane.skel[i].width() >= 150 and pane.skel[i].height() >= 100
     # synced: both skeletons show the same frame as the timeline
     w.seek(5)
+    # the compare frame is decoded on the background stream thread
+    qtbot.waitUntil(lambda: pane.skel[1]._highlight is True, timeout=2000)
     _pump(QApplication.instance(), 10)
     assert pane.skel[0]._frame == 5 and pane.skel[1]._frame == 5
     assert w.timeline._frame == 5

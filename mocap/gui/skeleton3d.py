@@ -17,6 +17,8 @@ from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from . import theme
+
 BONES = [
     ("pelvis", "spine"), ("spine", "thorax"), ("thorax", "neck"), ("neck", "head"),
     ("head", "head_top"),
@@ -187,7 +189,7 @@ class SkeletonView(QWidget):
 
         w, h = max(int(w), 1), max(int(h), 1)
         img = QImage(w, h, QImage.Format.Format_RGB888)
-        img.fill(QColor("#1e2228"))
+        img.fill(QColor(theme.BG_DEEP))
         old_w, old_h = self._render_w, self._render_h
         # the projection uses self.width()/self.height(); paint into the image
         # with the requested size by faking the geometry via _render_size
@@ -205,7 +207,7 @@ class SkeletonView(QWidget):
 
     def _paint(self, p: QPainter) -> None:
         w, h = (self._render_w, self._render_h) if self._render_w else (self.width(), self.height())
-        p.fillRect(0, 0, w, h, QColor("#1e2228"))
+        p.fillRect(0, 0, w, h, QColor(theme.BG_DEEP))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         # floor grid at the floor level (y = center y), 3 m x 3 m, 0.5 m cells;
         # in compact mode (compare tiles) it is skipped so the figure fills
@@ -215,7 +217,7 @@ class SkeletonView(QWidget):
         n = 6
         if getattr(self, "_compact", False):
             n = -1
-        grid_col = QColor("#39424e")
+        grid_col = QColor(theme.BORDER)
         pen = QPen(grid_col, 1)
         p.setPen(pen)
         for i in range(-n, n + 1):
@@ -229,7 +231,7 @@ class SkeletonView(QWidget):
             tri = np.array([[0, 0, 0], [0.35, 0, 0], [0, 0.35, 0], [0, 0, 0.35]], dtype=float)
             tri[:, 1] += floor_y
             sp, _ = self._project(tri)
-            for k, col in ((1, "#e05a5a"), (2, "#6fcf6f"), (3, "#5aa2e0")):
+            for k, col in ((1, theme.DANGER), (2, theme.SUCCESS), (3, theme.ACCENT)):
                 p.setPen(QPen(QColor(col), 2))
                 p.drawLine(QPointF(*sp[0]), QPointF(*sp[k]))
         # root trail (only drawn when the root actually travels)
@@ -237,15 +239,15 @@ class SkeletonView(QWidget):
             trail = self._root_trail
             if float(np.ptp(trail[:, 0])) + float(np.ptp(trail[:, 2])) > 0.01:
                 sp, _ = self._project(trail)
-                p.setPen(QPen(QColor("#8a7bd8"), 2))
+                p.setPen(QPen(QColor(theme.ACCENT), 2))
                 poly = QPolygonF([QPointF(float(x), float(y)) for x, y in sp])
                 p.drawPolyline(poly)
-                p.setBrush(QColor("#c8bcff"))
+                p.setBrush(QColor(theme.ACCENT_HOVER))
                 p.setPen(Qt.PenStyle.NoPen)
                 r = 4
                 p.drawEllipse(QPointF(float(sp[-1, 0]), float(sp[-1, 1])), r, r)
         if self._pos is None or not len(self._names) or self._frame >= len(self._pos):
-            p.setPen(QColor("#9aa4b2"))
+            p.setPen(QColor(theme.TEXT_MUTED))
             p.drawText(12, 22, "no skeleton yet - run a clip")
             return
         q = self._pos[self._frame]
@@ -257,7 +259,7 @@ class SkeletonView(QWidget):
                 segs.append((0.5 * (depth[ia] + depth[ib]), ia, ib))
         segs.sort()  # far first (z smaller = farther after rotation? draw far first)
         for _, ia, ib in segs:
-            p.setPen(QPen(QColor("#4f9cf0"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setPen(QPen(QColor(theme.ACCENT_HOVER), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(*screen[ia]), QPointF(*screen[ib]))
         # finger chains: thin lines, left cyan / right orange, small joints
         for ia, ib, side in self._extra_bones:
@@ -265,7 +267,7 @@ class SkeletonView(QWidget):
             p.setPen(QPen(QColor(col), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(*screen[ia]), QPointF(*screen[ib]))
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#e05a5a"))
+        p.setBrush(QColor(theme.DANGER))
         base_idx = {self._idx[n] for n in BASE_NAMES if n in self._idx}
         for j in range(len(screen)):
             if j in base_idx:
@@ -281,14 +283,14 @@ class SkeletonView(QWidget):
             # compare tiles, drawn by the same painter (no image round-trip)
             title = getattr(self, "_title", "")
             if title:
-                p.setPen(QColor("#f0a020") if getattr(self, "_highlight", False) else QColor("#e8edf3"))
+                p.setPen(QColor(theme.WARNING) if getattr(self, "_highlight", False) else QColor(theme.TEXT))
                 p.drawText(10, 22, title)
         else:
-            p.setPen(QColor("#9aa4b2"))
+            p.setPen(QColor(theme.TEXT_MUTED))
             p.drawText(12, 22, f"frame {self._frame}  yaw {self._yaw:.0f}  pitch {self._pitch:.0f}  "
                                f"zoom {self._zoom:.1f}")
         if getattr(self, "_highlight", False):
-            pen = QPen(QColor("#f0a020"), 4)
+            pen = QPen(QColor(theme.WARNING), 4)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(2, 2, max(w - 4, 1), max(h - 4, 1))

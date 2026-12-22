@@ -63,7 +63,8 @@ project root.
 
 `mocap-gui` (PySide6, software rendered, no OpenGL/GPU): drag a video or
 **Open video**, settings in a left column mapped to `config.yaml`, **Run**
-with stage progress + ETA + Cancel in a worker process, centre preview
+with stage progress + ETA + Cancel in a worker process (new dark theme in
+`mocap/gui/theme.py`, card layout with app bar), centre preview
 (video with 2D keypoints | BVH skeleton with fingers, orbit/zoom, floor grid,
 root trail), timeline with problem-frame and foot-contact ticks, right-hand
 tabs: **Quality** (detection, gaps, bone outliers, rotation step, fit error,
