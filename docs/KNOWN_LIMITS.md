@@ -8,7 +8,11 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
 
 - Monocular depth is ambiguous for forward/back motion. The **root motion is
   approximate** (2D hip position + body-scale pinhole model, Y = 0, assumed
-  static camera and 1.6 m body height); it is not measured translation. The
+  static camera and 1.6 m body height); it is not measured translation.
+  The horizontal FOV and body height it uses are assumptions (Settings:
+  enter your camera's real FOV for metric scale) - recovering the focal
+  length from MediaPipe's 2D + world landmarks was measured and rejected
+  (76-98 px median reprojection residual; see DECISIONS "Accuracy pass"). The
   camera-motion diagnostic measures 2D image-space background flow (pan px,
   zoom factor, roll deg); it is not 3D camera tracking, its moving-camera
   thresholds are provisional (calibrated on one real static clip plus a

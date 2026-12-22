@@ -2,6 +2,75 @@
 
 One entry per design decision or measurement, newest first.
 
+## Accuracy pass: MediaPipe `heavy` default, stronger hand smoothing; camera-calibration and hip-width depth rejected on measurement
+
+Owner asked for a better tracking model, less hand flicker/desync, better
+depth/distance from the camera, and CGI-grade (Blender/Unreal) output,
+"1000x more accurate" within the existing performance rules.  No ground
+truth exists in this project, so nothing below is an accuracy claim
+against truth - these are detection/jitter/flicker/fit-fidelity proxies
+on the 2 real clips (PROVISIONAL, fewer than 3) plus the synthetic clip.
+"1000x" is not achievable or claimed: monocular depth remains ambiguous
+(see the rejected experiments).
+
+**Better body model: MediaPipe Pose Landmarker `heavy` is now the
+default** (`pose2d.mediapipe.model`, 29.2 MiB measured, same Apache-2.0 /
+Google-weights terms as `full`; `MODELS.md` updated; first-run dialog and
+`scripts/download_models.py` pick it up from config).  A/B, both real
+clips, hands+face on, 30 fps resample: 2D jitter (mean 2nd-difference,
+% of body height) street 0.356% (`heavy`) vs 0.416% (`full`), urban 0.212%
+vs 0.217%.  Hand detection (better wrists -> better crops): street R
+72.0% vs 54.3%, street L 84.2% vs 82.5%, urban L 97.3% vs 96.1%, R 98.8%
+vs 99.1%.  Fit fidelity (NOT accuracy) similar: street 4.65 vs 4.54 cm,
+urban 4.05 vs 4.60 cm mean.  Cost: pose stage 10.6 s vs 5.0 s on street
+(457 frames, still ~43 fps pose-only), peak RAM 562 vs 497 MB - well
+inside the budget (total run still ~1.3-1.5x clip duration).  `full`
+stays documented in config as the faster alternative.  RTMPose+lifter
+re-measured on the same clips for the table: fit fidelity comparable
+(street 4.49, urban 5.34 cm mean - fit fidelity only, against its own
+lifter output, NOT accuracy) but no native metric 3D (depth comes from
+the research-only Human3.6M lifter) and previously measured ~10x 2D
+jitter; not the default.
+
+**Hand flicker.**  Best-lag analysis shows no systematic frame offset
+between hand 2D wrists and body wrists (best lag 0 on both clips; the
+"out of sync" impression is detection-boundary stepping plus blurred-hand
+detector noise, street R tip step mean 3.1 cm/frame raw).  A/B of the
+finger smoothing (`tracking.hands.smooth`) on the exported BVH (mean
+finger bone-direction step, street, `heavy` model): window 7 / cap 20 deg
+= L 9.06, R 11.04 deg (p95 R 31.7); window 11 / cap 12 = L 7.60, R 8.62
+(p95 23.1); window 15 / cap 12 = L 6.82, R 7.23 (p95 19.5).  Urban same
+direction with hand fit error essentially unchanged at window 11 (L
+4.52 -> 4.54 cm, R 5.86 -> 5.92 cm).  **Chosen default: window 11, cap
+12 deg** (flicker -14..27%, fit cost <=1%); window 15 was not chosen
+because a 15-frame (0.5 s) window risks lagging fast real gestures,
+which these clips cannot measure.
+
+**Depth / camera distance: two ideas measured and rejected.**  (1)
+Recovering focal length + hip depth Z0(t) from MediaPipe raw 2D + world
+landmarks (alternating least squares on u = cx + f*X/(Z0+z)): median
+reprojection residual 76 px (street), 98 px (urban), 80 px (synthetic) -
+MediaPipe world landmarks are a learned metric reconstruction, not
+pinhole-consistent, so focal length cannot be recovered from them here.
+(2) Hip-width 2D scale instead of vertical-extent scale for root depth:
+worse on the synthetic clip whose true depth is constant (smoothed Z
+std 0.019 m vs 0.010 m, range 0.092 vs 0.052 m).  The existing
+extent-based pinhole root motion stays, with its assumptions exposed
+(`root_motion.fov_deg`, `root_motion.body_height_m`, GUI Settings):
+enter your camera's real horizontal FOV for metric scale.  Monocular
+forward/back depth remains the fundamental limit (KNOWN_LIMITS).
+
+**Blender/Unreal usability.**  Exports are unchanged by this pass (BVH
+standard FK, glTF, retarget maps incl. Unreal/Unity/Mixamo/Rigify).
+Blender 5.3.1 import was verified in Step 9 Part E; Unreal is still not
+installed on this machine, so the Unreal retarget path remains
+UNVERIFIED here - use axis Z-up + cm scale (`output.axis_convention`,
+`output.scale`) for Unreal-style pipelines and check the first import.
+
+Full suite after these changes: **239 passed, 1 skipped** (199 s vs
+122 s before - the pose stage in the model-backed tests now runs
+`heavy`; per-clip budgets still met, see numbers above).
+
 ## GUI 3D preview: Z-up BVHs are rotated back to Y-up for display
 
 **Bug.** With the export axis set to Z-up (the owner's persisted GUI

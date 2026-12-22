@@ -43,13 +43,19 @@ pose2d:
     videopose3d_ckpt: scripts/dev/models/vp3d_h36m_cpn.bin
     research_only: true        # Human3.6M weights: warning shown in the GUI About box
   mediapipe:
-    # full: ~10 ms/frame at 540x694 vs lite ~8 ms; 2D differs by ~12 px mean,
-    # so accuracy wins over the ~25% speed cost. Swap to lite if CPU-bound.
-    model: models/pose_landmarker_full.task
-    model_url: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
+    # Default model: `heavy` (measured A/B vs `full` on both real clips,
+    # 2026-12-22, see docs/DECISIONS.md "better body model"): 2D jitter
+    # 0.356% vs 0.416% of body height on dance_street, equal on dance_urban;
+    # right-hand detection 72.0% vs 54.3% on dance_street (better wrists make
+    # better hand crops); fit fidelity similar (4.65 vs 4.54 cm street).
+    # Pose stage ~2.1x slower than `full` but still ~43 fps and total run
+    # time dominated by hands; peak RAM +~65 MB. PROVISIONAL default (2 real
+    # clips, see save).
+    model: models/pose_landmarker_heavy.task
+    model_url: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task
     # Alternatives (download by setting model + model_url and re-running the script):
+    #   full:  https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
     #   lite:  https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
-    #   heavy: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task
     min_detection_confidence: 0.5
     min_presence_confidence: 0.5
     min_tracking_confidence: 0.5
@@ -161,9 +167,9 @@ tracking:
       thumb_ip_flex: [-15, 80]
     # finger rotations are filtered in quaternion space (never Euler)
     smooth:
-      window: 7
+      window: 11
       polyorder: 2
-      max_step_deg: 20          # hard cap on the per-frame step of a finger joint (was 30; 20 deg/frame at 30 fps)
+      max_step_deg: 12          # hard cap on the per-frame step of a finger joint (was 20, before that 30). A/B on the 2 real clips (heavy model): window 11 + cap 12 cut exported-BVH finger flicker 15-27% (street R mean bone-direction step 11.04 -> 8.62 deg, p95 31.7 -> 23.1) with hand fit error unchanged within ~1% (urban L 4.52 -> 4.54 cm, R 5.86 -> 5.92 cm). Window 15 cut flicker more but risks lagging fast gestures; measured in docs/DECISIONS.md.
     # wrist / palm orientation model (mocap/skeleton/wrist_fit.py): the
     # measured hand frame is decomposed relative to the body-pose forearm
     # as Rz(dev) Rx(flex) Ry(twist); the palm-normal sign is chosen by temporal

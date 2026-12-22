@@ -27,7 +27,7 @@ def test_model_entries_match_config():
     # --only filters to one group
     assert {e["group"] for e in model_entries(cfg, only="hands")} == {"hands"}
     # paths resolve under the project root and end with the config file names
-    assert by[("mediapipe", "mediapipe")]["path"].name == "pose_landmarker_full.task"
+    assert by[("mediapipe", "mediapipe")]["path"].name == "pose_landmarker_heavy.task"
 
 
 def test_first_run_models_offers_mediapipe_set_only():
@@ -131,7 +131,7 @@ def test_gui_first_run_dialog_lists_missing_models(tmp_path, monkeypatch):
         w._first_run_models()
         assert "Download models" in seen.get("title", "")
         assert str(tmp_path / "models") in seen.get("info", "")
-        assert "pose_landmarker_full.task" in seen.get("info", "")
+        assert "pose_landmarker_heavy.task" in seen.get("info", "")
         assert "hand_landmarker.task" in seen.get("info", "")
         assert w._model_dl_thread is None  # "Later" never starts a download
         # the completion slot is safe with a failed result and logs it
