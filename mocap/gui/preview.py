@@ -221,8 +221,57 @@ def draw_keypoints(image_bgr: np.ndarray, kp2d: np.ndarray | None,
     return draw_face_frame(draw_hands_frame(img, hands, frame_index), face, frame_index)
 
 
+# Z-up BVH -> Y-up display: the writer rotates the whole Y-up motion by
+# R_up = (x, y, z) -> (x, -z, y), so the inverse brings a Z-up file back to
+# the Y-up world axes SkeletonView draws: (x, y, z) -> (x, z, -y).
+_ZUP_TO_YUP = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+
+
+def _bvh_is_z_up(frames: np.ndarray, names: list[str], cfg: dict) -> bool:
+    """True if the BVH FK positions are Z-up (up = +Z) instead of Y-up.
+
+    A BVH file carries no axis marker, so this is decided from the figure
+    itself: the median head->ankle vector of an upright figure points
+    along the up axis (head above, feet below).  The head-to-ankle span is
+    used rather than pelvis->head alone because single-view 3D puts the
+    head well in front of the pelvis in depth, which would otherwise
+    swamp the pelvis->head depth component (measured on the synthetic
+    walk: head-pelvis depth offset ~0.4 m vs ~0.6 m height).  When the
+    vector is ambiguous (e.g. a clip spent lying down), the configured
+    export axis (`output.axis_convention`, which the GUI run that
+    produced the file also used) breaks the tie."""
+    cfg_z_up = str((cfg.get("output") or {}).get("axis_convention", "")).upper() == "Z-UP"
+    idx = {n: i for i, n in enumerate(names)}
+    top = next((n for n in ("head", "head_top", "thorax") if n in idx), None)
+    if top is None:
+        return cfg_z_up
+    ankles = [idx[n] for n in ("l_ankle", "r_ankle") if n in idx]
+    if ankles:
+        low = frames[:, ankles].mean(axis=1)
+    elif "pelvis" in idx:
+        low = frames[:, idx["pelvis"]]
+    else:
+        return cfg_z_up
+    d = frames[:, idx[top]] - low
+    d = d[np.isfinite(d).all(axis=1)]
+    if not len(d):
+        return cfg_z_up
+    up = np.median(d, axis=0)
+    ay, az = abs(float(up[1])), abs(float(up[2]))
+    if up[2] > 0 and az > 1.25 * ay:
+        return True
+    if up[1] > 0 and ay > 1.25 * az:
+        return False
+    return cfg_z_up
+
+
 class PreviewData:
-    """Loaded once per run: BVH FK positions, frame reader, keypoints."""
+    """Loaded once per run: BVH FK positions, frame reader, keypoints.
+
+    `frames`/`root`/`head_rot` are in the project's Y-up world axes (what
+    SkeletonView draws): a Z-up BVH (export.axis_convention) is rotated
+    back on load, so the reset (front) view always shows the figure
+    upright and facing the viewer; the BVH file itself is untouched."""
 
     def __init__(self, video: str | Path, bvh_path: str | Path, cfg: dict,
                  keypoints2d: np.ndarray | None, confidence: np.ndarray | None,
@@ -264,6 +313,14 @@ class PreviewData:
                 self.head_rot = world_rotations_from_parsed(d)[:, self.names.index("head")]
             except Exception:  # noqa: BLE001 - head gizmo is optional
                 self.head_rot = None
+        self.file_axis_convention = "Y-up"
+        if _bvh_is_z_up(self.frames, self.names, self.cfg):
+            # display rotation only: Z-up file -> Y-up world axes
+            self.frames = self.frames @ _ZUP_TO_YUP.T
+            self.root = self.root @ _ZUP_TO_YUP.T
+            if self.head_rot is not None:
+                self.head_rot = _ZUP_TO_YUP @ self.head_rot
+            self.file_axis_convention = "Z-up"
         self.n_frames = int(d["n_frames"])
         self.fps = 1.0 / d["frame_time"] if d["frame_time"] > 0 else 30.0
         self.step_deg = rotation_steps_deg(d)

@@ -66,7 +66,9 @@ project root.
 with stage progress + ETA + Cancel in a worker process (new dark theme in
 `mocap/gui/theme.py`, card layout with app bar), centre preview
 (video with 2D keypoints | BVH skeleton with fingers, orbit/zoom, floor grid,
-root trail), timeline with problem-frame and foot-contact ticks, right-hand
+root trail; the preview shows the exported BVH upright and facing the
+viewer regardless of the export axis setting - a Z-up file is rotated back
+to Y-up for display only), timeline with problem-frame and foot-contact ticks, right-hand
 tabs: **Quality** (detection, gaps, bone outliers, rotation step, fit error,
 2D cleanup, root motion, camera, feet/ground, anti-skate, joint limits,
 hands, head/face), **Export & Compare** (export section: BVH / glTF (.glb) /

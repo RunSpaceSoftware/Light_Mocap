@@ -208,6 +208,51 @@ def test_write_export_options_rest_pose_fingers_root_units_axis(synth_run, tmp_p
 
 
 @needs_model
+def test_preview_orients_z_up_bvh_upright_facing_viewer(synth_run, tmp_path, qtbot):
+    """Regression: a Z-up BVH played back in the GUI 3D preview showed the
+    figure upside down / backwards (SkeletonView draws Y-up world axes,
+    the file's up axis is +Z).  PreviewData must rotate a Z-up file back
+    to Y-up for display - reset_view itself is unchanged (yaw/pitch 0) and
+    the BVH file on disk is untouched - even when cfg.axis_convention
+    disagrees with the file (detection is from the pelvis->head vector)."""
+    from mocap.gui.preview import PreviewData
+    from mocap.gui.skeleton3d import SkeletonView
+
+    res, skel, cfg = synth_run
+    yup, zup = tmp_path / "yup.bvh", tmp_path / "zup.bvh"
+    for out, axis in ((yup, "Y-up"), (zup, "Z-up")):
+        write_export(res, res.fit, skel.joints, skel.parents, skel.channels, out,
+                     _opts(axis_convention=axis, glb=False, retarget_map=False), fps=res.fps)
+        assert out.is_file()
+    py = PreviewData(str(SYNTH), str(yup), cfg, None, None)   # cfg here says Y-up
+    pz = PreviewData(str(SYNTH), str(zup), cfg, None, None)
+    try:
+        assert py.file_axis_convention == "Y-up"
+        assert pz.file_axis_convention == "Z-up"
+        assert pz.names == py.names
+        # same motion, display-rotated back: positions and root trail agree
+        assert np.abs(pz.frames - py.frames).max() < 1e-3
+        assert np.abs(pz.root - py.root).max() < 1e-3
+        idx = {n: i for i, n in enumerate(pz.names)}
+        # upright: head above pelvis in +Y over the clip
+        assert float(np.median(pz.frames[:, idx["head"], 1] - pz.frames[:, idx["pelvis"], 1])) > 0.3
+        # facing the viewer: the synthetic figure faces the camera, so its
+        # anatomical left wrist is on the viewer's right (+X)
+        assert float(np.median(pz.frames[:, idx["l_wrist"], 0] - pz.frames[:, idx["r_wrist"], 0])) > 0.1
+        # reset view (unchanged yaw/pitch 0): head above pelvis on screen
+        sv = SkeletonView()
+        sv.resize(640, 480)
+        sv.set_skeleton(pz.names, pz.frames, pz.root, parents=pz.parents)
+        sv.reset_view()
+        assert (sv.yaw, sv.pitch) == (0.0, 0.0)
+        sp, _ = sv._project(pz.frames[0])
+        assert sp[idx["head"], 1] < sp[idx["pelvis"], 1]
+    finally:
+        py.close()
+        pz.close()
+
+
+@needs_model
 def test_include_fingers_false_drops_the_finger_joints(tmp_path):
     cfg = load_config()
     cfg["video"]["constant_fps"] = 30

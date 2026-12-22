@@ -2,6 +2,44 @@
 
 One entry per design decision or measurement, newest first.
 
+## GUI 3D preview: Z-up BVHs are rotated back to Y-up for display
+
+**Bug.** With the export axis set to Z-up (the owner's persisted GUI
+setting), the centre 3D preview showed the figure upside down/backwards:
+head at the bottom, legs up.  Cause: `PreviewData` fed the exported BVH's
+raw FK positions straight to `SkeletonView`, which draws the project's
+Y-up world axes; a Z-up file's up axis is +Z, so the figure was rotated
+90 deg about X in the view.  Measured on the owner's run
+(`tmp/exporttoblender/dance_street.bvh`): height span along file Z 1.887 m
+vs file Y 0.892 m, median pelvis->head file vector (0.05, -0.24, 0.68).
+
+**Fix.** Display-side only, in `mocap/gui/preview.py`: `PreviewData` now
+detects a Z-up BVH and rotates positions, root trail and head rotations
+back to Y-up ((x, y, z) -> (x, z, -y), the inverse of the writer's
+`R_up`) before `SkeletonView` sees them.  `reset_view` is unchanged
+(yaw/pitch/zoom/pan back to the front view) and the BVH file and the
+export axis setting are untouched.  Detection is from the figure itself
+(median head->ankle vector points along the up axis), because a BVH file
+carries no axis marker; `output.axis_convention` only breaks ties when
+the vector is ambiguous (e.g. a clip spent lying down).  The head->ankle
+span is used instead of pelvis->head: single-view 3D puts the head
+~0.4 m in front of the pelvis in depth (synthetic walk, measured mean),
+almost as large as its ~0.6 m height above the pelvis, so a
+pelvis->head test was marginal (ratio 1.48 vs a 1.5 threshold - the first
+attempt failed on the synthetic Z-up export).
+
+**Measured after the fix** (offscreen renders, reset view): the owner's
+Z-up `dance_street.bvh` is detected as Z-up even with cfg saying Y-up;
+median head-minus-pelvis is +0.678 m in Y (was along +Z) and median
+`l_wrist` X minus `r_wrist` X is +0.287 m, i.e. anatomical left on the
+viewer's right - the figure faces the screen.  The Y-up
+`samples/synthetic_walk.bvh` is unchanged, and a Y-up file loaded with a
+Z-up cfg is still shown Y-up (detection from the data wins).  Regression
+test `test_preview_orients_z_up_bvh_upright_facing_viewer`
+(`tests/test_export_gui.py`): the same run exported Y-up and Z-up plays
+back identically (max frame difference < 1e-3) and upright/facing at
+reset view.  Full suite: **239 passed, 1 skipped**.
+
 ## GUI visual redesign (theme module, cards, app bar)
 
 **What changed.** The GUI was restyled without changing the pipeline or the
