@@ -128,11 +128,20 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   fists, motion blur, hands behind the body, hands crossing or in front of
   the face fail (MediaPipe returns the wrong hand or landmarks); such frames
   are flagged by the shape check, rejected if the score is low, or predicted
-  / faded / relaxed.  Hand detection rate on `dance_street` is still low for
-  the right hand (49.2% with the chosen per-hand VIDEO mode at threshold
-  0.25, up from 45.7%); the >= 70% target per hand there is **not met** and
-  the non-real-frame target (< 15%) is **not met** for the right hand
-  (predicted 37.9% + blend 8.3% + faded 9.2% + relaxed 3.7%).  The RTMPose
+  / faded / relaxed.  Hand detection on `dance_street` with the heavy body model + per-hand
+  VIDEO mode: R 72.9%, L 84.7% (urban R 98.8%, L 97.3%), so the >= 70%
+  detection target is met on both clips — but detection is not
+  correctness (no ground truth), and the < 15% non-real-frame target is
+  still **not met** for the street right hand: long predicted stretches
+  remain, e.g. f451–456 where the hand is too fast/blurred to detect and
+  only predicted poses following the body wrist are available (finger
+  shape lags).  A wrist-proximity gate (`tracking.hands.
+  max_wrist_offset_frac` 0.75) rejects hits on the other hand inside the
+  crop (8 rejections on dance_street, 0 on dance_urban; see DECISIONS
+  "Right-hand/arm fixes"), and landmarks with visibility 0.3–0.5 still
+  track the arm (`pose2d.mediapipe.min_visibility` 0.3) although hand
+  crops distrust the elbow below 0.5 (`tracking.hands.
+  min_elbow_confidence`).  The RTMPose
   hand backend was evaluated and rejected (always returns a pose, ~2.4x
   slower, 2x jitter, no 3D); upright crop rotation, predicted-centre crops,
   IMAGE mode and rejecting implausible detections were all A/B tested and

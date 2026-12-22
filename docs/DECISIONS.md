@@ -2,6 +2,65 @@
 
 One entry per design decision or measurement, newest first.
 
+## Right-hand/arm fixes for the reported dance_street frames (296–309, 363–391, 401–437, 451–456)
+
+Owner-reported ranges on `dance_street` (30 fps timeline) diagnosed with
+pipeline diagnostics + overlay renders (worst frames inspected, not just
+averages).  Two measured root causes:
+
+1. **Frozen elbow.** The `heavy` body model reports right-elbow visibility
+   below the old backend zeroing gate for long stretches (mean cleaned conf
+   0.16 in 296–309, 0.17 in 363–391, exactly 0 for frames at a time).
+   Cleanup therefore treated the elbow as missing and gap-filled it
+   (frozen/spline) — wrong arm segments in 2D and in 3D (3D cleanup follows
+   2D validity) — and hand crops were aimed/sized from that frozen forearm.
+2. **Wrong hand accepted.** No wrist-proximity acceptance check existed:
+   when a large, mis-aimed crop contained the other hand, it was accepted
+   as the right hand (f368 hand root 0.85x hand size from the body wrist,
+   f383 0.84x — the "completely wrong" tracking; a high-score wrong hit
+   could also seed gap propagation).
+
+Fixes (all thresholds in `mocap/config.yaml`):
+
+- `pose2d.mediapipe.min_visibility` 0.5 -> **0.3** (matches
+  `cleanup.conf_gate`; an override A/B at 0.0 was identical after cleanup
+  gating).  Landmarks at visibility 0.3–0.5 now track the arm instead of
+  being zeroed.
+- `tracking.hands.min_elbow_confidence: 0.5`: below it the hand crop is
+  aimed along shoulder->wrist and sized from body height; the elbow still
+  tracks the arm, only the crop geometry distrusts it.  Without this gate,
+  lowering `min_visibility` alone *reduced* hand detection (401–437:
+  34 -> 27; 296–309: 8 -> 5) — measured and rejected.
+- `tracking.hands.max_wrist_offset_frac: 0.75`: reject a hit whose wrist is
+  farther than 0.75 x max(crop hand size, body-height hand size) from the
+  body wrist; counted as `wrong_hand_rejected` in the hand report.
+  Threshold from the measured accepted-hit offset distribution (p95 ~0.6
+  on both clips; the wrong-hand hits above measured 0.84–0.85).
+
+Measured after the fixes (`heavy`, hands on; PROVISIONAL proxies, no
+ground truth): street R detection 72.0% -> 72.9%, L 84.2% -> 84.7%; urban
+unchanged (R 98.8%, L 97.3%, 0 wrong-hand rejections; street 8).  Reported
+ranges, right-hand detections: 296–309 **4/14 -> 8/14**; 363–391 18/29
+(including wrong-hand hits) -> 15/29 with max wrist offset 0.63x hand size
+— the rejected wrong hits become predicted frames at the correct body
+wrist instead of the other hand; 401–437 **29/37 -> 32/37**; 451–456
+unchanged at 1/6 (the hand is too fast/blurred at the clip end to detect;
+the predicted hand follows the body-wrist translation but the finger pose
+lags, and with no right boundary there is nothing to interpolate from).
+Right-elbow conf >= 0.3 coverage in the ranges -> 100% (was 0.29 / 0.28 /
+0.76); elbow median step 5.0 -> 5.5 px (jitter essentially unchanged).
+Overlay renders at f300/368/375/383/401/410/454 inspected: the hand is now
+on the correct hand through 363–391 and the elbow dot sits at the arm bend.
+
+Tests: the hand-tracker test stubs mirror the new gate attributes; the
+duplicate/garbage test geometry was moved inside production gate semantics
+(duplicate detection itself unchanged); new regressions
+`test_wrong_hand_hit_rejected_by_wrist_offset_gate` and
+`test_hand_crop_elbow_confidence_threshold`.  Full suite: **241 passed,
+1 skipped**.  Still unverified: finger correctness in these ranges (no
+ground truth; overlays + detection/offset proxies only) and 451–456,
+which remains predicted-only.
+
 ## Accuracy pass: MediaPipe `heavy` default, stronger hand smoothing; camera-calibration and hip-width depth rejected on measurement
 
 Owner asked for a better tracking model, less hand flicker/desync, better

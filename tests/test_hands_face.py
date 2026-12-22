@@ -241,6 +241,8 @@ class _StubHands(HandTracker):
         self._last_ts = [0, 0, 0]
         self._prev_pts = {"l": None, "r": None}
         self._world_axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, -1, -2)))
+        self.max_wrist_offset_frac = float(self.cfg.get("max_wrist_offset_frac", 0.75))
+        self.wrong_hand_rejected = 0
         self._hits = list(hits)
         self._crops = []
 
@@ -283,11 +285,17 @@ def test_hand_side_from_crop_not_label_and_duplicate_dropped():
     hcfg = cfg["tracking"]["hands"]
     spec_l = hand_crop_spec(kp, conf, "l", hcfg)
     spec_r = hand_crop_spec(kp, conf, "r", hcfg)
-    # both hands detected at the SAME full-res place (one physical hand)
-    same_l = _hand_shape(500, 400, 0.5 * spec_l["hand_size"])
+    # both hands detected at the SAME full-res place (one physical hand):
+    # wrists close together (crossed hands) so both hits pass the
+    # wrong-hand wrist-offset gate and reach the duplicate check
+    kp_x = kp.copy()
+    kp_x[idx["l_elbow"]], kp_x[idx["l_wrist"]] = [480, 200], [480, 400]
+    kp_x[idx["r_elbow"]], kp_x[idx["r_wrist"]] = [520, 200], [520, 400]
+    spec_x = hand_crop_spec(kp_x, conf, "l", hcfg)
+    same_l = _hand_shape(500, 400, 0.5 * spec_x["hand_size"])
     same_r = _mirror(same_l)
     tr = _StubHands(cfg, [_to_crop(same_l), _to_crop(same_r)])
-    out = tr.detect(img, kp, conf, 0.0)
+    out = tr.detect(img, kp_x, conf, 0.0)
     assert out["l"] is not None and out["r"] is None
     assert tr.duplicate_dropped == 1
     # label was "Right" for the left crop but it is still assigned to "l"
@@ -314,8 +322,8 @@ def test_hand_side_from_crop_not_label_and_duplicate_dropped():
     assert tr.calls == 2
     # implausible garbage at high score is kept but flagged; low score is rejected
     garbage = np.zeros((21, 2))
-    garbage[:, 0] = np.linspace(300, 340, 21)
-    garbage[:, 1] = 500.0
+    garbage[:, 0] = np.linspace(110, 150, 21)
+    garbage[:, 1] = 330.0
 
     def high_garbage(crop):
         loc = (garbage - np.array([crop.cx, crop.cy])) @ crop.R + crop.side / 2.0
@@ -330,6 +338,61 @@ def test_hand_side_from_crop_not_label_and_duplicate_dropped():
     tr.max_retry_extra = 0
     out = tr.detect(img, kp, conf, 0.0)
     assert out["l"] is None and tr.rejected == 1
+
+
+def test_wrong_hand_hit_rejected_by_wrist_offset_gate():
+    cfg = load_config()
+    kp, conf, idx = _body_frame(cfg)
+    img = np.zeros((1200, 1000, 3), dtype=np.uint8)
+    hcfg = cfg["tracking"]["hands"]
+    spec_l = hand_crop_spec(kp, conf, "l", hcfg)
+    # a plausible hand shape at the OTHER wrist (the classic wrong-hand hit:
+    # the other hand inside a large crop) must be rejected, not assigned
+    wrong = _hand_shape(900, 300, 0.5 * spec_l["hand_size"])
+    tr = _StubHands(cfg, [_to_crop(wrong)])
+    tr.max_retry_extra = 0
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is None and tr.wrong_hand_rejected == 1
+    # control: the same shape near the body wrist is kept
+    right = _hand_shape(120, 300, 0.5 * spec_l["hand_size"])
+    tr = _StubHands(cfg, [_to_crop(right)])
+    tr.max_retry_extra = 0
+    out = tr.detect(img, kp, conf, 0.0)
+    assert out["l"] is not None and tr.wrong_hand_rejected == 0
+
+
+def test_hand_crop_elbow_confidence_threshold():
+    cfg = load_config()
+    hcfg = cfg["tracking"]["hands"]
+    idx = {n: i for i, n in enumerate(cfg["skeleton"]["joints"])}
+    kp = np.zeros((24, 2))
+    conf = np.ones(24)
+    kp[idx["head"]] = [500, 150]
+    kp[idx["l_shoulder"]] = [620, 300]
+    kp[idx["r_shoulder"]] = [380, 300]
+    kp[idx["l_elbow"]] = [680, 500]
+    kp[idx["l_wrist"]] = [700, 700]
+    kp[idx["r_elbow"]] = [320, 500]
+    kp[idx["r_wrist"]] = [300, 700]
+    kp[idx["l_ankle"]] = [580, 1050]
+    kp[idx["r_ankle"]] = [420, 1050]
+    # elbow confident -> forearm direction and forearm-based size
+    spec = hand_crop_spec(kp, conf, "r", hcfg)
+    assert spec["source"] == "forearm"
+    d = kp[idx["r_wrist"]] - kp[idx["r_elbow"]]
+    assert np.allclose(spec["dir"], d / np.linalg.norm(d))
+    # elbow between the cleanup gate (0.3) and min_elbow_confidence (0.5):
+    # it still tracks the arm, but the crop is aimed shoulder->wrist and
+    # sized from body height instead of the uncertain forearm
+    conf2 = conf.copy()
+    conf2[idx["r_elbow"]] = 0.4
+    spec = hand_crop_spec(kp, conf2, "r", hcfg)
+    assert spec is not None and spec["source"] == "body_height"
+    sw = kp[idx["r_wrist"]] - kp[idx["r_shoulder"]]
+    sw = sw / np.linalg.norm(sw)
+    assert np.allclose(spec["dir"], sw)
+    exp_c = kp[idx["r_wrist"]] + 0.35 * spec["hand_size"] * sw
+    assert np.allclose([spec["cx"], spec["cy"]], exp_c)
 
 
 def test_hand_plausibility_checks():
@@ -402,6 +465,8 @@ class _RecordingHands(HandTracker):
         self._last_ts = [0, 0, 0]
         self._prev_pts = {"l": None, "r": None}
         self._world_axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, -1, -2)))
+        self.max_wrist_offset_frac = float(self.cfg.get("max_wrist_offset_frac", 0.75))
+        self.wrong_hand_rejected = 0
         self._crops = []
 
     def _run_crop(self, crop, side, timestamp):

@@ -60,7 +60,9 @@ pose2d:
     min_presence_confidence: 0.5
     min_tracking_confidence: 0.5
     use_world_landmarks: true   # true: MediaPipe world landmarks are the 3D source
-    min_visibility: 0.5          # below this a landmark is treated as missing
+    min_visibility: 0.3          # below this a landmark is treated as missing (matches
+                                 # cleanup.conf_gate; 0.3-0.5 landmarks still track the
+                                 # arm, hand crops distrust the elbow below 0.5)
     num_poses: 1                 # poses returned per frame (auto mode: largest is used)
     num_poses_select: 3          # poses per frame when a person is selected (--person / GUI click)
 
@@ -100,6 +102,10 @@ tracking:
     min_confidence_validated: 0.25  # a detection that fails the shape check is only kept (flagged)
                                     # above this score; below it, it is rejected and retried
     min_wrist_confidence: 0.3  # body wrist confidence needed to place a crop
+    min_elbow_confidence: 0.5  # elbow confidence needed to aim/size the crop from
+                               # the forearm (below: shoulder->wrist + body-height size)
+    max_wrist_offset_frac: 0.75  # reject a hit whose wrist is farther than this x hand
+                                 # size from the body wrist (the other hand in the crop)
     crop_scale: 2.5            # crop side = crop_scale x estimated hand length (full-res px)
     hand_size_forearm_ratio: 0.75   # hand length / forearm length (anatomy ~0.7-0.8)
     hand_size_body_ratio: 0.11      # fallback when the forearm is unreliable: hand length / body height

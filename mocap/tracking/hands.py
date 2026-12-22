@@ -47,7 +47,7 @@ import numpy as np
 
 from ..errors import MissingModelError
 from ..skeleton.hand_model import default_hand_local
-from .crops import hand_crop_spec
+from .crops import body_height_px, hand_crop_spec
 
 # per-hand state codes
 STATE_RELAXED = 0
@@ -321,6 +321,7 @@ class HandTracker:
         self.mode = str(hcfg.get("mode", "per_hand_video"))
         self.min_conf = float(hcfg.get("min_confidence", 0.25))
         self.min_validated = float(hcfg.get("min_confidence_validated", 0.25))
+        self.max_wrist_offset_frac = float(hcfg.get("max_wrist_offset_frac", 0.75))
         self.orient = [float(a) for a in (hcfg.get("orientations") or [0, 90, 180, 270])]
         self.rotate_upright = bool(hcfg.get("rotate_upright", False))
         self.use_predict = bool(hcfg.get("predict_center", False))
@@ -330,6 +331,7 @@ class HandTracker:
         self.calls = 0
         self.frames = 0
         self.duplicate_dropped = 0
+        self.wrong_hand_rejected = 0
         self.rejected = 0
         self.flagged = 0
         self.redetects = 0
@@ -453,7 +455,8 @@ class HandTracker:
         finally:
             self.time_s += time.perf_counter() - t0
 
-    def _evaluate(self, hit: dict | None, crop: CropView, hand_size: float) -> dict | None:
+    def _evaluate(self, hit: dict | None, crop: CropView, hand_size: float,
+                  wrist_xy=None, wrist_ref: float = 0.0) -> dict | None:
         """Score gate + plausibility check of one hit.
 
         A hit that misses detection gets no score.  A hit whose shape is not
@@ -463,6 +466,11 @@ class HandTracker:
         if hit is None:
             return None
         pts_full = crop.to_full(hit["pts"])
+        if wrist_xy is not None:
+            ref = max(float(hand_size), float(wrist_ref))
+            if float(np.linalg.norm(pts_full[0] - np.asarray(wrist_xy, dtype=float))) > self.max_wrist_offset_frac * ref:
+                self.wrong_hand_rejected += 1
+                return None
         world_rel = None
         if hit.get("world") is not None:
             w = _axis_convert(hit["world"], self._world_axes)
@@ -481,13 +489,14 @@ class HandTracker:
                 "fist": bool(curl["fist"]), "curl": curl}
 
     def _try_orientations(self, full_bgr, cx, cy, side_px, hs, side, timestamp,
-                          angles, predicted_center: bool) -> dict | None:
+                          angles, predicted_center: bool, wrist_xy=None,
+                          wrist_ref: float = 0.0) -> dict | None:
         for k, ang in enumerate(angles):
             if k > self.max_retry_extra:
                 break
             crop = CropView(full_bgr, cx, cy, side_px, ang)
             hit = self._run_crop(crop, side, timestamp)
-            ev = self._evaluate(hit, crop, hs)
+            ev = self._evaluate(hit, crop, hs, wrist_xy, wrist_ref)
             if ev is not None:
                 ev.update({"hand_size": float(hs), "crop_side": float(crop.side),
                            "crop_box": [float(crop.origin[0]), float(crop.origin[1]), float(crop.side)],
@@ -527,13 +536,17 @@ class HandTracker:
                     cx = 0.65 * float(palm[0]) + 0.35 * cx
                     cy = 0.65 * float(palm[1]) + 0.35 * cy
                     predicted_center = True
+            bh = body_height_px(kp_full, conf)
+            hs_body = float(hcfg.get("hand_size_body_ratio", 0.11)) * bh if bh else 0.0
+            wrist_ref = max(hs, hs_body)
+            wrist_xy = np.asarray(spec["wrist"], dtype=float)
             best = self._try_orientations(full_bgr, cx, cy, side_px, hs, side, timestamp,
-                                          angles, predicted_center)
+                                          angles, predicted_center, wrist_xy, wrist_ref)
             if best is None and predicted_center:
                 # second pass with the body-wrist centre
                 self.redetects += 1
                 best = self._try_orientations(full_bgr, spec["cx"], spec["cy"], side_px, hs,
-                                              side, timestamp, angles, False)
+                                              side, timestamp, angles, False, wrist_xy, wrist_ref)
                 if best is not None:
                     best["redetect"] = True
             if best is not None:

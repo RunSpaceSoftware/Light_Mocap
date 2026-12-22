@@ -92,8 +92,12 @@ def hand_crop_spec(kp2d: np.ndarray, conf: np.ndarray, side: str, cfg: dict) -> 
     elbow = np.asarray(kp2d[e_i], dtype=float)
     forearm = wrist - elbow
     flen = float(np.linalg.norm(forearm))
+    # crop geometry (direction + forearm-based size) trusts the elbow only
+    # above min_elbow_confidence; between the cleanup gate and that threshold
+    # the elbow still tracks the arm but is too uncertain to aim the crop
+    min_ec = float(cfg.get("min_elbow_confidence", min_wc))
     ratio = float(cfg.get("hand_size_forearm_ratio", 0.75))
-    hand_size = ratio * flen if (flen > 8.0 and float(conf[e_i]) >= min_wc) else None
+    hand_size = ratio * flen if (flen > 8.0 and float(conf[e_i]) >= min_ec) else None
     source = "forearm"
     if hand_size is None or not np.isfinite(hand_size) or hand_size < 6.0:
         bh = body_height_px(kp2d, conf)
@@ -101,10 +105,20 @@ def hand_crop_spec(kp2d: np.ndarray, conf: np.ndarray, side: str, cfg: dict) -> 
             return None
         hand_size = float(cfg.get("hand_size_body_ratio", 0.11)) * bh
         source = "body_height"
-    if flen > 1e-6:
+    if float(conf[e_i]) >= min_ec and flen > 1e-6:
         direction = forearm / flen
     else:
-        direction = np.array([0.0, 1.0])  # downwards in image coords
+        # elbow not confident (its cleaned position may be a frozen gap-fill):
+        # place the crop along shoulder->wrist instead of elbow->wrist
+        s_i = IDX[f"{side}_shoulder"]
+        sw = wrist - np.asarray(kp2d[s_i], dtype=float)
+        swl = float(np.linalg.norm(sw))
+        if float(conf[s_i]) >= min_wc and swl > 8.0:
+            direction = sw / swl
+        elif flen > 1e-6:
+            direction = forearm / flen
+        else:
+            direction = np.array([0.0, 1.0])  # downwards in image coords
     center = wrist + 0.35 * hand_size * direction
     crop_side = float(cfg.get("crop_scale", 2.5)) * hand_size
     return {"cx": float(center[0]), "cy": float(center[1]), "hand_size": float(hand_size),
