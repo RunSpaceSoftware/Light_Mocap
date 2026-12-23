@@ -60,9 +60,10 @@ pose2d:
     min_presence_confidence: 0.5
     min_tracking_confidence: 0.5
     use_world_landmarks: true   # true: MediaPipe world landmarks are the 3D source
-    min_visibility: 0.3          # below this a landmark is treated as missing (matches
-                                 # cleanup.conf_gate; 0.3-0.5 landmarks still track the
-                                 # arm, hand crops distrust the elbow below 0.5)
+    min_visibility: 0.3          # kept for compatibility; the backend now returns the
+                                 # raw visibility and cleanup.conf_gate applies the
+                                 # gate (0.3-0.5 landmarks still track the arm, hand
+                                 # crops distrust the elbow below 0.5)
     num_poses: 1                 # poses returned per frame (auto mode: largest is used)
     num_poses_select: 3          # poses per frame when a person is selected (--person / GUI click)
 
@@ -233,6 +234,13 @@ cleanup:
   gap_frames: 8           # cubic gap fill for missing runs up to this many frames
   min_cutoff: 1.0         # One Euro filter: minimum cutoff (Hz)
   beta: 0.05              # One Euro filter: speed coefficient
+  rescue_low_conf: true   # in missing runs, accept sub-gate points that are
+                          # temporally consistent (step <= the outlier threshold)
+                          # instead of freezing/hiding the joint
+  label_swap_repair: true # un-swap whole-limb l/r label errors using the first-pass
+                          # cleaned track as reference (measured on DOOOOM f91-108)
+  swap_ratio: 0.5         # swap limbs when swapped cost < ratio * as-is cost
+  swap_min_improve_px: 20.0  # ... and the improvement is at least this many px
 
 # Unified output skeleton (24 joints, hand-defined; no SMPL) and how each
 # backend maps to it. Order matters: every joint must come after its parent.

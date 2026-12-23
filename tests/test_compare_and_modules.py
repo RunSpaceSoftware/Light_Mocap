@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from mocap.cleanup import CleanupStats, cleanup_series, one_euro
+from mocap.cleanup import (CleanupStats, cleanup_series, limb_swap_groups, one_euro,
+                           repair_label_swaps)
+from mocap.config import load_config
 from mocap.compare import bone_length_variance, format_report, jitter_score, CompareRow
 from mocap.skeleton.lifting import lift_2d
 
@@ -74,6 +76,70 @@ def test_cleanup_series_long_gap_flag():
     assert stats.long_gaps >= 1
     # still filled (held nearest) so downstream gets finite data
     assert np.isfinite(out).all()
+
+
+def test_cleanup_series_rescues_consistent_low_conf():
+    # sub-gate confidence with smooth, plausible positions (DOOOOM legs:
+    # visibility decays below the gate while the track stays put): the
+    # points are accepted instead of freezing the joint; wild sub-gate
+    # points are still rejected and filled.
+    n = 60
+    kp, conf = _line(n)
+    conf[10:30, 0] = 0.2                 # 20-frame sub-gate run, positions on the line
+    conf[10:16, 1] = 0.2                 # 6-frame sub-gate run, wild positions
+    kp[10:16, 1] += np.array([300.0, -200.0])
+    out, clean_conf, stats = cleanup_series(kp, conf, 30.0, conf_gate=0.3,
+                                            gap_frames=8, min_cutoff=1.0, beta=0.05)
+    assert stats.rescued_joint_frames >= 20
+    assert (clean_conf[10:30, 0] > 0).all()
+    for t in (15, 25, 29):
+        assert abs(out[t, 0, 0] - (100.0 + 2.0 * t)) < 6.0, t
+    # wild run not rescued: cleaned confidence stays 0 and positions are filled
+    assert (clean_conf[10:16, 1] == 0).all()
+    for t in range(10, 16):
+        assert abs(out[t, 1, 0] - (100.0 + 2.0 * t)) < 15.0, t
+
+
+def test_repair_label_swaps_unswaps_limb_and_follows_motion():
+    # whole-arm l/r labels swapped for frames 15-19 while the genuine arms
+    # keep moving down: repair against the first-pass cleaned reference
+    # must un-swap them so the second cleanup follows the motion instead
+    # of freezing at the pre-swap anchor (DOOOOM f91-108).
+    joints = list(load_config()["skeleton"]["joints"])
+    idx = {name: i for i, name in enumerate(joints)}
+    n = 40
+    kp = np.tile(np.array([320.0, 300.0]), (n, len(joints), 1))
+    conf = np.ones((n, len(joints)))
+    genuine = {}
+    for side, x0 in (("l", 460.0), ("r", 240.0)):
+        kp[:, idx[f"{side}_shoulder"]] = [x0, 150.0]
+        kp[:, idx[f"{side}_elbow"]] = np.stack([np.full(n, x0), 220.0 - 0.5 * np.arange(n)], axis=1)
+        kp[:, idx[f"{side}_wrist"]] = np.stack([np.full(n, x0),
+                                                 280.0 - 1.5 * np.arange(n)], axis=1)
+        genuine[side] = kp[:, idx[f"{side}_wrist"]].copy()
+    # swap the elbow+wrist labels for frames 15-19
+    for a, b in (("l_elbow", "r_elbow"), ("l_wrist", "r_wrist")):
+        tmp = kp[15:20, idx[a]].copy()
+        kp[15:20, idx[a]] = kp[15:20, idx[b]]
+        kp[15:20, idx[b]] = tmp
+    ref, _, _ = cleanup_series(kp, conf, 30.0, conf_gate=0.3, gap_frames=8)
+    groups = limb_swap_groups(joints)
+    kp_r, _conf_r, masks, nswap = repair_label_swaps(kp, conf, ref, groups,
+                                                     conf_gate=0.3, ratio=0.5,
+                                                     min_improve_px=20.0)
+    assert nswap >= 5
+    assert masks[(idx["l_wrist"], idx["r_wrist"])][15:20].all()
+    assert masks[(idx["l_elbow"], idx["r_elbow"])][15:20].all()
+    # the correctly labelled shoulders must not be swapped
+    assert not masks[(idx["l_shoulder"], idx["r_shoulder"])].any()
+    for side in ("l", "r"):
+        j = idx[f"{side}_wrist"]
+        assert np.allclose(kp_r[15:20, j], genuine[side][15:20], atol=1e-9)
+    out, _, _ = cleanup_series(kp_r, conf, 30.0, conf_gate=0.3, gap_frames=8)
+    for side in ("l", "r"):
+        j = idx[f"{side}_wrist"]
+        # cleaned wrist follows the genuine (moving) track through the swap
+        assert np.allclose(out[15:20, j], genuine[side][15:20], atol=8.0)
 
 
 def test_lift_2d_produces_body_sized_3d():

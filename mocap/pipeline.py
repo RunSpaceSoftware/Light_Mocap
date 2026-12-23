@@ -148,6 +148,7 @@ class RunResult:
     cleanup_stats: object | None = None   # mocap.cleanup.CleanupStats
     raw_keypoints2d: np.ndarray | None = None   # detector 2D before cleanup (for compare)
     raw_confidence: np.ndarray | None = None
+    confidence_cleaned: np.ndarray | None = None  # cleanup-aware confidence (preview overlay only)
     raw_positions3d: np.ndarray | None = None   # 3D before bone-length cleanup (for compare)
     lifter_report: dict = field(default_factory=dict)  # M3: lifter kind/provider/windows/time
     raw_halpe2d: np.ndarray | None = None       # native Halpe-26 2D before cleanup (lifter input)
@@ -391,20 +392,46 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     # One Euro.  Applied to the 2D keypoints for every backend; the 3D
     # positions of MediaPipe-like backends are cleaned with the same
     # validity mask (positions of the 2D-only lift come from cleaned 2D).
-    from .cleanup import cleanup_positions, cleanup_series
+    from .cleanup import cleanup_positions, cleanup_series, limb_swap_groups, repair_label_swaps
 
     cl = cfg.get("cleanup", {})
     cleanup_on = cl.get("enabled", True)
     stats_2d = None
+    conf_clean = None
     if cleanup_on:
         _stage("cleanup", 0.80)
-        kp2d, conf_clean, stats_2d = cleanup_series(
-            kp2d, conf, fps,
+        _clean_kw = dict(
             conf_gate=float(cl.get("conf_gate", 0.3)),
             gap_frames=int(cl.get("gap_frames", 8)),
             min_cutoff=float(cl.get("min_cutoff", 1.0)),
             beta=float(cl.get("beta", 0.05)),
+            rescue_low_conf=bool(cl.get("rescue_low_conf", True)),
         )
+        kp2d, conf_clean, stats_2d = cleanup_series(kp2d, conf, fps, **_clean_kw)
+        if cl.get("label_swap_repair", True):
+            # Whole-limb l/r label swaps at full confidence (DOOOOM f91-108):
+            # the first-pass cleaned track stays on the correct side, so use
+            # it as the reference to un-swap the raw track, apply the same
+            # exchanges to the backend 3D track, then clean again so the
+            # limbs follow their genuine motion instead of freezing.
+            _groups = limb_swap_groups(list(cfg["skeleton"]["joints"]))
+            _kp_r, _conf_r, _masks, _nswap = repair_label_swaps(
+                raw_kp2d, raw_conf, kp2d, _groups,
+                conf_gate=float(cl.get("conf_gate", 0.3)),
+                ratio=float(cl.get("swap_ratio", 0.5)),
+                min_improve_px=float(cl.get("swap_min_improve_px", 20.0)))
+            if _nswap > 0:
+                if had_3d:
+                    for (_lj, _rj), _m in _masks.items():
+                        if not _m.any():
+                            continue
+                        _tmp = pos3d[_m, _lj].copy()
+                        pos3d[_m, _lj] = pos3d[_m, _rj]
+                        pos3d[_m, _rj] = _tmp
+                kp2d, conf_clean, stats_2d = cleanup_series(_kp_r, _conf_r, fps, **_clean_kw)
+                stats_2d.label_swaps_repaired = int(_nswap)
+                stats_2d.warnings.append(
+                    f"cleanup: un-swapped left/right limb labels on {_nswap} frame(s)")
         for w in stats_2d.warnings:
             warnings.append(QualityWarning(str(w)))
     if need_lift:
@@ -437,7 +464,8 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                         conf_gate=float(cl.get("conf_gate", 0.3)),
                         gap_frames=int(cl.get("gap_frames", 8)),
                         min_cutoff=float(cl.get("min_cutoff", 1.0)),
-                        beta=float(cl.get("beta", 0.05)))
+                        beta=float(cl.get("beta", 0.05)),
+                        rescue_low_conf=bool(cl.get("rescue_low_conf", True)))
                     cf26 = _cf26
             try:
                 from .skeleton.lifter import TemporalLifter
@@ -486,9 +514,18 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                 min_cutoff=float(cl.get("min_cutoff", 1.0)), beta=float(cl.get("beta", 0.05)))
             stats_2d.filled_joint_frames += stats_3d.filled_joint_frames
     elif cleanup_on and stats_2d is not None:
-        # 3D backends: gap fill + One Euro with the same validity mask
+        # 3D backends: gap fill + One Euro.  Validity is the raw confidence
+        # gate plus the 2D cleanup's rescued sub-gate points (their detector
+        # 3D follows the rescued 2D track, e.g. DOOOOM legs f198-221);
+        # label swaps are already un-swapped in pos3d above.  Using the full
+        # cleaned mask here was tried and regressed the synthetic walk
+        # (cubic-fill overshoot over outlier runs, 105 deg knee step), so
+        # outlier/excursion frames keep their raw-gate validity as before.
         _stage("cleanup", 0.82)
-        valid = conf >= float(cl.get("conf_gate", 0.3))
+        _gate = float(cl.get("conf_gate", 0.3))
+        valid = conf >= _gate
+        if conf_clean is not None:
+            valid = valid | ((conf_clean > 0) & (conf < _gate))  # rescued points
         pos3d, stats_3d = cleanup_positions(
             pos3d, valid, fps, gap_frames=int(cl.get("gap_frames", 8)),
             min_cutoff=float(cl.get("min_cutoff", 1.0)), beta=float(cl.get("beta", 0.05)))
@@ -621,7 +658,8 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         n_frames=n_frames, detected_frames=n_det, fps=fps,
         width=info.out_width, height=info.out_height,
         duration=n_frames / fps, stage_times=times, peak_mb=guard.peak_mb,
-        keypoints2d=kp2d, confidence=conf, positions3d=pos3d, warnings=warnings,
+        keypoints2d=kp2d, confidence=conf,
+        positions3d=pos3d, warnings=warnings,
         detected=detected,
     )
     res.backend = "rtmpose-s" if used_fallback else backend.name
@@ -632,6 +670,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     res.cleanup_stats = stats_2d
     res.raw_keypoints2d = raw_kp2d
     res.raw_confidence = raw_conf
+    res.confidence_cleaned = conf_clean
     if need_lift:
         # for 2D-only backends the meaningful "raw" 3D target is the lifted
         # 3D before the bone-length outlier rejection / fit (for compare)

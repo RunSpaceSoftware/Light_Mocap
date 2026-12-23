@@ -161,7 +161,11 @@ class MediaPipeBackend(PoseBackend):
             dtype=np.float32,
         )
         kp2d, conf = self._build(p2d, c2d)
-        conf[conf < self._min_vis] = 0.0
+        # Keep the raw visibility: cleanup.conf_gate decides what is missing,
+        # and its long-gap rescue needs the true sub-gate values (zeroing here
+        # destroyed them; measured harm on DOOOOM knees/ankles f198-221).
+        # `min_visibility` is retained as a constructor parameter for config
+        # compatibility but no longer gates the returned confidence.
 
         kp3d = None
         worlds = list(result.pose_world_landmarks or [])

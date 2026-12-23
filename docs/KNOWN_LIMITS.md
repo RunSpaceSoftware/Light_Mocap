@@ -75,7 +75,10 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
 - RTMPose's 2D landmarks are noisier and it occasionally mirrors the whole
   pose for a stretch of frames (left/right labels swapped). The backend
   detects the flip against the previous frame's hip-line side and mirrors the
-  pose back; remaining per-limb swaps are caught by the cleanup outlier
+  pose back; remaining per-limb swaps are un-swapped per joint pair
+  against the first-pass cleaned track (`repair_label_swaps`,
+  `cleanup.label_swap_repair`, same exchanges applied to the 3D track),
+  and swaps the repair misses are caught by the cleanup outlier
   rejection, its excursion-segment pass (short jump-away-and-return runs,
   e.g. the 4-5 frame label-swap bursts measured on `DOOOOM.mp4`), and gap
   fill. Swaps longer than the 8-frame gap cap are not bridged. Hand
@@ -85,7 +88,12 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   confuse it.
 - 2D cleanup (confidence gate 0.3, temporal outlier rejection, cubic gap fill
   up to 8 frames, One Euro min_cutoff 1.0 / beta 0.05) reduces jitter but
-  cannot recover detail hidden by the detector.
+  cannot recover detail hidden by the detector. Sub-gate points that are
+  temporally consistent with the last accepted position are rescued
+  (`cleanup.rescue_low_conf`) instead of freezing the joint — measured on
+  DOOOOM legs whose visibility decays below the gate while the track stays
+  plausible; a rescued track is still an estimate, not a detection, and
+  inconsistent sub-gate points stay filled.
 - Rotation smoothing is quaternion-space Savitzky-Golay on world rotations
   with a hard 59 deg/frame local step cap; fast motion above that cap is
   slowed at the clamp frames rather than preserved exactly.

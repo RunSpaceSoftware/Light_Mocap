@@ -153,8 +153,14 @@ def _save_sidecar_overlay(res, out_bvh) -> None:
     """Save the cleaned 2D keypoints (+ tracked hand landmarks/states when
     hands are on) next to the BVH for the GUI preview overlay."""
     try:
+        # overlay confidence is the cleaned one (when cleanup ran) so joints
+        # the cleaned track actually used (e.g. rescued low-confidence legs)
+        # are drawn as tracked instead of hollow/red
+        _conf = getattr(res, "confidence_cleaned", None)
+        if _conf is None:
+            _conf = res.confidence
         data = {"kp": res.keypoints2d.astype(np.float32),
-                "conf": res.confidence.astype(np.float32)}
+                "conf": _conf.astype(np.float32)}
         tr = getattr(res, "hand_tracks", None)
         if tr:
             for side in ("l", "r"):

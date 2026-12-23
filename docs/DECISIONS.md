@@ -2,6 +2,75 @@
 
 One entry per design decision or measurement, newest first.
 
+## Arm lag, frozen legs, hand/arm offsets on DOOOOM.mp4 (label-swap repair + low-confidence rescue)
+
+Owner-reported ranges on `samples/real/DOOOOM.mp4`: arms lagging f91-108,
+legs not tracked f184-227, hand/arm off f187-219 (hands on).
+
+Diagnosis: (1) Arms: the raw detector swaps whole-arm labels for f91-93
+(both wrists land on the opposite hands) and flickers swaps f97-104 at
+full confidence. The excursion pass bridged those runs, so the cleaned
+arms froze at their f89 anchors while the real arms kept moving down
+into f105 (raw-vs-cleaned deviation up to ~220 px) — the perceived lag.
+The backend 3D track was never un-swapped (its validity was the raw
+confidence gate), so the fit also saw swapped-label 3D.
+(2) Legs: MediaPipe visibility decays steadily 0.64 -> <0.3 over
+f180-198 while the raw knee/ankle positions stay smooth and plausible
+(standing subject); the backend also zeroed sub-`min_visibility`
+confidence, destroying the values. Runs longer than `gap_frames`
+(r_knee f198-221, 24 frames) were held at the nearest valid value in
+3D and drawn hollow in the preview — "legs not tracked".
+(3) Hands f187-219: roots were already near the body wrists (median
+9/19 px L/R, detection 84.8%/81.8% in range, predicted gaps L f207-210
+and R f210-214); the arm side suffers the same raw swap bursts
+(f188, f197-198, f219-221). No hand-detector change was needed.
+
+Fixes (all thresholds in `mocap/config.yaml` `cleanup:`):
+
+- `repair_label_swaps` (`mocap/cleanup.py`, `label_swap_repair`,
+  `swap_ratio` 0.5, `swap_min_improve_px` 20): per left/right joint pair,
+  exchange the raw 2D positions when the swapped assignment fits the
+  first-pass cleaned reference much better (`cost_swap < 0.5 * cost_keep`
+  and improvement >= 20 px); the identical exchanges are applied to the
+  backend 3D track, then cleanup runs again so limbs follow their
+  genuine motion. Per-pair (not per-limb) because a swap often covers
+  elbow/wrist while the shoulder stays correct. A gradual genuine
+  crossing is followed by the first-pass reference, so it is not swapped.
+- Low-confidence rescue (`rescue_low_conf`): in missing runs, accept
+  sub-gate points that are temporally consistent with the last accepted
+  position (same step threshold as outlier rejection; forward walk,
+  backward for a leading run); rescued points get the gate value as
+  cleaned confidence. The MediaPipe backend now returns raw visibility
+  (no zeroing); `cleanup.conf_gate` still decides what is missing.
+- 3D validity = raw confidence gate OR rescued sub-gate points.
+  Two rejected variants, measured on the synthetic walk: validity =
+  full cleaned mask gave a 105.9 deg knee step (cubic-fill overshoot)
+  and `res.confidence` = cleaned confidence broke the root-motion
+  scale set (root step 0.187 m/frame); both reverted — `res.confidence`
+  stays raw, the cleaned confidence is exposed as
+  `confidence_cleaned` for the GUI overlay sidecar only.
+
+Measured after (DOOOOM, hands on; detection proxies + visual overlays
+only, no ground truth — provisional, one real clip for these ranges):
+17 label-swap frames repaired, 248 rescued joint-frames, long gaps
+25 -> 0, outlier joint-frames 418 -> 242, filled 1248 -> 666. Arms
+f91-105 now move with the gesture (cleaned l_wrist y 168 -> 136,
+r_wrist x 299 -> 370) instead of freezing at the f89 anchors. Legs
+f184-227: cleaned-confidence-present frames r_knee 20 -> 38/44,
+r_ankle 31 -> 42/44, l_ankle 40 -> 42/44, l_knee 37/44; frozen 3D
+steps (<0.05 cm) 0-1 of 43 per leg joint (was a 24-frame hold on
+r_knee). Hand detection overall L 89.1% / R 88.3% (in-range unchanged
+84.8%/81.8%), `hand_swaps_corrected` 3. No false label repairs on the
+other real clips: dance_urban 100%/100% hands, 0 swaps repaired;
+dance_street L 85.8% / R 75.3%, 0 swaps repaired. Synthetic walk
+regression gate still passes (root max step 0.038 m, rotation max
+28.3 deg, 0 pairs > 60 deg). Tests: 2 new (rescue accepts consistent
+sub-gate points and rejects wild ones; label-swap repair un-swaps the
+limb, leaves correct shoulders alone, cleaned track follows the
+motion). Full suite: **245 passed, 1 skipped**.
+Unverified: owner eyeball of preview renders for f91-108 and f187-219;
+accuracy (no ground truth); finger shapes in f187-219.
+
 ## Body/hand flicker and left/right swaps on DOOOOM.mp4 (excursion cleanup + hand assignment repair)
 
 Follow-up to the hand-size floor entry below: hand detection improved but
