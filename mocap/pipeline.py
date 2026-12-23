@@ -534,7 +534,10 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
             from .tracking.hands import propagate_hands
 
             t_prop = time.perf_counter()
-            raw_hands, prop_report = propagate_hands(video, raw_hands, n_frames, cfg, fs, fps)
+            _bwf_scale = np.array([fs[0] / max(info.out_width, 1), fs[1] / max(info.out_height, 1)])
+            body_wrist_full = {s: body_wrist[s] * _bwf_scale for s in ("l", "r")}
+            raw_hands, prop_report = propagate_hands(video, raw_hands, n_frames, cfg, fs, fps,
+                                                     body_wrist_full)
             times.hands += time.perf_counter() - t_prop
         hand_tracks = postprocess_hand(raw_hands, n_frames, cfg, fps,
                                        (info.out_width, info.out_height), fs, body_wrist)

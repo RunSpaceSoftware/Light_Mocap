@@ -76,7 +76,13 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   pose for a stretch of frames (left/right labels swapped). The backend
   detects the flip against the previous frame's hip-line side and mirrors the
   pose back; remaining per-limb swaps are caught by the cleanup outlier
-  rejection and gap fill.
+  rejection, its excursion-segment pass (short jump-away-and-return runs,
+  e.g. the 4-5 frame label-swap bursts measured on `DOOOOM.mp4`), and gap
+  fill. Swaps longer than the 8-frame gap cap are not bridged. Hand
+  left/right assignment gets a separate repair in postprocessing (records
+  swapped back when each root sits closer to the other side's body wrist,
+  wrong-wrist records dropped); hands crossing close together can still
+  confuse it.
 - 2D cleanup (confidence gate 0.3, temporal outlier rejection, cubic gap fill
   up to 8 frames, One Euro min_cutoff 1.0 / beta 0.05) reduces jitter but
   cannot recover detail hidden by the detector.

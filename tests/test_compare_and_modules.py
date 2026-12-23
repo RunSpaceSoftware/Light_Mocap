@@ -50,6 +50,22 @@ def test_cleanup_series_gap_fill_and_outliers():
     assert abs(out[40, 1, 0] - (100.0 + 2.0 * 40)) < 15.0
 
 
+def test_cleanup_series_excursion_segment_flagged_and_filled():
+    # a 4-frame excursion that jumps away and returns (left/right label-swap
+    # burst): the step test alone flags only entry/exit, the interior must
+    # be flagged too or it flickers between the two positions
+    n = 60
+    kp, conf = _line(n)
+    kp[20:24, 1, 0] += 150.0
+    out, clean_conf, stats = cleanup_series(kp, conf, 30.0, conf_gate=0.3,
+                                            gap_frames=8, min_cutoff=1.0, beta=0.05)
+    assert np.isfinite(out).all()
+    for t in range(20, 24):
+        assert abs(out[t, 1, 0] - (100.0 + 2.0 * t)) < 15.0, t
+    # the return frame and neighbours stay on the line
+    assert abs(out[24, 1, 0] - (100.0 + 2.0 * 24)) < 15.0
+
+
 def test_cleanup_series_long_gap_flag():
     n = 40
     kp, conf = _line(n)

@@ -648,7 +648,7 @@ def _buffer_gap_frames(video_path, wanted: set[int], cfg: dict, max_mb: float):
 
 
 def propagate_hands(video_path, raw: list, n_frames: int, cfg: dict, full_size,
-                    fps: float = 30.0) -> tuple[list, dict]:
+                    fps: float = 30.0, body_wrist_full=None) -> tuple[list, dict]:
     """Offline bidirectional ROI propagation of hand detections across gaps.
 
     Starts from high-confidence, plausible detections (seeds) and walks
@@ -676,6 +676,7 @@ def propagate_hands(video_path, raw: list, n_frames: int, cfg: dict, full_size,
     roi_scale = float(pc.get("roi_scale", 2.0))
     min_roi_ratio = float(pc.get("min_roi_hand_ratio", 0.8))
     max_wrist = float(pc.get("max_wrist_jump", 0.45))
+    max_wrist_offset_frac = float(hcfg.get("max_wrist_offset_frac", 0.75))
     interp_wrist = float(pc.get("interp_wrist_jump", 0.6))
     size_lo, size_hi = (float(x) for x in pc.get("size_ratio", (0.7, 1.3)))
     max_shape = float(pc.get("max_finger_angle_deg", 45.0))
@@ -822,6 +823,16 @@ def propagate_hands(video_path, raw: list, n_frames: int, cfg: dict, full_size,
         tol_ref = max_wrist * hs
         if float(np.linalg.norm(wr_new - ref[0])) > tol_ref:
             return None, "wrist"
+        # the accepted wrist must also belong to THIS side's body wrist:
+        # propagation continuity alone can walk onto the other hand when
+        # the hands are close (measured on DOOOOM.mp4 f53-59, where both
+        # tracks ended up on the same physical hand)
+        if body_wrist_full is not None:
+            bw = np.asarray(body_wrist_full[side][t], dtype=np.float64)
+            if np.isfinite(bw).all():
+                ref_bw = max(hs_new, hs)
+                if float(np.linalg.norm(wr_new - bw)) > max_wrist_offset_frac * ref_bw:
+                    return None, "wrong_wrist"
         if left is not None and right is not None and all_recs[left] is not None and all_recs[right] is not None:
             u = (t - left) / float(max(right - left, 1))
             wr_l = np.asarray(all_recs[left]["pts_full"], dtype=np.float64)[0]
@@ -976,10 +987,61 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
     ow, oh = out_size
     fw, fh = full_size
     sx, sy = ow / max(fw, 1), oh / max(fh, 1)
+    # --- cross-side assignment repair -------------------------------------
+    # Work on copies so the caller's raw records are not mutated.  When both
+    # hands are detected in a frame but each root sits closer to the OTHER
+    # side's body wrist, the side assignment is swapped (measured on
+    # DOOOOM.mp4 f53: roots exchanged, correct-cost 213 px vs swapped 38 px);
+    # swap the records back.  Then drop any remaining record whose root is
+    # implausibly far from its own body wrist (the other hand inside the
+    # crop, or a propagated walk onto the wrong hand) — downstream treats
+    # it as a miss and predicts from the body wrist instead.
+    raw2 = [dict(r) if isinstance(r, dict) else {} for r in raw]
+    _sizes = [float(r["hand_size"]) for fr in raw2 for r in fr.values()
+              if r is not None and "hand_size" in r]
+    med_hs_out = float(np.median(_sizes)) * 0.5 * (sx + sy) if _sizes else 0.0
+    hand_swaps_corrected = 0
+    _bwl = body_wrist_out.get("l") if isinstance(body_wrist_out, dict) else None
+    _bwr = body_wrist_out.get("r") if isinstance(body_wrist_out, dict) else None
+    if med_hs_out > 0 and _bwl is not None and _bwr is not None:
+        _scale = np.array([sx, sy])
+        for t in range(min(n_frames, len(raw2))):
+            fr = raw2[t]
+            rl, rr = fr.get("l"), fr.get("r")
+            if rl is None or rr is None:
+                continue
+            hl = np.asarray(rl["pts_full"], dtype=np.float64)[0] * _scale
+            hr = np.asarray(rr["pts_full"], dtype=np.float64)[0] * _scale
+            bl, br = np.asarray(_bwl[t], float), np.asarray(_bwr[t], float)
+            if not (np.isfinite(bl).all() and np.isfinite(br).all()):
+                continue
+            correct = float(np.linalg.norm(hl - bl) + np.linalg.norm(hr - br))
+            swapped = float(np.linalg.norm(hl - br) + np.linalg.norm(hr - bl))
+            if swapped + 0.25 * med_hs_out < correct:
+                fr["l"], fr["r"] = rr, rl
+                hand_swaps_corrected += 1
     report_by_side = {}
     result = {}
     for side in ("l", "r"):
-        recs = [raw[t].get(side) if t < len(raw) else None for t in range(n_frames)]
+        recs = [raw2[t].get(side) if t < len(raw2) else None for t in range(n_frames)]
+        wrong_wrist = 0
+        if med_hs_out > 0:
+            _frac = float(hcfg.get("max_wrist_offset_frac", 0.75))
+            _scale = np.array([sx, sy])
+            for _t in range(n_frames):
+                _r = recs[_t]
+                if _r is None:
+                    continue
+                _root = np.asarray(_r["pts_full"], dtype=np.float64)[0] * _scale
+                _bwall = body_wrist_out.get(side) if isinstance(body_wrist_out, dict) else None
+                _bw = np.asarray(_bwall[_t], dtype=float) if _bwall is not None else np.array([np.nan, np.nan])
+                if not (np.isfinite(_root).all() and np.isfinite(_bw).all()):
+                    continue
+                _rec_hs = float(_r.get("hand_size", 0.0)) * 0.5 * (sx + sy)
+                _ref = max(_rec_hs, med_hs_out)
+                if float(np.linalg.norm(_root - _bw)) > _frac * _ref:
+                    recs[_t] = None
+                    wrong_wrist += 1
         detected = np.array([r is not None for r in recs], dtype=bool)
         score = np.zeros(n_frames, dtype=np.float64)
         score_raw = np.full(n_frames, np.nan, dtype=np.float64)
@@ -1143,6 +1205,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
             "handedness_labels": labels,
             "handedness_label_mismatch": int(label_mismatch),
             "hand_size_px": float(hand_size_full),
+            "wrong_wrist_rejected": int(wrong_wrist),
             "fist_detected_frames": int(fist_detected.sum()),
             "fist_output_frames": int(fist_out.sum()),
         }
@@ -1160,6 +1223,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
         "l_mean_score": report_by_side["l"]["mean_score"],
         "r_mean_score": report_by_side["r"]["mean_score"],
         "state_names": list(STATE_NAMES),
+        "hand_swaps_corrected": int(hand_swaps_corrected),
     }
     return {"l": result["l"], "r": result["r"], "report": report,
             "state_names": list(STATE_NAMES)}

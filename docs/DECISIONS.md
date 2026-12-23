@@ -2,6 +2,59 @@
 
 One entry per design decision or measurement, newest first.
 
+## Body/hand flicker and left/right swaps on DOOOOM.mp4 (excursion cleanup + hand assignment repair)
+
+Follow-up to the hand-size floor entry below: hand detection improved but
+body/hand tracking on the owner clips flickered and jumped, with left/right
+swaps on some frames.  A/B (`min_visibility` 0.3 vs 0.5 on DOOOOM) showed
+the threshold alone was not the fix (0.5 dropped the low-confidence ankles
+and wrists entirely and lowered hand detection); 0.3 stays.
+
+Diagnosis: (1) body-model label-swap bursts — e.g. DOOOOM f211–224 where
+left/right shoulder/hip labels exchange for 4–5 frames at full confidence,
+and f90–97 left elbow/wrist swaps.  The step-based outlier test in cleanup
+only flags the entry/exit samples of such an excursion; the interior
+survives as "good" and flickers between the two positions.  (2) Hand
+cross-side assignment: f53–59 both hand tracks sat on the same physical
+hand (right record on the right hand, left record drifting toward it),
+because the wrong-hand gate was bypassed by forearm-source crops whose
+distances exceeded `max_wrist_offset_frac x hand_size`, body-height-source
+crops used a too-small hand-size reference, and propagation continuity
+could walk onto the other hand when the hands were close.
+
+Fixes:
+
+- `cleanup_series` (mocap/cleanup.py): excursion-segment pass flags a
+  whole short segment (<= `gap_frames` samples, large steps at both ends,
+  returns close to its pre-excursion anchor, deviates > 0.75 x threshold
+  from the anchor-to-anchor bridge) and lets the cubic fill bridge it.
+  Genuine longer movements are untouched (segment cap).
+- `postprocess_hand` (mocap/tracking/hands.py): cross-side swap repair —
+  when both hands are detected and the swapped assignment is cheaper than
+  the correct one by more than 0.25 x median hand size, swap the records
+  back (`report.hand_swaps_corrected`); then drop any record whose root is
+  implausibly far from its own body wrist (`> max_wrist_offset_frac x
+  max(record, median) hand size`, counted as `wrong_wrist_rejected`).
+  Downstream treats a dropped record as a miss and predicts/blends.
+- `propagate_hands(..., body_wrist_full=...)`: propagated wrists must also
+  match the side's body wrist; pipeline.py passes the scaled body wrists.
+
+Measured after (detection proxies / fit fidelity only, no ground truth;
+synthetic-or-real labels per clip): DOOOOM body median step 0.49 px
+(unchanged), p95 step 9.7 -> 7.0 px, p95 accel 8.1 -> 4.8 px, frames with a
+>30 px joint step 32 -> 4; left shoulder x stable across f209–226 (was
+swapping).  Hand detection R 92.6% -> 88.3%, L 91.3% -> 90.4% (the gate now
+drops a few wrong records; arm-forward segments unchanged at 90.2%/85.3%).
+3 hand swaps corrected, wrong-wrist rejections L/R 2/6, 0 geometric swap
+frames remain (was f53, f55).  dance_street: R 75.3%, L 85.8% (was
+76.1%/87.5%; reported ranges 7/16/27/1 vs 8/17/29/1 — small detection cost
+of the correct-side gate), 0 swap frames.  dance_urban: 100%/100%
+unchanged, 0 rejections.  Regressions: excursion-segment test in
+tests/test_compare_and_modules.py, swap-repair/wrong-wrist test in
+tests/test_hands_face.py.  Full suite: **242 passed, 1 skipped, 1 flaky**
+(`test_gui_shows_people_and_click_selects` timed out under full-suite load;
+passes alone in 3.9 s — environment timing, unrelated to these changes).
+
 ## Hand-size floor for arms pointing at the camera (owner clip DOOOOM.mp4)
 
 Owner added `samples/real/DOOOOM.mp4` (1920x1080, 230 frames @30 fps) and

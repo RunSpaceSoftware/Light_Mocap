@@ -139,10 +139,47 @@ def cleanup_series(keypoints: np.ndarray, confidence: np.ndarray, fps: float,
     # (A, B, A): the second step back to A is also > thr, so both B and the
     # return frame A get flagged above; if the return frame is a genuine
     # position the flag only removes one good sample, the fill restores it
-    # via the cubic spline.  One more pattern: a frame that belongs to a
-    # short mirrored segment (left/right swap) produces a large step for ALL
-    # joints on both sides of the segment; the step threshold already catches
-    # each joint, so no extra pass is needed.
+    # via the cubic spline.
+    # Excursion segments: a short run that jumps away and comes back (the
+    # body model's left/right label-swap bursts on shoulders/hips, or a
+    # lost wrist wandering and returning).  The step test above only flags
+    # the entry and exit samples; the interior samples would survive as
+    # "good" and flicker between the two positions (measured on
+    # samples/real/DOOOOM.mp4 f211-224: shoulder labels swap for 4-5 frames
+    # at full confidence).  Flag the whole segment when it starts and ends
+    # with a large step, returns close to its pre-excursion anchor, and
+    # deviates from the anchor-to-anchor bridge; the cubic fill then
+    # bridges it.  Segments are capped at gap_frames samples so genuine
+    # longer movements are untouched.
+    for j in range(J):
+        g = good[:, j]
+        idx = np.nonzero(g)[0]
+        if len(idx) < 3:
+            continue
+        steps_j = np.linalg.norm(np.diff(kp[idx, j], axis=0), axis=1)
+        med_j = float(np.median(steps_j))
+        thr_j = max(20.0, 3.0 * med_j) if max_step_px is None else float(max_step_px)
+        breaks = [k for k in range(1, len(idx)) if steps_j[k - 1] > thr_j]
+        for bi in range(len(breaks) - 1):
+            k1, k2 = breaks[bi], breaks[bi + 1]
+            seg = idx[k1:k2]
+            if len(seg) == 0 or len(seg) > gap_frames:
+                continue
+            pre_t, post_t = int(idx[k1 - 1]), int(idx[k2])
+            if post_t - pre_t > gap_frames + 2:
+                continue
+            pre, post = kp[pre_t, j], kp[post_t, j]
+            seg_pos = kp[seg, j]
+            amp = float(np.max(np.linalg.norm(seg_pos - pre, axis=1)))
+            if amp <= thr_j:
+                continue
+            if float(np.linalg.norm(post - pre)) > 0.5 * amp:
+                continue
+            u = (seg - pre_t) / max(post_t - pre_t, 1)
+            bridge = pre[None, :] + u[:, None] * (post - pre)[None, :]
+            if float(np.max(np.linalg.norm(seg_pos - bridge, axis=1))) <= 0.75 * thr_j:
+                continue
+            outlier[seg, j] = True
     stats.outlier_joint_frames = int(outlier.sum())
     good = good & ~outlier
     out = kp.copy()

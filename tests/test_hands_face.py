@@ -404,6 +404,28 @@ def test_hand_crop_elbow_confidence_threshold():
     assert spec["hand_size"] > float(hcfg["hand_size_forearm_ratio"]) * flen_f
 
 
+def test_postprocess_repairs_swapped_hands_and_rejects_far_wrist():
+    from mocap.tracking.hands import postprocess_hand
+
+    cfg = load_config()
+    n = 4
+    bw = {"l": np.tile([100.0, 100.0], (n, 1)), "r": np.tile([300.0, 100.0], (n, 1))}
+    pl = _hand_shape(100, 100, 80.0)
+    pr = _hand_shape(300, 100, 80.0)
+    raw = [{"l": _hand_rec(pr, "l"), "r": _hand_rec(pl, "r")} for _ in range(n)]
+    out = postprocess_hand(raw, n, cfg, 30.0, (500, 300), (500, 300), bw)
+    assert out["report"]["hand_swaps_corrected"] >= 1
+    assert out["l"]["detected"].all() and out["r"]["detected"].all()
+    assert np.allclose(out["l"]["pts2d"][:, 0], bw["l"][0], atol=1.0)
+    assert np.allclose(out["r"]["pts2d"][:, 0], bw["r"][0], atol=1.0)
+    # a record implausibly far from its body wrist is dropped, not tracked
+    raw2 = [{"r": _hand_rec(_hand_shape(430, 260, 80.0), "r")}]
+    bw2 = {"l": np.zeros((1, 2)), "r": np.array([[300.0, 100.0]])}
+    out2 = postprocess_hand(raw2, 1, cfg, 30.0, (500, 300), (500, 300), bw2)
+    assert not out2["r"]["detected"][0]
+    assert out2["report"]["r"]["wrong_wrist_rejected"] == 1
+
+
 def test_hand_plausibility_checks():
     hcfg = load_config()["tracking"]["hands"]
     good = _hand_shape(100, 100, 100.0)
@@ -1242,7 +1264,9 @@ def test_fist_aware_gap_predicts_and_fades_toward_fist():
     cfg = copy.deepcopy(cfg)
     cfg["tracking"]["hands"].update({"predict_frames": 2, "fade_frames": 3,
                                      "blend_frames": 1, "fist_flex_deg": 65.0})
-    bw = {"l": np.zeros((n, 2)), "r": np.zeros((n, 2))}
+    # body wrist at the synthetic hand root (200, 200): postprocess now
+    # rejects records implausibly far from their body wrist
+    bw = {"l": np.tile([200.0, 200.0], (n, 1)), "r": np.tile([200.0, 200.0], (n, 1))}
     out_on = postprocess_hand(raw_on, n, cfg, 30.0, (400, 400), (400, 400), bw)
     out_off = postprocess_hand(raw_off, n, cfg, 30.0, (400, 400), (400, 400), bw)
     tr_on, tr_off = out_on["r"], out_off["r"]
@@ -1403,7 +1427,8 @@ def test_fist_neighbour_gap_uses_fist_rest_pose():
     raw[2] = {"r": _hand_rec(p_fist, "r", fist=True)}
     cfg = copy.deepcopy(load_config())
     cfg["tracking"]["hands"].update({"predict_frames": 8, "fade_frames": 6, "blend_frames": 4})
-    bw = {"l": np.zeros((n, 2)), "r": np.zeros((n, 2))}
+    # body wrist at the synthetic hand root (see above)
+    bw = {"l": np.tile([200.0, 200.0], (n, 1)), "r": np.tile([200.0, 200.0], (n, 1))}
     out = postprocess_hand(raw, n, cfg, 30.0, (400, 400), (400, 400), bw)
     tr = out["r"]
     # gap of 13 frames after the fist: predicted 8, faded 5, then the clip
