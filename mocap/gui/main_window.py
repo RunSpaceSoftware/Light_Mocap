@@ -621,9 +621,12 @@ class MainWindow(QMainWindow):
             "MediaPipe (provisional default)",
             "RTMPose + pinhole lift (M2)",
             "RTMPose + 3D lifter (M3)",
+            "RTMW whole-body + pinhole lift",
+            "RTMW whole-body + 3D lifter",
         ])
         self.w_backend.setToolTip("MediaPipe - provisional default (real-clip compare: 1 clip).\n"
-                                  "RTMPose + 3D lifter = RTMPose-m + YOLOX-tiny + MotionBERT-Lite.")
+                                  "RTMPose + 3D lifter = RTMPose-m + YOLOX-tiny + MotionBERT-Lite.\n"
+                                  "RTMW = whole-body 133-keypoint ONNX (tested on DOOOOM, provisional).")
         _add_row(f, "Pose backend", self.w_backend)
         self.w_provider = _ElidedComboBox()
         self.w_provider.addItems(["Auto (benchmark once)", "CPU", "OpenVINO CPU", "OpenVINO GPU"])
@@ -1197,7 +1200,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------- settings glue
     def _apply_settings_to_widgets(self) -> None:
         s = self.settings
-        idx = {"mediapipe": 0, "rtmpose": 1, "rtmpose_lifter": 2}.get(s["backend"], 0)
+        idx = {"mediapipe": 0, "rtmpose": 1, "rtmpose_lifter": 2, "rtmw": 3, "rtmw_lifter": 4}.get(s["backend"], 0)
         self.w_backend.setCurrentIndex(idx)
         self.w_provider.setCurrentIndex({"auto": 0, "cpu": 1, "openvino_cpu": 2,
                                          "openvino_gpu": 3}.get(s["lifter_provider"], 0))
@@ -1234,7 +1237,7 @@ class MainWindow(QMainWindow):
 
     def collect_settings(self) -> dict:
         s = dict(self.settings)
-        s["backend"] = ["mediapipe", "rtmpose", "rtmpose_lifter"][self.w_backend.currentIndex()]
+        s["backend"] = ["mediapipe", "rtmpose", "rtmpose_lifter", "rtmw", "rtmw_lifter"][self.w_backend.currentIndex()]
         s["lifter_provider"] = ["auto", "cpu", "openvino_cpu", "openvino_gpu"][self.w_provider.currentIndex()]
         s["smoothness"] = int(self.w_smooth.value())
         s["root_motion"] = bool(self.w_root.isChecked())

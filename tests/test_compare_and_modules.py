@@ -6,6 +6,7 @@ import numpy as np
 
 from mocap.cleanup import (CleanupStats, cleanup_series, limb_swap_groups, one_euro,
                            repair_label_swaps)
+from mocap.pose2d.rtmpose_backend import WHOLEBODY, wholebody_to_halpe26
 from mocap.config import load_config
 from mocap.compare import bone_length_variance, format_report, jitter_score, CompareRow
 from mocap.skeleton.lifting import lift_2d
@@ -265,4 +266,63 @@ def test_rtmpose_mirror_glitch_passthrough():
     s = _Stub()
     out, _ = s._fix_lr_glitch(good.copy(), sc, None, 720, 640)
     assert out is not None and np.allclose(out, good)
+    assert s._lr_flips == 0
+
+
+def test_wholebody_to_halpe26_conversion():
+    kp = np.stack([np.arange(133) * 10.0, np.arange(133) * 3.0], axis=1)
+    sc = np.full(133, 0.9)
+    out, out_s = wholebody_to_halpe26(kp, sc)
+    assert out.shape == (26, 2)
+    # body 0-16 identical (COCO-17 order shared with Halpe)
+    assert np.allclose(out[0:17], kp[0:17])
+    # feet remapped: Halpe r_bigtoe/r_smalltoe/r_heel, l_smalltoe/l_bigtoe/l_heel
+    assert np.allclose(out[20], kp[20]) and np.allclose(out[21], kp[21])
+    assert np.allclose(out[22], kp[22])
+    assert np.allclose(out[23], kp[18]) and np.allclose(out[24], kp[17])
+    assert np.allclose(out[25], kp[19])
+    # derived: neck = shoulder midpoint, pelvis = hip midpoint
+    assert np.allclose(out[18], 0.5 * (kp[5] + kp[6]))
+    assert np.allclose(out[19], 0.5 * (kp[11] + kp[12]))
+    assert np.allclose(out_s[18], 0.9)
+
+
+def test_rtmw_map_derives_skeleton_and_mirror_passthrough():
+    from mocap.config import load_config as _lc
+    from mocap.pose2d.rtmpose_backend import RTMWBackend
+
+    cfg = _lc()
+    joints = list(cfg["skeleton"]["joints"])
+    idx = {n: i for i, n in enumerate(joints)}
+    be = RTMWBackend.__new__(RTMWBackend)
+    be._joints = joints
+    be._map = cfg["skeleton"]["rtmw_map"]
+    be._lr = dict(WHOLEBODY)
+    kp = np.stack([np.arange(133) * 10.0, np.full(133, 100.0)], axis=1)
+    sc = np.full(133, 0.8)
+    out, conf = be._halpe_to_skeleton(kp, sc)
+    # hand points: Halpe rule wrist + 0.25*(wrist - elbow) (kp90=90.0 etc.)
+    assert np.allclose(out[idx["hand_l"]], kp[9] + 0.25 * (kp[9] - kp[7]))
+    assert np.allclose(out[idx["hand_r"]], kp[10] + 0.25 * (kp[10] - kp[8]))
+    assert np.allclose(out[idx["l_heel"]], kp[19])
+    assert np.allclose(out[idx["l_toe"]], kp[17])
+    assert np.allclose(out[idx["pelvis"]], 0.5 * (kp[11] + kp[12]))
+    assert conf.max() > 0.5
+    # mirror-glitch helper uses whole-body indices and passes a consistent pose
+    good = np.zeros((133, 2))
+    good[WHOLEBODY["l_shoulder"], 0], good[WHOLEBODY["r_shoulder"], 0] = 380, 270
+    good[WHOLEBODY["l_hip"], 0], good[WHOLEBODY["r_hip"], 0] = 354, 290
+    good[:, 1] = 300
+
+    class _Stub:
+        _lr = dict(WHOLEBODY)
+        _lr_side = -1
+        _lr_flips = 0
+        _last_kp_halpe = good.copy()
+        _clamp_to_box = staticmethod(RTMWBackend._clamp_to_box)
+        _fix_lr_glitch = RTMWBackend._fix_lr_glitch
+
+    s = _Stub()
+    out2, _ = s._fix_lr_glitch(good.copy(), sc, None, 720, 640)
+    assert np.allclose(out2, good)
     assert s._lr_flips == 0

@@ -8,7 +8,7 @@ video:
   constant_fps: 30         # VFR clips are resampled to this rate; null = keep source
 
 pose2d:
-  backend: mediapipe       # mediapipe | rtmpose (RTMPose + temporal lifter, see pose2d.lifter)
+  backend: mediapipe       # mediapipe | rtmpose | rtmw (RTMW whole-body 133 + temporal lifter)
   rtmpose:
     model: models/rtmpose_m_halpe26.onnx
     model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605.zip
@@ -24,6 +24,24 @@ pose2d:
     fallback_fps_below: 20   # use RTMPose-s when measured pose FPS is below this
     fov_deg: 60              # pinhole FOV for the 2D->3D lift (RTMPose gives 2D only)
     body_height_m: 1.6       # assumed real body height (1.7 m conservative for the synthetic clip)
+  rtmw:
+    # RTMW whole-body (COCO-WholeBody-133, SimCC 256x192) via the RTMPose
+    # backend machinery: per-frame top-down detection (YOLOX box every
+    # det_every frames), no VIDEO-mode tracker.  2D only -> temporal lifter
+    # (pose2d.lifter) supplies 3D, same as the rtmpose path.  Measured on
+    # DOOOOM.mp4 vs the MediaPipe heavy VIDEO tracker: no arm label swaps
+    # f91-108, no leg visibility decay f184-227 (all leg scores >= 0.66),
+    # hand keypoints present on all frames f187-219; pose ~32 ms/frame CPU
+    # (4 threads).  See docs/DECISIONS.md.  The zip is the OpenMMLab
+    # onnx_sdk archive (end2end.onnx inside); MODELS.md has the licence note.
+    model: models/rtmw_l_cocktail14_256x192.onnx
+    model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122.zip
+    model_fallback_url: https://huggingface.co/Tau-J/RTMPose/resolve/main/rtmw/onnx_sdk/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122.zip
+    det_model: models/yolox_tiny.onnx   # same detector file as the rtmpose path
+    model_input_size: [192, 256]        # (width, height), rtmlib convention
+    det_input_size: [416, 416]
+    det_every: 10
+    keypoint_thr: 0.3
   # M3 temporal 3D lifter for the RTMPose path (2D-only backend).  Replaces
   # the pinhole lift when enabled.  Runs through onnxruntime / OpenVINO
   # runtime only (the ONNX graphs are shipped in models/; there is no PyTorch
@@ -342,6 +360,37 @@ skeleton:
     # and noisy.  Rule [a, b, t] = a + t * (b - a): wrist + 0.25*(wrist - elbow).
     hand_l: [9, 7, 0.25]
     hand_r: [10, 8, 0.25]
+  # COCO-WholeBody-133 (RTMW) -> unified 24.  Body 0-16 = COCO-17 order;
+  # feet: 17 l_big_toe, 18 l_small_toe, 19 l_heel, 20 r_big_toe,
+  # 21 r_small_toe, 22 r_heel; hands: left hand 91-111, right hand 112-132
+  # (wrist first).  hand_l/hand_r use the Halpe forearm-extension rule,
+  # NOT the wrist keypoints (91/112 = l_wrist/r_wrist): mapping the wrist
+  # itself gave ~0 m hand bones and corrupted the median rest pose.
+  rtmw_map:
+    pelvis: [11, 12]         # midpoint of hips (weighted rule)
+    r_hip: 12
+    r_knee: 14
+    r_ankle: 16
+    r_heel: 22
+    r_toe: 20                # right big toe
+    l_hip: 11
+    l_knee: 13
+    l_ankle: 15
+    l_heel: 19
+    l_toe: 17                # left big toe
+    spine: [11, 12, 5, 6, 0.25]
+    thorax: [5, 6]           # midpoint of shoulders
+    neck: [5, 6, 11, 12, 0.25]
+    head: [3, 4]             # midpoint of ears
+    head_top: [3, 4, 0, 0, 0.8]  # ear-mid + 0.8*(nose - ear-mid): above the nose, like Halpe-17
+    l_shoulder: 5
+    l_elbow: 7
+    l_wrist: 9
+    r_shoulder: 6
+    r_elbow: 8
+    r_wrist: 10
+    hand_l: [7, 9, 1.25]       # elbow + 1.25*(wrist - elbow) == wrist + 0.25*(wrist-elbow)
+    hand_r: [8, 10, 1.25]
 
 # Stage 7 fitting + BVH numbers.
 skeleton_fit:
@@ -408,6 +457,8 @@ root_motion:
   smooth_min_cutoff: 0.4     # Hz; heavy smoothing of the root path
   smooth_beta: 0.01
   camera_motion_warn: 0.12   # warn when the apparent body size drifts more than this fraction
+  scale_min_valid_frac: 0.6  # span estimator trusted only if >= this fraction of joints valid;
+                             # else median bone length (rescaled) estimates body size (DOOOOM f203-210)
 
 # Camera-motion diagnostic (mocap/camera_motion.py): sparse Lucas-Kanade
 # optical flow on background points (person box masked out) -> per-frame

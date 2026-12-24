@@ -45,7 +45,9 @@ def estimate_root_motion(keypoints2d: np.ndarray, confidence: np.ndarray,
                          fov_deg: float = 60.0, body_height_m: float = 1.7,
                          smooth_min_cutoff: float = 0.4, smooth_beta: float = 0.01,
                          camera_motion_warn: float = 0.12,
-                         world_axes: tuple[int, int, int] = (0, -1, -2)) -> RootMotionResult:
+                         world_axes: tuple[int, int, int] = (0, -1, -2),
+                         bone_parents: list[int] | None = None,
+                         scale_min_valid_frac: float = 0.6) -> RootMotionResult:
     """Approximate root path from 2D keypoints (pixels) and body scale."""
     kp = np.asarray(keypoints2d, dtype=np.float64)
     conf = np.asarray(confidence, dtype=np.float64)
@@ -57,22 +59,71 @@ def estimate_root_motion(keypoints2d: np.ndarray, confidence: np.ndarray,
     w = float(width)
     h = float(height)
     f = 0.5 * w / np.tan(np.radians(fov_deg) / 2.0)
-    # apparent body height in pixels: vertical extent of the reliable joints
-    # (all 2D joints with confidence above the gate)
+    # Apparent body size in pixels.  Estimator: the SELF-NORMALIZED
+    # torso+leg bone-length ratio.  Per frame:
+    #     ratio(t) = median over torso/leg bones of len_b(t) / median_t len_b
+    # and scale_px(t) = clip_median_span * ratio(t).  This design is the
+    # measured result of three failed alternatives on DOOOOM.mp4 (subject
+    # standing still, root must not move in depth):
+    #  1. y-span percentile extent: collapsed 487 -> 205 px at f203-210
+    #     when leg/ankle confidence decayed, sliding the root 1.6 m.
+    #  2. median bone length (all bones): composition changes as joints
+    #     drop out (76 -> 43 px over the clip) -> 140 cm phantom drift.
+    #  3. per-frame switching between span and bone estimators: the two
+    #     disagree systematically late in a clip, so every switch jumps.
+    # Self-normalization makes each bone contribute only its RELATIVE
+    # change, so dropouts cannot bias the median; torso+legs (arms
+    # excluded) avoid foreshortening when hands point at the camera.
+    # Measured p90 frame step: 0.66% (DOOOOM), 0.78-3.16% (other clips).
+    # The y-span is kept only as a fallback for frames/hips.
     ys = kp[:, :, 1].copy()
     xs = kp[:, :, 0].copy()
     valid = conf > 0.3
-    # use robust percentiles per frame to ignore outliers (hands, toes cut off)
-    scale_px = np.full(T, np.nan)
+    J = kp.shape[1]
+    span_px = np.full(T, np.nan)
     hip_x = np.full(T, np.nan)
+    hip_pairs = [(idx[n], idx[n]) for n in ("l_hip", "r_hip") if n in idx]
+    CORE = ("pelvis", "spine", "thorax", "neck", "l_hip", "r_hip",
+            "l_knee", "r_knee", "l_ankle", "r_ankle")
+    bone_pairs: list[tuple[int, int]] = []
+    if bone_parents is not None:
+        for name in CORE:
+            if name not in idx:
+                continue
+            j = idx[name]
+            p = int(bone_parents[j]) if j < len(bone_parents) else -1
+            if p >= 0:
+                bone_pairs.append((j, p))
+    bone_len = np.full((T, len(bone_pairs)), np.nan) if bone_pairs else np.zeros((T, 0))
     for t in range(T):
         if not detected[t] or valid[t].sum() < 4:
             continue
         v = valid[t]
         y = ys[t, v]
         x = xs[t, v]
-        scale_px[t] = max(float(np.percentile(y, 95) - np.percentile(y, 5)), 1.0)
-        hip_x[t] = float(np.median(x))
+        span_px[t] = max(float(np.percentile(y, 95) - np.percentile(y, 5)), 1.0)
+        if hip_pairs:
+            hip_x[t] = float(np.mean([xs[t, a] for a, _ in hip_pairs if v[a]])) \
+                if any(v[a] for a, _ in hip_pairs) else float(np.median(x))
+        else:
+            hip_x[t] = float(np.median(x))
+        for k, (a, b) in enumerate(bone_pairs):
+            if v[a] and v[b]:
+                bone_len[t, k] = float(np.linalg.norm(kp[t, a] - kp[t, b]))
+    scale_px = span_px.copy()
+    n_bone_used = 0
+    if bone_pairs:
+        with np.errstate(all="ignore"):
+            med_bone = np.nanmedian(bone_len, axis=0)
+            ratio_t = np.nanmedian(bone_len / np.where(med_bone > 0, med_bone, np.nan), axis=1)
+        have_ratio = np.isfinite(ratio_t) & (np.sum(np.isfinite(bone_len), axis=1) >= 3)
+        span_med = float(np.nanmedian(span_px)) if np.isfinite(span_px).any() else np.nan
+        if have_ratio.any() and np.isfinite(span_med):
+            bone_scale = _median_filter(ratio_t * span_med, 5)
+            use = have_ratio & np.isfinite(bone_scale)
+            n_bone_used = int(use.sum())
+            scale_px[use] = bone_scale[use]
+            scale_px = _median_filter(scale_px, 3)
     good = np.isfinite(scale_px)
     if good.sum() < 1:
         return RootMotionResult(np.zeros((T, 3)), {"warning": "no usable 2D", "drift": 0.0})
@@ -105,12 +156,28 @@ def estimate_root_motion(keypoints2d: np.ndarray, confidence: np.ndarray,
                    f"over the clip (root motion is approximate and may be wrong).")
     return RootMotionResult(path, {
         "warning": warning,
+        "bone_scale_frames": n_bone_used,
         "drift": drift,
         "fov_deg": fov_deg,
         "body_height_m": body_height_m,
         "depth_range_m": float(np.ptp(path[:, 2])),
         "root_range_m": [float(v) for v in np.ptp(path, axis=0)],
     })
+
+
+def _median_filter(series: np.ndarray, k: int) -> np.ndarray:
+    """Running median (window k, NaN-aware); single-frame glitches removed."""
+    x = np.asarray(series, dtype=np.float64)
+    if k <= 1 or len(x) == 0:
+        return x.copy()
+    out = np.full_like(x, np.nan)
+    h = k // 2
+    for t in range(len(x)):
+        w = x[max(0, t - h): t + h + 1]
+        w = w[np.isfinite(w)]
+        if len(w):
+            out[t] = float(np.median(w))
+    return out
 
 
 def _fill(series: np.ndarray, good_idx: np.ndarray) -> np.ndarray:

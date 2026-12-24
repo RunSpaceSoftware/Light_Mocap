@@ -67,6 +67,7 @@ def model_entries(cfg: dict | None = None, only: str | None = None) -> list[dict
     cfg = cfg if cfg is not None else load_config()
     mp = cfg["pose2d"]["mediapipe"]
     rb = cfg["pose2d"].get("rtmpose", {})
+    rw = cfg["pose2d"].get("rtmw", {})
     lf = cfg["pose2d"].get("lifter", {})
     tr = cfg.get("tracking") or {}
     hd = tr.get("hands") or {}
@@ -96,6 +97,9 @@ def model_entries(cfg: dict | None = None, only: str | None = None) -> list[dict
             zip_=True, optional=True)
         add("rtmpose-s", "rtmpose", rb.get("model_fallback", ""), rb.get("model_fallback_url", ""),
             zip_=True, optional=True)
+    if rw:
+        add("rtmw-l", "rtmpose", rw.get("model", ""), rw.get("model_url", ""),
+            zip_=True, optional=True)
     if lf:
         add("MotionBERT-Lite", "lifter", lf.get("model", ""), lf.get("model_url", ""),
             optional=True, check_only=True)
@@ -117,7 +121,7 @@ def first_run_models(cfg: dict) -> list[dict]:
     Alternative or research-only models (RTMPose hand, lifters) are NOT
     offered here; they are fetched with --only hands / 
 tmpose / lifter."""
-    rtmpose = (cfg.get("pose2d") or {}).get("backend") == "rtmpose"
+    rtmpose = (cfg.get("pose2d") or {}).get("backend") in ("rtmpose", "rtmw")
     groups = {"mediapipe", "hands", "face"} | ({"rtmpose"} if rtmpose else set())
     return [e for e in model_entries(cfg)
             if e["group"] in groups

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 DEFAULTS: dict = {
-    "backend": "mediapipe",        # mediapipe | rtmpose | rtmpose_lifter (M3)
+    "backend": "mediapipe",        # mediapipe | rtmpose | rtmpose_lifter (M3) | rtmw | rtmw_lifter
     "lifter_provider": "auto",     # auto (benchmarked) | cpu | openvino_cpu | openvino_gpu
     "smoothness": 3,               # 1..5 slider; maps to cleanup + rotation smoothing
     "root_motion": True,
@@ -77,7 +77,7 @@ def sanitize(s: dict) -> dict:
         out[k] = max(lo, min(hi, int(out[k])))
     for k, (lo, hi) in _FLOATS.items():
         out[k] = max(lo, min(hi, float(out[k])))
-    if out["backend"] not in ("mediapipe", "rtmpose", "rtmpose_lifter"):
+    if out["backend"] not in ("mediapipe", "rtmpose", "rtmpose_lifter", "rtmw", "rtmw_lifter"):
         out["backend"] = "mediapipe"
     if out["threads_mode"] not in ("balanced", "all", "custom"):
         out["threads_mode"] = "balanced"
@@ -161,7 +161,7 @@ def resolve_threads(s: dict) -> int:
 
 def backend_name(s: dict) -> str:
     b = s.get("backend", "mediapipe")
-    return "rtmpose" if b == "rtmpose_lifter" else b
+    return {"rtmpose_lifter": "rtmpose", "rtmw_lifter": "rtmw"}.get(b, b)
 
 
 def apply_settings(cfg: dict, s: dict) -> dict:
@@ -176,8 +176,8 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     rtm["body_height_m"] = float(s["body_height_m"])
     if "lifter" in p2:
         p2["lifter"]["provider"] = s["lifter_provider"]
-        # "rtmpose" in the GUI = legacy pinhole lift, "rtmpose_lifter" = M3
-        p2["lifter"]["enabled"] = (s["backend"] == "rtmpose_lifter")
+        # "rtmpose"/"rtmw" in the GUI = legacy pinhole lift, "*_lifter" = M3
+        p2["lifter"]["enabled"] = s["backend"] in ("rtmpose_lifter", "rtmw_lifter")
     cl = c.setdefault("cleanup", {})
     sm = c.setdefault("skeleton_fit", {}).setdefault("smooth", {})
     if cl.get("enabled", True) and sm.get("type", "savgol") not in (None, "none", ""):
@@ -213,7 +213,7 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
     s = sanitize(s)
     d = {"settings": s, "mapped": {
         "pose2d.backend": backend_name(s),
-        "pose2d.lifter.enabled": s["backend"] == "rtmpose_lifter",
+        "pose2d.lifter.enabled": s["backend"] in ("rtmpose_lifter", "rtmw_lifter"),
         "pose2d.lifter.provider": s["lifter_provider"],
         "cleanup.min_cutoff": SMOOTH_PRESETS[int(s["smoothness"])]["min_cutoff"],
         "cleanup.beta": SMOOTH_PRESETS[int(s["smoothness"])]["beta"],

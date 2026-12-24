@@ -306,7 +306,7 @@ def test_elided_combo_shows_short_text_but_keeps_full_items(qtbot, tmp_path, mon
     w = _win(tmp_path, monkeypatch)
     qtbot.addWidget(w)
     assert isinstance(w.w_backend, _ElidedComboBox)
-    assert w.w_backend.count() == 3
+    assert w.w_backend.count() == 5   # mediapipe, rtmpose, rtmpose_lifter, rtmw, rtmw_lifter
     assert w.w_backend.currentText() == "MediaPipe (provisional default)"
     assert "provisional" in w.w_backend.itemText(0)
     w.close()

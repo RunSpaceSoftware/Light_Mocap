@@ -40,6 +40,54 @@ HALPE = {
     "l_smalltoe": 23, "l_bigtoe": 24, "l_heel": 25,
 }
 
+# COCO-WholeBody-133 native indices for the names the mirror-glitch helpers
+# use.  Body keypoints 0-16 share the COCO-17 order with Halpe; feet differ:
+# 17 l_big_toe, 18 l_small_toe, 19 l_heel, 20 r_big_toe, 21 r_small_toe,
+# 22 r_heel; face 23-90; left hand 91-111, right hand 112-132 (wrist first).
+# "head_top" aliases the nose (0): only used for a body-span estimate.
+WHOLEBODY = {
+    "nose": 0, "l_eye": 1, "r_eye": 2, "l_ear": 3, "r_ear": 4,
+    "l_shoulder": 5, "r_shoulder": 6, "l_elbow": 7, "r_elbow": 8,
+    "l_wrist": 9, "r_wrist": 10, "l_hip": 11, "r_hip": 12,
+    "l_knee": 13, "r_knee": 14, "l_ankle": 15, "r_ankle": 16,
+    "head_top": 0,
+    "l_bigtoe": 17, "l_smalltoe": 18, "l_heel": 19,
+    "r_bigtoe": 20, "r_smalltoe": 21, "r_heel": 22,
+}
+WB_KPT = 133
+WB_HAND_L0, WB_HAND_R0 = 91, 112
+
+
+def wholebody_to_halpe26(kp: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """COCO-WholeBody-133 (kp (133,2), scores (133,)) -> Halpe-26 view.
+
+    The temporal lifter consumes the Halpe-26 layout, so the RTMW backend
+    exposes this converted native track as `raw_keypoints2d`.  Halpe 0-16
+    are the same COCO-17 order; feet are remapped; head_top/neck/pelvis are
+    derived (head_top = nose extended past the shoulder midpoint, neck =
+    shoulder midpoint, pelvis = hip midpoint)."""
+    kp = np.asarray(kp, dtype=np.float64)
+    scores = np.asarray(scores, dtype=np.float64)
+    out = np.zeros((26, 2), dtype=np.float64)
+    out_s = np.zeros(26, dtype=np.float64)
+    out[0:17] = kp[0:17]
+    out_s[0:17] = scores[0:17]
+    neck = 0.5 * (kp[5] + kp[6])
+    ear_mid = 0.5 * (kp[3] + kp[4])
+    out[17] = ear_mid + 0.8 * (kp[0] - ear_mid)     # head_top above the nose
+    out_s[17] = scores[0]
+    out[18] = neck
+    out_s[18] = min(scores[5], scores[6])
+    out[19] = 0.5 * (kp[11] + kp[12])               # pelvis = mid hips
+    out_s[19] = min(scores[11], scores[12])
+    out[20], out_s[20] = kp[20], scores[20]         # r big toe
+    out[21], out_s[21] = kp[21], scores[21]         # r small toe
+    out[22], out_s[22] = kp[22], scores[22]         # r heel
+    out[23], out_s[23] = kp[18], scores[18]         # l small toe
+    out[24], out_s[24] = kp[17], scores[17]         # l big toe
+    out[25], out_s[25] = kp[19], scores[19]         # l heel
+    return out, out_s
+
 
 @dataclass
 class _ModelSpec:
@@ -65,14 +113,19 @@ class RTMPoseBackend(PoseBackend):
                  fps_target: float = 20.0,
                  to_openpose: bool = False,
                  person: tuple[float, float] | None = None,
-                 person_cfg: dict | None = None):
+                 person_cfg: dict | None = None,
+                 native_index: dict | None = None, native_kpt: int = 26,
+                 wholebody: bool = False):
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
 
         self._ort = ort
         self._RTMPose = RTMPose
         self._joints = list(joints)
-        # map unified joint name -> (halpe index, rule) ; rules:
+        self._lr = dict(native_index) if native_index is not None else dict(HALPE)
+        self._native_kpt = int(native_kpt)
+        self._wholebody = bool(wholebody)
+        # map unified joint name -> (native index, rule) ; rules:
         #   direct: single landmark
         #   mid: average of two landmarks
         #   formula: a + k*(b - a) style is handled in _derive
@@ -120,12 +173,23 @@ class RTMPoseBackend(PoseBackend):
 
     # ------------------------------------------------------------------ load
     @staticmethod
+    def _check_local_model(path):
+        """Fail fast with an offline-safe message instead of letting rtmlib
+        try to download a URL (runtime must never touch the network)."""
+        p = str(path)
+        if not p.startswith(("http://", "https://")) and not __import__("pathlib").Path(p).is_file():
+            raise FileNotFoundError(
+                f"model file not found: {p}. Run the one-time setup first: "
+                "python scripts/download_models.py")
+
+    @staticmethod
     def _load_det(path, input_size, so, providers):
         from rtmlib import YOLOX
         from rtmlib.tools.base import BaseTool
 
+        RTMPoseBackend._check_local_model(path)
         det = YOLOX.__new__(YOLOX)
-        BaseTool.__init__(det, path, input_size, backend="onnxruntime", device="cpu")
+        BaseTool.__init__(det, str(path), input_size, backend="onnxruntime", device="cpu")
         det.det_mode = "human"
         det.nms_thr = 0.45
         det.score_thr = 0.7
@@ -139,8 +203,9 @@ class RTMPoseBackend(PoseBackend):
         # rtmlib never touches the network here.
         from rtmlib import RTMPose
 
-        pose = RTMPose(path, model_input_size=input_size, backend="onnxruntime", device="cpu")
-        session = self._ort.InferenceSession(path, sess_options=so, providers=providers)
+        self._check_local_model(path)
+        pose = RTMPose(str(path), model_input_size=input_size, backend="onnxruntime", device="cpu")
+        session = self._ort.InferenceSession(str(path), sess_options=so, providers=providers)
         pose.session = session
         return pose
 
@@ -250,7 +315,7 @@ class RTMPoseBackend(PoseBackend):
         vertical axis).  The very first pose of a clip sets the reference;
         a far jump (different position) re-locks the reference instead of
         flipping."""
-        H = HALPE
+        H = getattr(self, "_lr", HALPE)
 
         def side_of(k_, s_):
             for a, b in ((H["l_hip"], H["r_hip"]), (H["l_shoulder"], H["r_shoulder"])):
@@ -403,7 +468,7 @@ class RTMPoseBackend(PoseBackend):
         H, W = image_bgr.shape[:2]
         need_det = (self.frame_idx - self._last_det_frame >= self.det_every) or self._last_box is None
         kp_halpe = None
-        scores = np.zeros(26)
+        scores = np.zeros(self._native_kpt)
         box = None
         if need_det:
             t = time.perf_counter()
@@ -454,8 +519,8 @@ class RTMPoseBackend(PoseBackend):
             self._last_kp_halpe = kp_halpe
         else:
             self._last_kp_halpe = None
-            kp_halpe = np.zeros((26, 2))
-            scores = np.zeros(26)
+            kp_halpe = np.zeros((self._native_kpt, 2))
+            scores = np.zeros(self._native_kpt)
         kp2, conf = self._halpe_to_skeleton(kp_halpe, scores)
         self._tracker.count_frame(pstate)
         self.last_person = {"state": pstate,
@@ -467,8 +532,15 @@ class RTMPoseBackend(PoseBackend):
         self.frame_idx += 1
         # keep the native Halpe-26 2D as well: the M3 temporal lifter maps
         # Halpe-26 -> H36M-17 itself (and the cleanup runs on Halpe-26 2D)
-        raw2d = kp_halpe.astype(np.float32) if kp_halpe is not None else None
-        raw_conf = scores.astype(np.float32) if kp_halpe is not None else None
+        if kp_halpe is not None and self._wholebody:
+            # expose the Halpe-26 view the temporal lifter consumes
+            _raw_kp, _raw_sc = wholebody_to_halpe26(kp_halpe, scores)
+        elif kp_halpe is not None:
+            _raw_kp, _raw_sc = kp_halpe, scores
+        else:
+            _raw_kp, _raw_sc = None, None
+        raw2d = _raw_kp.astype(np.float32) if _raw_kp is not None else None
+        raw_conf = _raw_sc.astype(np.float32) if _raw_sc is not None else None
         pose = FramePose(kp2.astype(np.float32), conf.astype(np.float32), None,
                          raw_keypoints2d=raw2d, raw_confidence=raw_conf)
         return pose
@@ -526,6 +598,24 @@ class RTMPoseBackend(PoseBackend):
     def close(self) -> None:
         self._det = None
         self._pose = None
+
+
+class RTMWBackend(RTMPoseBackend):
+    """RTMW whole-body (COCO-WholeBody-133, SimCC ONNX) backend.
+
+    Same detector/tracker machinery as RTMPoseBackend; the skeleton map
+    comes from `skeleton.rtmw_map` (passed in as the `rtmpose_map` slot),
+    mirror-glitch indices from WHOLEBODY, and the native track exposed to
+    the lifter is the Halpe-26 view (`wholebody_to_halpe26`).  Measured on
+    DOOOOM.mp4 vs MediaPipe heavy: no arm label swaps f91-108, no leg
+    visibility decay f184-227, 100% hand keypoints >= 0.3 in f187-219
+    (see docs/DECISIONS.md)."""
+    name = "rtmw"
+
+    def __init__(self, pose_model: str, det_model: str, joints: list[str],
+                 skeleton: dict | None = None, **kw):
+        super().__init__(pose_model, det_model, joints, skeleton=skeleton,
+                         native_index=WHOLEBODY, native_kpt=WB_KPT, wholebody=True, **kw)
 
 
 def select_model(pose_m: str, pose_s: str, measured_fps: float | None, target_fps: float = 20.0) -> str:

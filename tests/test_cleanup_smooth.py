@@ -235,3 +235,36 @@ def test_camera_motion_warning_triggers_when_body_scale_drifts():
     rm = estimate_root_motion(kp, conf, 640, 480, 30.0, {}, detected=np.ones(T, bool))
     assert rm.report["warning"] is not None and "Camera may be moving" in rm.report["warning"]
     assert rm.report["drift"] > 0.12
+
+
+def test_root_motion_stable_when_leg_confidence_decays():
+    """DOOOOM regression: legs/ankles drop below the confidence gate for a
+    stretch while the subject stands still.  The y-span estimator collapses
+    and the root slides ~1.6 m in depth; the torso+leg bone-ratio scale
+    must keep the depth path flat."""
+    from mocap.config import load_config
+    from mocap.rootmotion import estimate_root_motion
+
+    cfg = load_config()
+    skel = cfg["skeleton"]
+    joints = list(skel["joints"])
+    idx = {n: i for i, n in enumerate(joints)}
+    parents = [joints.index(skel["parents"][j]) if skel["parents"][j] != -1 else -1
+               for j in joints]
+    T, J = 60, len(joints)
+    # static standing pose (pixels, 960x540): torso chain + legs
+    base = np.zeros((J, 2))
+    ys = {"pelvis": 260, "spine": 215, "thorax": 170, "neck": 130, "head": 95,
+          "l_hip": 260, "r_hip": 260, "l_knee": 390, "r_knee": 390,
+          "l_ankle": 520, "r_ankle": 520, "l_shoulder": 175, "r_shoulder": 175,
+          "l_elbow": 260, "r_elbow": 260, "l_wrist": 330, "r_wrist": 330}
+    for n, y in ys.items():
+        base[idx[n]] = [480 + (30 if n.startswith("l") else -30), y]
+    kp = np.tile(base, (T, 1, 1))
+    conf = np.ones((T, J))
+    legs = [idx[n] for n in ("l_knee", "r_knee", "l_ankle", "r_ankle", "l_heel", "r_heel")]
+    conf[25:40, legs] = 0.1           # leg confidence decay window
+    rm = estimate_root_motion(kp, conf, 960, 540, 30.0, idx,
+                              detected=np.ones(T, bool), bone_parents=parents)
+    z = rm.path[:, 2]
+    assert float(np.ptp(z)) < 0.05, f"depth wandered {np.ptp(z):.3f} m on a static subject"

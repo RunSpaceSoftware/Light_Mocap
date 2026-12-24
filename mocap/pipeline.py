@@ -70,7 +70,25 @@ def make_backend(cfg: dict, backend_name: str | None = None,
             person=person,
             person_cfg=pcfg,
         )
-    raise ValueError(f"unknown pose2d.backend '{backend}' (supported: mediapipe, rtmpose)")
+    if backend in ("rtmw", "rtmw_lifter"):
+        from .pose2d.rtmpose_backend import RTMWBackend
+
+        m = p.get("rtmw", {})
+        det_rel = m.get("det_model") or p.get("rtmpose", {}).get("det_model", "")
+        return RTMWBackend(
+            resolve(cfg, m["model"]),
+            resolve(cfg, det_rel),
+            joints=list(cfg["skeleton"]["joints"]),
+            skeleton={"rtmpose_map": cfg["skeleton"]["rtmw_map"]},
+            model_input_size=tuple(m.get("model_input_size", (192, 256))),
+            det_input_size=tuple(m.get("det_input_size", (416, 416))),
+            det_every=m.get("det_every", 10),
+            threads=resolve_threads(cfg["bench"].get("threads", 4)),
+            keypoint_thr=m.get("keypoint_thr", 0.3),
+            person=person,
+            person_cfg=pcfg,
+        )
+    raise ValueError(f"unknown pose2d.backend '{backend}' (supported: mediapipe, rtmpose, rtmw)")
 
 
 def detect_people(cfg: dict, video: str | Path, frame: int = 0,
@@ -445,7 +463,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         parents_l = [joints_l.index(skel_cfg["parents"][j]) if skel_cfg["parents"][j] != -1 else -1
                      for j in joints_l]
         lf_cfg = cfg["pose2d"].get("lifter", {})
-        lf_on = bool(lf_cfg.get("enabled", False)) or (backend_name == "rtmpose_lifter")
+        lf_on = bool(lf_cfg.get("enabled", False)) or backend_name in ("rtmpose_lifter", "rtmw_lifter")
         lf_kind = str(lf_cfg.get("kind", "motionbert_lite")) if lf_on else "pinhole"
         if lf_kind == "pinhole":
             lf_kind = "motionbert_lite" if lf_on else "pinhole"
@@ -664,7 +682,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     )
     res.backend = "rtmpose-s" if used_fallback else backend.name
     if need_lift and res_lifter is not None:
-        res.backend = "rtmpose+" + str(res_lifter.get("lifter", ""))
+        res.backend = backend.name + "+" + str(res_lifter.get("lifter", ""))
         res.lifter_report = res_lifter
     res.video = str(video)
     res.cleanup_stats = stats_2d
@@ -745,6 +763,9 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         # 2D hips + apparent body scale -> approximate root X/Z path
         joints = list(skel_cfg["joints"])
         idx = {n: i for i, n in enumerate(joints)}
+        _parents = skel_cfg.get("parents", {})
+        _bp = [joints.index(_parents[j]) if _parents.get(j) not in (None, -1) else -1
+               for j in joints]
         rm = estimate_root_motion(
             result.keypoints2d, result.confidence, result.width, result.height,
             result.fps, idx, detected=result.detected,
@@ -754,6 +775,8 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
             smooth_beta=float(rm_cfg.get("smooth_beta", 0.01)),
             camera_motion_warn=float(rm_cfg.get("camera_motion_warn", 0.12)),
             world_axes=tuple(skel_cfg.get("world_axes", (0, -1, -2))),
+            bone_parents=_bp,
+            scale_min_valid_frac=float(rm_cfg.get("scale_min_valid_frac", 0.6)),
         )
         root_path = rm.path
         result.root_motion = rm.report
