@@ -147,9 +147,23 @@ def estimate_root_motion(keypoints2d: np.ndarray, confidence: np.ndarray,
     path = np.empty_like(x6)
     for k, a in enumerate(wa):
         path[:, k] = x6[:, abs(a)] * (-1.0 if a < 0 else 1.0)
-    # camera-motion hint: drift of the apparent body size over the clip
+    if not np.isfinite(path).all():
+        # last-resort guard: a NaN root makes BVH export fail outright;
+        # interpolate/zero the bad samples instead (root is approximate)
+        for k in range(path.shape[1]):
+            col = path[:, k]
+            finite = np.nonzero(np.isfinite(col))[0]
+            path[:, k] = _fill(col, finite) if len(finite) else 0.0
+    # Camera-motion hint: TREND of the apparent body size over the clip
+    # (median of the last decile vs the first decile, in time order).
+    # The previous p95-p5 spread measured gait oscillation, not drift:
+    # on 9 static-camera synthetic clips it reported 13-20% "camera may
+    # be moving" every time.  A zoom / subject approach is a trend; a
+    # walking gait is periodic and cancels between the deciles.
     sc_good = scale_px[good]
-    drift = float((np.percentile(sc_good, 95) - np.percentile(sc_good, 5)) / max(np.median(sc_good), 1e-6))
+    k = max(1, len(sc_good) // 10)
+    drift = float(abs(np.median(sc_good[-k:]) - np.median(sc_good[:k]))
+                  / max(np.median(sc_good), 1e-6))
     warning = None
     if drift > camera_motion_warn:
         warning = (f"Camera may be moving: apparent body size changes by {drift * 100:.0f}% "
@@ -183,6 +197,13 @@ def _median_filter(series: np.ndarray, k: int) -> np.ndarray:
 def _fill(series: np.ndarray, good_idx: np.ndarray) -> np.ndarray:
     out = series.copy()
     T = len(series)
+    # Only finite samples may anchor the interpolation.  The caller passes
+    # the frames where the SCALE is finite, but hip_x can be NaN on some of
+    # them (the median filter spreads finite scale into undetected frames);
+    # interpolating from a NaN anchor poisoned the whole root path with
+    # NaNs and BVH export then failed (sparse-detection clip, 70/300
+    # frames detected).
+    good_idx = np.asarray([i for i in good_idx if np.isfinite(series[i])], dtype=int)
     if len(good_idx) == 0:
         return np.zeros(T)
     for t in range(T):

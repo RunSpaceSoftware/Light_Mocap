@@ -75,14 +75,15 @@ def model_entries(cfg: dict | None = None, only: str | None = None) -> list[dict
     out: list[dict] = []
 
     def add(name: str, group: str, rel: str, url: str, *, zip_: bool = False,
-            optional: bool = False, check_only: bool = False) -> None:
+            optional: bool = False, check_only: bool = False,
+            fallback_url: str = "") -> None:
         if only not in (None, group):
             return
         if not rel:
             return
         out.append({"name": name, "group": group, "path": resolve(cfg, rel),
-                    "url": url, "zip": zip_, "optional": optional,
-                    "check_only": check_only})
+                    "url": url, "fallback_url": fallback_url, "zip": zip_,
+                    "optional": optional, "check_only": check_only})
 
     add("mediapipe", "mediapipe", mp["model"], mp["model_url"])
     add("hand landmarker", "hands", hd.get("model", ""), hd.get("model_url", ""))
@@ -98,8 +99,13 @@ def model_entries(cfg: dict | None = None, only: str | None = None) -> list[dict
         add("rtmpose-s", "rtmpose", rb.get("model_fallback", ""), rb.get("model_fallback_url", ""),
             zip_=True, optional=True)
     if rw:
+        # model_fallback_url is a mirror of the SAME model (the OpenMMLab
+        # RTMW zip 404s; the Hugging Face mirror in the config works).
+        # Note pose2d.rtmpose.model_fallback_url means something else: the
+        # smaller RTMPose-s model entry above, not a download mirror.
         add("rtmw-l", "rtmpose", rw.get("model", ""), rw.get("model_url", ""),
-            zip_=True, optional=True)
+            zip_=True, optional=True,
+            fallback_url=rw.get("model_fallback_url", ""))
     if lf:
         add("MotionBERT-Lite", "lifter", lf.get("model", ""), lf.get("model_url", ""),
             optional=True, check_only=True)
@@ -163,15 +169,25 @@ def download_models(cfg: dict | None = None, only: str | None = None,
             log(msg)
             results.append({**e, "status": "present", "message": msg})
             continue
-        log(f"{e['name']}: downloading {e['url']}")
-        try:
-            if e["zip"]:
-                _download_onnx_from_zip(e["url"], dest, log=log)
-            else:
-                _download(e["url"], dest, log=log)
-            results.append({**e, "status": "downloaded", "message": f"{e['name']}: downloaded"})
-        except Exception as exc:  # noqa: BLE001 - report every model, keep going
-            msg = f"{e['name']}: FAILED: {exc}"
+        urls = [e["url"]] + ([e["fallback_url"]] if e.get("fallback_url") else [])
+        last_exc: Exception | None = None
+        for i, url in enumerate(urls):
+            log(f"{e['name']}: downloading {url}" + (" (mirror)" if i else ""))
+            try:
+                if e["zip"]:
+                    _download_onnx_from_zip(url, dest, log=log)
+                else:
+                    _download(url, dest, log=log)
+                results.append({**e, "status": "downloaded",
+                                "message": f"{e['name']}: downloaded"})
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001 - report every model, keep going
+                last_exc = exc
+                if i + 1 < len(urls):
+                    log(f"{e['name']}: {exc}; trying mirror")
+        if last_exc is not None:
+            msg = f"{e['name']}: FAILED: {last_exc}"
             log(msg)
             results.append({**e, "status": "failed", "message": msg})
             ok = False

@@ -182,6 +182,7 @@ class RunResult:
     rest_pose_report: dict = field(default_factory=dict)  # BVH rest pose used (tpose | frame0)
     export_report: dict = field(default_factory=dict)   # write_export report (files, read-back)
     person_report: dict = field(default_factory=dict)   # person selection + identity continuity
+    rotation_report: dict = field(default_factory=dict)  # exported-BVH rotation steps (flip check)
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -882,6 +883,9 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         "scale": float(out.get("scale", 1.0)),
         "axis_convention": str(out.get("axis_convention", "Y-up")),
         "base_name": None,
+        "max_step_deg": float(smooth_cfg.get("max_step_deg", 59.0)),
+        "cluster_degenerate_frac": float(
+            smooth_cfg.get("cluster_degenerate_frac", 0.35)),
     }
     exp_cfg = cfg.get("export") or {}
     export_opts.update({k: v for k, v in exp_cfg.items()
@@ -894,6 +898,37 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     report = write_export(result, fit, write_names, write_parents, skel.channels,
                           Path(out_path), export_opts,
                           fps=out.get("fps") or result.fps)
+    # Surface limb flips in the exported animation: a true local rotation
+    # step above the configured limit means the step cap was bypassed
+    # downstream (derived ankle/heel joints, M4, hand/head fit) or the
+    # tracked person changed.  Measured: clean clips max 8-38 deg/frame,
+    # feet-cropped/occluded clips 87-176 deg with NO warning before this.
+    bvh_files = [f["path"] for f in (report or {}).get("files", [])
+                 if f.get("kind") == "bvh"]
+    if bvh_files:
+        from .export.bvh import parse_bvh, rotation_steps_per_joint
+
+        d = parse_bvh(str(bvh_files[0]))
+        per_joint = rotation_steps_per_joint(d)
+        if per_joint.size:
+            limit = float(smooth_cfg.get("rotation_limit_deg", 60.0))
+            worst_t, worst_j = np.unravel_index(np.argmax(per_joint), per_joint.shape)
+            n_over = int((per_joint.max(axis=1) > limit).sum())
+            result.rotation_report = {
+                "max_step_deg": float(per_joint[worst_t, worst_j]),
+                "worst_frame": int(worst_t),
+                "worst_joint": d["names"][int(worst_j)],
+                "frames_over_limit": n_over,
+                "limit_deg": limit,
+            }
+            if n_over:
+                result.warnings.append(QualityWarning(
+                    f"Limb flip suspected: {d['names'][int(worst_j)]} rotates "
+                    f"{per_joint[worst_t, worst_j]:.0f} deg in one frame "
+                    f"(frame {int(worst_t)}; {n_over} frame(s) over the "
+                    f"{limit:.0f} deg limit). Check the preview around that "
+                    f"frame - feet/legs may be cropped, occluded or swapped.",
+                    category="rotation"))
     if stage:
         stage("export", 1.0)
     return Path(out_path)
@@ -928,7 +963,8 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
 
     opt = {"bvh": True, "glb": False, "retarget_map": True, "rest_pose": "tpose",
            "include_fingers": True, "root_motion": True, "scale": 1.0,
-           "axis_convention": "Y-up", "base_name": None}
+           "axis_convention": "Y-up", "base_name": None,
+           "max_step_deg": 59.0, "cluster_degenerate_frac": 0.35}
     opt.update(opts or {})
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -989,7 +1025,10 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
     # convention (a joint's rotation orients its children) for this rest
     # skeleton; the rigid-skeleton restriction changes the posed positions
     # slightly (see rest.to_standard) - report how much
-    w_euler = to_standard(euler, offsets, w_offsets, parents2, names2, channels)
+    w_euler = to_standard(euler, offsets, w_offsets, parents2, names2, channels,
+                          max_step_deg=opt.get("max_step_deg", 59.0),
+                          cluster_degenerate_frac=float(
+                              opt.get("cluster_degenerate_frac", 0.35)))
     if not opt["root_motion"]:
         root_tr = np.zeros((T, 3)) if root_tr is not None else None
     p_internal = internal_positions(euler, offsets, parents2, root_tr, channels)

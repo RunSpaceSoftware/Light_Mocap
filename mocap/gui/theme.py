@@ -292,11 +292,15 @@ def stylesheet() -> str:
         background: transparent;
         border: 1px solid transparent;
         color: {TEXT_MUTED};
-        padding: 6px 10px;
+        padding: 6px 7px;
     }}
     QPushButton#ghost:hover {{ background: {SURFACE_ALT}; color: {TEXT}; }}
+    /* horizontal padding kept tight: the transport row (7 buttons) sets
+       the centre column's minimum width, and at 13px/10px padding the
+       window minimum was 1391px on Linux font metrics - wider than a
+       1366x768 laptop screen */
     QPushButton#tool {{
-        padding: 5px 10px;
+        padding: 5px 7px;
         min-height: 16px;
         font-size: 12px;
     }}

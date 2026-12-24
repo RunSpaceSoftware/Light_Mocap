@@ -41,9 +41,12 @@ MEDIAPIPE_MODEL = resolve(load_config(), load_config()["pose2d"]["mediapipe"]["m
 RTM_DET = resolve(load_config(), load_config()["pose2d"]["rtmpose"]["det_model"])
 needs_mediapipe = pytest.mark.skipif(not MEDIAPIPE_MODEL.is_file(),
                                      reason="mediapipe model not downloaded")
+import importlib.util as _ilu
+
 needs_rtmpose = pytest.mark.skipif(
-    not (RTM_DET.is_file() and resolve(load_config(), load_config()["pose2d"]["rtmpose"]["model"]).is_file()),
-    reason="rtmpose / yolox models not downloaded")
+    not (RTM_DET.is_file() and resolve(load_config(), load_config()["pose2d"]["rtmpose"]["model"]).is_file())
+    or _ilu.find_spec("rtmlib") is None,
+    reason="rtmpose / yolox models not downloaded or rtmlib not installed")
 needs_clip = pytest.mark.skipif(not SYNTH.is_file(), reason="synthetic clip missing")
 
 # synthetic_walk: 640x720, the mannequin's centre is around (328, 274)
@@ -266,7 +269,7 @@ def test_cli_people_and_run_person(tmp_path, capsys):
 @needs_mediapipe
 @needs_clip
 def test_gui_shows_people_and_click_selects(tmp_path, monkeypatch, qtbot):
-    pytest.importorskip("PySide6")
+    pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
     from PySide6.QtWidgets import QMessageBox
 
     from mocap.gui.main_window import BatchItem, MainWindow

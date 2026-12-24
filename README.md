@@ -21,6 +21,8 @@ Requires Python 3.10+ (developed on 3.12), Windows/Linux/Mac.
 python -m pip install -e ".[dev,gui]"    # dev: pytest/pytest-qt/openvino; gui: PySide6-Essentials
 python scripts/download_models.py        # one-time, needs internet; writes models/
 python scripts/download_models.py --only rtmpose   # optional: RTMPose + YOLOX only
+# rtmlib (RTMPose/RTMW pre/post-processing, Apache-2.0, ONNX Runtime only)
+# is a declared dependency and installs with the project.
 ```
 
 Models are not committed (`models/` is gitignored).  `scripts/download_models.py`

@@ -326,3 +326,29 @@ def test_rtmw_map_derives_skeleton_and_mirror_passthrough():
     out2, _ = s._fix_lr_glitch(good.copy(), sc, None, 720, 640)
     assert np.allclose(out2, good)
     assert s._lr_flips == 0
+
+
+def test_rtmpose_backend_missing_rtmlib_error_is_actionable(monkeypatch):
+    """rtmlib is a declared dependency, but if it is missing/broken,
+    selecting RTMPose/RTMW must get a clear MocapError with the install
+    command, not a ModuleNotFoundError."""
+    import sys
+
+    import pytest
+
+    from mocap.errors import MocapError
+    from mocap.pose2d.rtmpose_backend import RTMPoseBackend
+
+    monkeypatch.setitem(sys.modules, "rtmlib", None)
+    with pytest.raises(MocapError, match="pip install rtmlib"):
+        RTMPoseBackend("pose.onnx", "det.onnx", ["pelvis"])
+
+
+def test_rtmlib_is_declared_dependency():
+    """Owner-approved 2026-12-25: rtmlib (Apache-2.0, ONNX-only) is a
+    declared runtime dependency so RTMPose/RTMW work on a fresh install."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert '"rtmlib' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "rtmlib" in (root / "THIRD_PARTY.md").read_text(encoding="utf-8")

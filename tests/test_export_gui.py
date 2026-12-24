@@ -333,7 +333,7 @@ def test_export_bvh_output_gltf_enabled_wins_over_config_export_glb_false(synth_
 
 # --------------------------------------------------------------- GUI
 def _gui():
-    pytest.importorskip("PySide6")
+    pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
     from PySide6.QtWidgets import QApplication, QMessageBox
     from mocap.gui.main_window import MainWindow
 

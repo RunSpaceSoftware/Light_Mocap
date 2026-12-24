@@ -136,3 +136,27 @@ def test_export_bvh_appends_root_motion_warning(gradient_video, tmp_path, monkey
     # calling again does not duplicate the warning
     export_bvh(r, _cfg(), out)
     assert sum("Camera may be moving" in str(w) for w in r.warnings) == 1
+
+
+def test_export_bvh_warns_on_limb_flip(gradient_video, tmp_path, monkeypatch):
+    """A true local rotation step over rotation_limit_deg in the exported
+    BVH (measured 87-176 deg on feet-cropped/occluded clips, previously
+    with no warning at all) must surface as a quality warning naming the
+    joint and frame."""
+    from mocap.pipeline import export_bvh
+
+    monkeypatch.setattr("mocap.pipeline.make_backend", lambda cfg: _Stub())
+    r = run_pipeline(gradient_video, _cfg())
+
+    def fake_steps(d):
+        steps = np.zeros((r.n_frames, len(d["names"])))
+        steps[5, 3] = 170.0
+        return steps
+
+    monkeypatch.setattr("mocap.export.bvh.rotation_steps_per_joint", fake_steps)
+    export_bvh(r, _cfg(), tmp_path / "out.bvh")
+    assert r.rotation_report["max_step_deg"] == 170.0
+    assert r.rotation_report["worst_frame"] == 5
+    assert r.rotation_report["frames_over_limit"] == 1
+    msgs = [str(w) for w in r.warnings]
+    assert any("Limb flip suspected" in m and "frame 5" in m for m in msgs), msgs

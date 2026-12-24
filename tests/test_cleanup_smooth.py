@@ -237,6 +237,58 @@ def test_camera_motion_warning_triggers_when_body_scale_drifts():
     assert rm.report["drift"] > 0.12
 
 
+def test_camera_motion_warning_ignores_gait_oscillation():
+    """Apparent body size oscillating +-10% with the gait (static camera,
+    walking in place) is not camera motion.  The old p95-p5 spread metric
+    fired on 9/9 static-camera synthetic clips (13-20%); the drift metric
+    is now the first-vs-last-decile trend."""
+    from mocap.rootmotion import estimate_root_motion
+
+    T = 180
+    kp = np.zeros((T, 8, 2))
+    conf = np.ones((T, 8))
+    for t in range(T):
+        s = 100.0 * (1.0 + 0.10 * np.sin(2 * np.pi * t / 30.0))
+        kp[t, :, 0] = 320
+        kp[t, :, 1] = np.linspace(50 * s / 100, 50 * s / 100 + s, 8)
+    rm = estimate_root_motion(kp, conf, 640, 480, 30.0, {}, detected=np.ones(T, bool))
+    assert rm.report["drift"] < 0.12
+    assert rm.report["warning"] is None
+
+
+def test_root_motion_finite_with_sparse_detection():
+    """Regression: detection on only ~1 frame in 4 (real 1894 clip, 70/300
+    frames) produced a NaN root path and BVH export failed with 'root
+    translation contains NaN'.  The median filter spreads finite scale
+    into undetected frames where hip_x is NaN, and _fill interpolated
+    from those NaN anchors."""
+    from mocap.config import load_config
+    from mocap.rootmotion import estimate_root_motion
+
+    cfg = load_config()
+    skel = cfg["skeleton"]
+    joints = list(skel["joints"])
+    idx = {n: i for i, n in enumerate(joints)}
+    parents = [joints.index(skel["parents"][j]) if skel["parents"][j] != -1 else -1
+               for j in joints]
+    T, J = 120, len(joints)
+    base = np.zeros((J, 2))
+    ys = {"pelvis": 260, "spine": 215, "thorax": 170, "neck": 130, "head": 95,
+          "l_hip": 260, "r_hip": 260, "l_knee": 390, "r_knee": 390,
+          "l_ankle": 520, "r_ankle": 520, "l_shoulder": 175, "r_shoulder": 175,
+          "l_elbow": 260, "r_elbow": 260, "l_wrist": 330, "r_wrist": 330}
+    for n, y in ys.items():
+        base[idx[n]] = [480 + (30 if n.startswith("l") else -30), y]
+    kp = np.tile(base, (T, 1, 1))
+    conf = np.ones((T, J))
+    detected = np.zeros(T, bool)
+    detected[::4] = True
+    detected[40:80] = False          # long gap in the middle too
+    rm = estimate_root_motion(kp, conf, 960, 540, 30.0, idx,
+                              detected=detected, bone_parents=parents)
+    assert np.isfinite(rm.path).all()
+
+
 def test_root_motion_stable_when_leg_confidence_decays():
     """DOOOOM regression: legs/ankles drop below the confidence gate for a
     stretch while the subject stands still.  The y-span estimator collapses

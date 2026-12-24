@@ -21,7 +21,7 @@ if sys.platform.startswith("win"):
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-pytest.importorskip("PySide6")
+pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from mocap.config import load_config, resolve  # noqa: E402

@@ -303,3 +303,46 @@ def test_export_standard_writer_and_report(tmp_path):
     est = parse_bvh(str(tmp_path / "tpose_Z-up.bvh"))
     P = fk_from_parsed(est)
     assert float(P[:, 0, 2].mean()) > 0.5
+
+
+def test_cluster_repair_interpolates_degenerate_ankle_frames():
+    """Cropped/occluded feet: heel/toe landmarks collapse near-collinear,
+    the Kabsch ankle twist is unconstrained and flips ~176 deg in one
+    frame (measured feet_cropped/legs_occluded synthetic clips).
+    Degenerate frames must be interpolated, not Kabsch-trusted."""
+    from mocap.export.rest import _repair_cluster_sequence
+    from mocap.skeleton.smoothing import rotation_step_deg
+
+    T = 40
+    Q = np.tile(np.eye(3), (T, 1, 1))
+    flip = np.diag([1.0, -1.0, -1.0])          # 180 deg about X
+    Q[18:23] = flip
+    degenerate = np.zeros(T, dtype=bool)
+    degenerate[18:23] = True
+    out = _repair_cluster_sequence(Q, degenerate, max_step_deg=59.0)
+    assert rotation_step_deg(out).max() < 1.0   # held/interpolated, no flip
+    # without the degenerate mask the step cap alone still bounds the flip
+    capped = _repair_cluster_sequence(Q, np.zeros(T, dtype=bool),
+                                      max_step_deg=59.0)
+    assert rotation_step_deg(capped).max() <= 59.5
+
+
+def test_to_standard_caps_exported_local_steps():
+    """The exported standard locals must respect the same per-frame step
+    budget as the internal fit, even when a cluster joint's children
+    flip direction abruptly (ankle heel/toe swap)."""
+    from mocap.skeleton.smoothing import rotation_step_deg
+    from mocap.skeleton.rotations import euler_to_matrix
+
+    names = ["pelvis", "r_ankle", "r_heel", "r_toe"]
+    parents = [-1, 0, 1, 1]
+    offsets = np.array([[0.0, 0.0, 0.0], [0.0, -0.4, 0.0],
+                        [0.0, -0.04, -0.01], [0.0, -0.04, 0.13]])
+    T = 40
+    euler = np.zeros((T, 4, 3))
+    # heel/toe internal rotations yaw-flip for a few frames (garbage foot)
+    euler[18:23, 2, 2] = np.radians(170.0)     # ZXY: column 2 = Y yaw
+    euler[18:23, 3, 2] = np.radians(170.0)
+    eu = to_standard(euler, offsets, offsets, parents, names, "ZXY")
+    steps = rotation_step_deg(euler_to_matrix(eu, "ZXY"))
+    assert steps.max() <= 59.5

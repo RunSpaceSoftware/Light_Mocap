@@ -81,6 +81,40 @@ def test_download_models_reports_failure_without_raising(tmp_path):
     assert not (tmp_path / "x.task").exists()
 
 
+def test_download_models_falls_back_to_mirror_url(tmp_path):
+    """Regression: the RTMW primary URL 404s and the config mirror
+    (pose2d.rtmw.model_fallback_url) was never used.  A failed primary
+    download must retry the mirror; both failing still reports failed."""
+    cfg = load_config()
+    src = tmp_path / "mirror.bin"
+    src.write_bytes(b"mirror-bytes")
+    dest = tmp_path / "models" / "m.onnx"
+    ents = [{"name": "rtmw-l", "group": "rtmpose", "path": dest,
+             "url": (tmp_path / "missing.zip").as_uri(),
+             "fallback_url": src.as_uri(), "zip": False,
+             "optional": True, "check_only": False}]
+    lines: list[str] = []
+    res = download_models(cfg, entries=ents, log=lines.append)
+    assert res["ok"] is True and res["results"][0]["status"] == "downloaded"
+    assert dest.read_bytes() == b"mirror-bytes"
+    assert any("trying mirror" in t for t in lines)
+    # both URLs broken -> failed, no partial file left behind
+    dest2 = tmp_path / "models" / "m2.onnx"
+    ents[0] = {**ents[0], "path": dest2,
+               "fallback_url": (tmp_path / "also_missing.bin").as_uri()}
+    res2 = download_models(cfg, entries=ents, log=lambda *_a: None)
+    assert res2["ok"] is False and res2["results"][0]["status"] == "failed"
+    assert not dest2.exists()
+
+
+def test_rtmw_entry_carries_config_mirror():
+    cfg = load_config()
+    rtmw = [e for e in model_entries(cfg) if e["name"] == "rtmw-l"]
+    assert len(rtmw) == 1
+    assert rtmw[0]["fallback_url"] == cfg["pose2d"]["rtmw"]["model_fallback_url"]
+    assert rtmw[0]["fallback_url"] != rtmw[0]["url"]
+
+
 def test_check_only_entry_reports_missing(tmp_path):
     cfg = load_config()
     ents = [{"name": "MotionBERT-Lite", "group": "lifter", "path": tmp_path / "m.onnx",
@@ -103,7 +137,7 @@ def test_missing_models_lists_only_missing_downloadables(tmp_path):
 
 
 def test_gui_first_run_dialog_lists_missing_models(tmp_path, monkeypatch):
-    pytest.importorskip("PySide6")
+    pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QMessageBox
 

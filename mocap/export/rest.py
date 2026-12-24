@@ -203,9 +203,94 @@ def _clusters(parents: list[int]) -> dict[int, tuple[int, ...]]:
     return out
 
 
+def _svd_ratio(D: np.ndarray) -> np.ndarray:
+    """Second/largest singular value of offset clusters D (..., K, 3).
+
+    Near 0 when the child offsets are near-collinear: the cluster rotation
+    about that line (twist) is then unconstrained by the data, which is how
+    a cropped/occluded foot (heel and toe landmarks collapsing onto one
+    line, measured heel-toe angle 31 -> 3 deg at confidence ~0.15-0.3 on
+    the feet-cropped synthetic clip) made the Kabsch ankle rotation flip
+    by up to 176 deg in one frame."""
+    D = np.asarray(D, dtype=np.float64)
+    if D.shape[-2] < 2:
+        return np.zeros(D.shape[:-2])
+    sv = np.linalg.svd(D, compute_uv=False)
+    return sv[..., 1] / np.maximum(sv[..., 0], 1e-12)
+
+
+def _cap_rotation_steps(R: np.ndarray, max_step_deg: float) -> np.ndarray:
+    """Forward/backward SLERP cap on per-frame geodesic steps of rotation
+    sequences R (T, ..., 3, 3); steps above `max_step_deg` are spread over
+    neighbouring frames instead of happening in one frame."""
+    from ..skeleton.smoothing import align_sign, matrix_from_quat, quat_from_matrix, slerp
+
+    q = align_sign(quat_from_matrix(R), 0)
+    T = q.shape[0]
+    if T < 2:
+        return R
+    lim = np.radians(float(max_step_deg))
+    for _ in range(2):
+        for t in range(1, T):
+            dot = np.clip(np.abs(np.sum(q[t] * q[t - 1], axis=-1)), 0.0, 1.0)
+            ang = 2.0 * np.arccos(dot)
+            over = ang > lim
+            if over.any():
+                frac = np.where(over, lim / np.maximum(ang, 1e-9), 1.0)
+                q[t] = np.where(over[..., None], slerp(q[t - 1], q[t], frac), q[t])
+        for t in range(T - 2, -1, -1):
+            dot = np.clip(np.abs(np.sum(q[t] * q[t + 1], axis=-1)), 0.0, 1.0)
+            ang = 2.0 * np.arccos(dot)
+            over = ang > lim
+            if over.any():
+                frac = np.where(over, lim / np.maximum(ang, 1e-9), 1.0)
+                q[t] = np.where(over[..., None], slerp(q[t + 1], q[t], frac), q[t])
+    return matrix_from_quat(q)
+
+def _repair_cluster_sequence(Qj: np.ndarray, degenerate: np.ndarray,
+                             max_step_deg: float | None) -> np.ndarray:
+    """Continuity repair for one cluster joint's world rotations Qj (T,3,3).
+
+    Frames whose child-offset cluster is degenerate (near-collinear, twist
+    unconstrained) get their rotation SLERP-interpolated between the
+    nearest well-conditioned neighbours (edge runs hold the nearest good
+    frame) instead of trusting the Kabsch result there.  A despike pass
+    and a forward/backward step cap in quaternion space then bound any
+    remaining one-frame jump to `max_step_deg`, the same budget the
+    fitter applies to internal local rotations -- the standard-convention
+    cluster rotation previously bypassed that cap entirely."""
+    from ..skeleton.smoothing import (align_sign, despike_quat, matrix_from_quat,
+                                      quat_from_matrix, slerp)
+
+    T = Qj.shape[0]
+    if T < 2:
+        return Qj
+    q = align_sign(quat_from_matrix(Qj), 0)
+    good = ~np.asarray(degenerate, dtype=bool)
+    if good.any() and not good.all():
+        idx = np.nonzero(good)[0]
+        for t in np.nonzero(~good)[0]:
+            before = idx[idx < t]
+            after = idx[idx > t]
+            if len(before) and len(after):
+                a, b = int(before[-1]), int(after[0])
+                q[t] = slerp(q[a], q[b], np.asarray((t - a) / (b - a)))
+            elif len(before):
+                q[t] = q[int(before[-1])]
+            else:
+                q[t] = q[int(after[0])]
+        q = align_sign(q, 0)
+    if max_step_deg and max_step_deg > 0:
+        q = despike_quat(q, max_step_deg=float(max_step_deg))
+        return _cap_rotation_steps(matrix_from_quat(align_sign(q, 0)),
+                                   float(max_step_deg))
+    return matrix_from_quat(q)
+
 def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray,
                 parents: list[int], names: list[str], channels: str = "ZXY",
-                head_name: str | None = "head") -> np.ndarray:
+                head_name: str | None = "head",
+                max_step_deg: float | None = 59.0,
+                cluster_degenerate_frac: float = 0.35) -> np.ndarray:
     """Re-express internal ("own-rotation") local rotations as STANDARD BVH
     local rotations for the rest skeleton `rest_offsets` (parent-relative,
     same units as `offsets`).
@@ -223,7 +308,12 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
     (T, J, 3) in `channels` order, continuous in time (unwrap_euler).
 
     `names` are used to find the head joint (`head_name` keeps the internal
-    head orientation).
+    head orientation).  Cluster joints (root, thorax, ankles, ...) get the
+    continuity repair of `_repair_cluster_sequence`: frames whose child
+    cluster is near-collinear (singular-value ratio below
+    `cluster_degenerate_frac` of the rest cluster's ratio) are interpolated
+    instead of Kabsch-fitted, and the world-rotation step is capped at
+    `max_step_deg` (None disables the cap/despike, not the interpolation).
     """
     from ..skeleton.rotations import euler_to_matrix, matrix_to_euler, unwrap_euler
 
@@ -267,6 +357,12 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
             D = D / np.maximum(nD, 1e-12) * nF[None]
             for t in range(T):
                 Q[t, j] = _kabsch(Fv, D[t])
+            rest_ratio = float(_svd_ratio(Fv[None])[0])
+            if rest_ratio > 1e-6:
+                degenerate = _svd_ratio(D) < float(cluster_degenerate_frac) * rest_ratio
+            else:
+                degenerate = np.zeros(T, dtype=bool)
+            Q[:, j] = _repair_cluster_sequence(Q[:, j], degenerate, max_step_deg)
         else:
             Q[:, j] = W[:, j] @ A[j]
     # remaining joints: head keeps the internal head orientation; a parent
@@ -293,6 +389,12 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
     for j in range(J):
         par = parents[j]
         Lp[:, j] = Q[:, j] if par < 0 else np.matmul(np.swapaxes(Q[:, par], -1, -2), Q[:, j])
+    if max_step_deg and max_step_deg > 0:
+        # The standard local rotations are what the BVH/glTF actually carry;
+        # cap their steps at the same budget the fitter applies internally,
+        # so the conversion (cluster Kabsch, parent/child recombination)
+        # cannot reintroduce a >limit one-frame flip in the exported file.
+        Lp = _cap_rotation_steps(Lp, float(max_step_deg))
     eu_raw, fl = matrix_to_euler(Lp, channels, return_flips=True)
     return unwrap_euler(eu_raw, channels, flips=fl)
 

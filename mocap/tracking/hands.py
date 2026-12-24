@@ -391,7 +391,13 @@ class HandTracker:
 
     def _init_rtmpose(self, cfg: dict) -> None:
         from ..config import resolve
-        from rtmlib import RTMPose
+        try:
+            from rtmlib import RTMPose
+        except ImportError as exc:
+            raise MissingModelError(
+                "The RTMPose hand backend needs the 'rtmlib' package "
+                "(Apache-2.0, ONNX Runtime only), which is not installed. "
+                "Install it with: pip install rtmlib") from exc
 
         model_path = Path(resolve(cfg, self.cfg.get("rtmpose_model", "models/rtmpose_m_hand.onnx")))
         if not model_path.is_file():

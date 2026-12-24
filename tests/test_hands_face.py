@@ -969,7 +969,7 @@ def test_draw_hands_overlay_and_3d_fingers():
     assert out_f is not img
     assert np.any(np.all(out_f.reshape(-1, 3) == np.array(FACE_COLOR), axis=1))
     # skeleton view accepts the extended 64-joint skeleton and draws fingers
-    pytest.importorskip("PySide6")
+    pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
@@ -1045,7 +1045,7 @@ def test_tracking_model_status_and_missing_model_refusal(tmp_path):
     assert "Hands: ON (MODEL MISSING)" in tracking_model_message(st2)
     # GUI: header shows status, and the missing-model list drives the refusal
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6")
+    pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])

@@ -30,7 +30,7 @@ if sys.platform.startswith("win"):
 
 import pytest  # noqa: E402
 
-pytest.importorskip("PySide6")
+pytest.importorskip("PySide6.QtWidgets")  # QtWidgets, not PySide6: skip when system Qt libs (libEGL) are missing
 from PySide6.QtCore import QSize, Qt  # noqa: E402
 from PySide6.QtGui import QImage, QPixmap  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402

@@ -217,7 +217,22 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   `num_poses_select: 3`, which is slower per frame.  Measured only on two
   180-frame synthetic two-person test clips built from the real clips (plus
   tests), **provisional**; the GUI click selection was exercised in tests on
-  the synthetic clip, not by hand on a real multi-person video.
+  the synthetic clip, not by hand on a real multi-person video.  On a real
+  crowd clip (moonwalk, CC BY 3.0, provisional) auto selection tracked a
+  background person for roughly the first third before switching to the
+  dancer — on crowd clips, select the person explicitly.
+- Feet cropped out of frame or legs occluded collapse the heel/toe
+  landmarks near-collinear (measured heel-toe angle 31 -> 3 deg at
+  confidence ~0.15-0.3), which left the exported ankle rotation's twist
+  unconstrained and flipped it up to 176 deg in one frame.  The export
+  now repairs this: degenerate cluster frames are SLERP-interpolated
+  between well-conditioned neighbours and exported local rotation steps
+  are capped at `skeleton_fit.smooth.max_step_deg` (59 deg), so the
+  measured clips export with max step 59 deg (feet cropped, synthetic),
+  57 deg (legs occluded, synthetic) and no flip warning; the warning
+  remains as a safety net.  The foot orientation during cropped/
+  occluded stretches is interpolated, not measured -- treat it as
+  approximate.
 - Speed (Part D3) is measured on the cached 9000-frame 1080p synthetic stress
   result: `export_bvh` 221.9 -> 125.1 s (1.77x), `apply_hands` 84.5 -> 22.5 s,
   `apply_face` 15.8 -> 1.2 s, outputs identical.  Still slow: `camera_motion`

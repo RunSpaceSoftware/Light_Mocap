@@ -2,6 +2,129 @@
 
 One entry per design decision or measurement, newest first.
 
+## Ankle/heel flip repair at export (degenerate cluster interpolation + step cap)
+
+Owner-approved 2026-12-25 (repair, not just warn).  Diagnosis: the
+internal fit already caps local rotation steps at 59 deg, but the
+standard-convention conversion (`export/rest.to_standard`) Kabsch-fits
+multi-child cluster joints (ankle = heel+toe) per frame with no
+continuity constraint.  When feet are cropped/occluded the heel/toe
+landmarks collapse near-collinear (feet-cropped synthetic clip:
+heel-toe angle 31 -> 3 deg, confidence 0.15-0.3, toe length jumping
+0.11 -> 0.19 m), the Kabsch twist about the foot line is unconstrained,
+and the exported r_ankle/r_heel/r_toe flipped 176/176/176 deg in one
+frame (legs-occluded: 156/157/156 deg).
+
+Repair, in `to_standard`: (1) frames whose child-cluster
+singular-value ratio drops below `skeleton_fit.smooth.
+cluster_degenerate_frac` (0.35) of the rest cluster's ratio are
+SLERP-interpolated between the nearest well-conditioned neighbours
+instead of Kabsch-trusted; (2) cluster world rotations get a despike +
+forward/backward quaternion step cap; (3) the final standard local
+rotations (what BVH/glTF carry) are capped at the same
+`smooth.max_step_deg` budget (59 deg) as the internal fit.
+
+Measured before -> after (MediaPipe, this VM; synthetic = synthetic
+only, moonwalk/annabelle real = provisional; fit error = fit fidelity,
+unchanged because the internal fit is untouched):
+- feet_cropped (synthetic): max step 176.2 -> 59.0 deg, frames >60
+  deg 7 -> 0, flip warning gone, detection 180/180, fit 3.02 cm,
+  standard-vs-fit mean 0.99 -> 1.01 cm / max 4.69 -> 4.69 cm, floor
+  min Y -3.7 cm.
+- legs_occluded (synthetic): 156.8 -> 57.0 deg, frames >60 5 -> 0,
+  detection 179/180, fit 2.83 cm, standard-vs-fit mean 1.02 -> 1.03 cm
+  / max 4.31 -> 5.09 cm, floor min Y -4.6 cm.
+- base (synthetic, clean): unchanged, max step 28.3 deg, fit 2.45 cm,
+  standard-vs-fit 0.92 / 2.76 cm -- no degradation on clean motion.
+- moonwalk (real, provisional): ankle flip 156 -> 52 deg; the thorax
+  person-switch step 170.8 -> 59.0 deg (spread over frames), at the
+  cost of standard-vs-fit max deviation 15.3 -> 37.3 cm on the switch
+  frames (mean 1.30 -> 1.38 cm) -- the skeleton interpolates between
+  the two people instead of teleport-rotating.  Detection 269/270,
+  fit 3.53 cm.
+- annabelle (real, provisional): max step 175.2 -> 59.0 deg,
+  detection 70/300, fit 8.33 cm.
+
+Foot orientation during degenerate stretches is interpolated, not
+measured.  Regression tests: degenerate-cluster interpolation and the
+exported local step cap in `tests/test_export_rest.py`.
+
+## rtmlib declared as a runtime dependency (owner-approved)
+
+Owner approved 2026-12-25. `rtmlib>=0.0.16` is now in
+`pyproject.toml` dependencies, so a fresh `pip install -e .` gets the
+RTMPose/RTMW pre/post-processing wrapper without a manual step.
+Verified from the installed distribution metadata: rtmlib 0.0.16,
+Apache License 2.0 (matches the project licence), 68 kB wheel /
+~0.5 MB installed, requires numpy, onnxruntime, opencv-python,
+opencv-contrib-python and tqdm -- no PyTorch/CUDA/TensorFlow, ONNX
+Runtime only, no network at runtime. Note the transitive
+`opencv-contrib-python` (Apache-2.0) and `tqdm` (MPL-2.0/MIT) now
+install alongside `opencv-python`; recorded in `THIRD_PARTY.md`.
+The clear MocapError for a missing/broken rtmlib install is kept.
+`pip install -e .` + `pip check` clean in the test venv.
+
+## New-clip test pass (synthetic variants + 2 licensed real clips): 5 fixes
+
+Tested on Linux (not the Windows target; ~1.5 CPU VM) with the shipped
+synthetic clip, 9 generated synthetic variants (mirrored, rotated 8 deg,
+off-centre landscape, dark/low-contrast, noisy/compressed, 2x speed,
+small person, legs occluded, feet cropped — synthetic only) and 2 real
+clips with clear licences (moonwalk in a crowd, CC BY 3.0 via Wikimedia
+Commons, attribution RichKaz; Annabelle butterfly dance 1894, CC0).
+Only 2 valid real clips, so every real-clip conclusion is provisional.
+Fit error below is fit fidelity, not accuracy; no ground truth.
+
+Baseline suite on this machine: 245 passed, 2 failed, 2 skipped.
+After the fixes: **253 passed, 2 skipped** (8 new tests).
+
+Measured (MediaPipe heavy): synthetic variants detect 179-180/180,
+fit fidelity 1.54-3.02 cm, max rotation step 8.6-37.9 deg on clean
+variants. Moonwalk: 269/270 detected, fit 3.53 cm, but auto person
+selection tracked a background crowd member for roughly the first
+third (hybrid skeleton, legs stretched to the dancer), switching to the
+dancer around f98 with a 171 deg thorax step — use `--person`/GUI click
+on crowd clips. Annabelle: 70/300 detected (dress occludes legs),
+fit 8.33 cm — correctly warned as mostly-no-person. RTMPose (pinhole
+lift, lifter weights absent) and RTMW both ran end to end once rtmlib
+was installed; on the synthetic clip RTMW had the lowest 2D jitter
+(0.641 vs MediaPipe 1.029 %body) and fit error (1.39 vs 2.45 cm) —
+synthetic only, provisional.
+
+Fixes, each with regression tests:
+
+1. **RTMW model download was broken**: the OpenMMLab zip URL 404s and
+   `pose2d.rtmw.model_fallback_url` (HF mirror) was never read.
+   `download_models` now retries the mirror; verified live (129 MB
+   model, RTMW backend ran).
+2. **NaN root path / failed BVH export on sparse detection**
+   (Annabelle, 70/300): the scale median filter spreads finite scale
+   into undetected frames where hip_x is NaN and `_fill` interpolated
+   from NaN anchors. `_fill` anchors only on finite samples; final
+   path has a non-finite guard. Clip now exports with its warnings.
+3. **"Camera may be moving" false positive**: drift was the p95-p5
+   spread of apparent body size = gait oscillation; it fired at
+   13-20% on 9/9 static-camera synthetic clips. Drift is now the
+   first-vs-last-decile trend, same 12% config threshold. A 40% ramp
+   still warns; +-10% gait oscillation does not.
+4. **Silent limb flips**: feet-cropped clip exported a 176 deg
+   one-frame r_ankle rotation (7 frames >60 deg) with zero warnings;
+   legs-occluded 157 deg. `export_bvh` now measures true geodesic
+   steps of the written BVH and warns (joint + frame) above
+   `rotation_limit_deg`; `RunResult.rotation_report` has the numbers.
+5. **GUI minimum width 1391px on Linux fonts** (transport-row button
+   padding) overflowed 1366x768; padding tightened, layout tests pass
+   offscreen. GUI tests also skip cleanly when system Qt libs
+   (libEGL) are missing. **rtmlib missing** (bundled in the frozen
+   build, not a declared pip dependency) now gives an actionable
+   error instead of ModuleNotFoundError; declaring it in pyproject
+   (Apache-2.0, ONNX-only, verified 0.0.16) is proposed, not done.
+
+Still open / unverified: Windows + real GUI display, Blender/Mixamo
+import, lifter backends (weights absent, research-only), floor
+penetration of fit positions measured -4 to -9 cm on these clips,
+person-selection on crowd clips, accuracy (no ground truth).
+
 ## Arm lag, frozen legs, hand/arm offsets on DOOOOM.mp4 (label-swap repair + low-confidence rescue)
 
 Owner-reported ranges on `samples/real/DOOOOM.mp4`: arms lagging f91-108,

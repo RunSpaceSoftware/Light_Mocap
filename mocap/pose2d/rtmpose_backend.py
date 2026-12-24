@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..errors import MocapError
 from .base import FramePose, PoseBackend
 
 # Halpe-26 index helpers (left/right as defined by Halpe: the subject's own
@@ -117,7 +118,16 @@ class RTMPoseBackend(PoseBackend):
                  native_index: dict | None = None, native_kpt: int = 26,
                  wholebody: bool = False):
         import onnxruntime as ort
-        from rtmlib import RTMPose, YOLOX
+        try:
+            from rtmlib import RTMPose, YOLOX
+        except ImportError as exc:
+            # rtmlib is a declared dependency, but a broken/partial
+            # install can still land here.  Fail with an actionable
+            # message, not a traceback.
+            raise MocapError(
+                "The RTMPose/RTMW backend needs the 'rtmlib' package "
+                "(Apache-2.0, ONNX Runtime only), which is not installed. "
+                "Install it with: pip install rtmlib") from exc
 
         self._ort = ort
         self._RTMPose = RTMPose

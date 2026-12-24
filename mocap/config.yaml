@@ -436,6 +436,15 @@ skeleton_fit:
     window: 5
     polyorder: 2
     max_step_deg: 59         # hard cap on local rotation step per frame
+    # Standard-convention cluster joints (ankles: heel+toe children, thorax,
+    # root) are Kabsch-fitted at export; when the child offsets collapse
+    # near-collinear (cropped/occluded feet: heel-toe angle 31 -> 3 deg,
+    # confidence ~0.15-0.3) the twist is unconstrained and the exported
+    # ankle flipped up to 176 deg/frame, bypassing the cap above.  Frames
+    # whose cluster singular-value ratio drops below this fraction of the
+    # rest cluster's ratio are SLERP-interpolated between good neighbours,
+    # and the cluster world-rotation step is capped at max_step_deg.
+    cluster_degenerate_frac: 0.35
     # Euler continuity: per joint and frame the equivalent Euler triple
     # closest to the previous frame is written (primary and gimbal-lock
     # mirror solution, +-2*pi per channel), so a true rotation step within
