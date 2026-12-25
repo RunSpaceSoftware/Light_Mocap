@@ -44,7 +44,7 @@ mocap run walking.mp4 --person 420,310   # track the person at x,y (display pixe
 mocap bench walking.mp4                  # per-stage timing + peak RAM
 mocap preview walking.mp4 -o preview.mp4 # video | fitted skeleton, side by side
 mocap compare walking.mp4 -o compare_report.md   # MediaPipe vs RTMPose + 3D lifter
-mocap calibrate apose.mp4 --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json
+mocap calibrate apose.jpg --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json  # A-pose photo (or 2-3 photos / video)
 mocap run walking.mp4 --calibration me.json  # one-time per-person calibration (docs/CALIBRATION.md)
 mocap calibrate-bvh --out tmp/calibration   # BVH calibration set for checks
 mocap check-bvh file.bvh                 # independent second-parser FK check

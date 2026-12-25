@@ -1,7 +1,7 @@
 # Calibration intake (required, one-time per person)
 
-Before performance clips, each person sends **one calibration video plus
-tape measurements**.  The profile built from them is reused for every clip
+Before performance clips, each person sends **one A-pose calibration —
+photo(s) (easy default) or a video — plus tape measurements**.  The profile built from them is reused for every clip
 of that person.  Without a profile the app still runs, but with assumed
 proportions (1.6 m body height, bone lengths from the clip median) — scale,
 root depth and limb proportions are then estimates, not measurements.
@@ -26,30 +26,53 @@ Definitions live in one place (`mocap/calibration.py` `MEASUREMENTS`) and
 are copied into every profile, so if a definition should change (e.g. each
 finger separately) it changes there and in this table.
 
-### 2. A-pose calibration video (one-time)
+### 2. A-pose calibration photo(s) or video (one-time)
+
+A **photo is enough** — 2–3 photos of the same pose (medianed) are better
+than one, since a single detection can be off.  A held-pose video is
+optional and adds a stability check.
 
 - **Full body in frame**, head to feet with margin; hands and feet visible.
 - **A-pose**: feet about shoulder width, arms ~45° down from the torso
   (halfway between hanging and horizontal), elbows straight, palms
   forward, fingers extended.
-- **Hold still 3–5 seconds.** Static camera (tripod or propped phone),
-  plain background, even light, fitted clothing if possible.
+- Plain background, even light, fitted clothing if possible; camera at
+  about waist height, not tilted.  One person only.
 - Same camera and roughly the same distance/framing as the performance
-  clips, ideally.  One person only.
+  clips, ideally.
+- Video instead: hold still 3–5 seconds, static camera.
 
-The builder checks the pose (full-body visibility, arm angle, held-pose
-stability) and rejects unusable clips with a message saying what to fix.
+The builder checks the pose (full-body visibility, arm angle; held-pose
+stability for video) and rejects unusable photos/clips with a message
+saying what to fix.  Bad photos among good ones are dropped.  The profile
+records `"source": "photo" | "photos" | "video"` and flags the
+single-detection risk of photo profiles in its quality block.
 
 ## Use
 
 ```powershell
+mocap calibrate apose.jpg --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json
+mocap calibrate a1.jpg a2.jpg a3.jpg --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json
 mocap calibrate apose.mp4 --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json
 mocap run clip.mp4 --calibration me.json -o clip.bvh
 ```
 
 GUI: Settings → **Calibration (one-time per person)** — fill in the four
-measurements, *Create profile from A-pose video…*, or *Load…* an existing
+measurements, *Create profile from A-pose photo/video…* (pick 1–3 photos or one video), or *Load…* an existing
 profile.  Clear the profile field to go back to assumed proportions.
+
+### Interim: measurements only (no A-pose photo/video yet)
+
+```powershell
+mocap calibrate --measurements-only --height-cm 180 --arm-cm 60 --leg-cm 90 --finger-cm 8 -o me.json
+```
+
+Builds an interim profile (`"source": "measurements_only"`) from the tape
+alone: true height, arm/leg totals (split by the optional segment
+measurements, else typical ratios), and finger size are applied;
+shoulder/hip widths, torso/head/foot lengths and the floor reference stay
+clip-estimated (unset in the profile, not guessed).  Replace it with the
+full A-pose profile when the calibration photo/video is taken.
 
 ## What the profile contains and changes
 

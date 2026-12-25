@@ -768,7 +768,7 @@ class MainWindow(QMainWindow):
         fc.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.w_cal_profile = QLineEdit()
         self.w_cal_profile.setPlaceholderText("no profile (assumed proportions)")
-        self.w_cal_profile.setToolTip("Calibration profile JSON from an A-pose video + measurements. "
+        self.w_cal_profile.setToolTip("Calibration profile JSON from A-pose photo(s)/video + measurements. "
                                       "Empty = previous behaviour with assumed proportions.")
         btn_cal_pick = QPushButton("Load...")
         btn_cal_pick.clicked.connect(self._on_pick_calibration_profile)
@@ -789,9 +789,10 @@ class MainWindow(QMainWindow):
             w.setToolTip(tip + " (needed only to create a profile)")
             self.w_cal_meas[key] = w
             _add_row(fc, label, w)
-        self.btn_cal_create = QPushButton("Create profile from A-pose video...")
-        self.btn_cal_create.setToolTip("Pick the one-time A-pose calibration video; measurements above "
-                                       "are required. See docs/CALIBRATION.md for how to record it.")
+        self.btn_cal_create = QPushButton("Create profile from A-pose photo/video...")
+        self.btn_cal_create.setToolTip("Pick one-time A-pose photo(s) (1-3, easy default) or one "
+                                       "A-pose video; measurements above are required. "
+                                       "See docs/CALIBRATION.md for the pose spec.")
         self.btn_cal_create.clicked.connect(self._on_create_calibration)
         fc.addRow(self.btn_cal_create)
         form.addWidget(cal_box)
@@ -1348,21 +1349,23 @@ class MainWindow(QMainWindow):
             self.w_cal_profile.setText(f)
 
     def _on_create_calibration(self) -> None:
-        """Create a profile from an A-pose video + the measurement fields.
+        """Create a profile from A-pose photo(s)/video + measurement fields.
 
-        Runs the body pipeline on the (short) calibration clip; errors from
-        the pose checks are shown verbatim so the user knows how to
-        re-record (docs/CALIBRATION.md)."""
+        Errors from the pose checks are shown verbatim so the user knows
+        how to re-take/re-record (docs/CALIBRATION.md)."""
         meas = {k.replace("calib_", ""): float(w.value())
                 for k, w in self.w_cal_meas.items()}
         if any(v <= 0 for v in meas.values()):
             QMessageBox.warning(self, "Calibration",
                                 "Fill in height, arm, leg and finger measurements (cm) first.")
             return
-        video, _ = QFileDialog.getOpenFileName(
-            self, "A-pose calibration video", "",
-            "Videos (*.mp4 *.mov *.mkv *.avi *.webm)")
-        if not video:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "A-pose calibration photo(s) or video", "",
+            "A-pose photos or video (*.jpg *.jpeg *.png *.webp "
+            "*.mp4 *.mov *.mkv *.avi *.webm *.m4v);;"
+            "Photos (*.jpg *.jpeg *.png *.webp);;"
+            "Videos (*.mp4 *.mov *.mkv *.avi *.webm *.m4v)")
+        if not files:
             return
         out, _ = QFileDialog.getSaveFileName(self, "Save calibration profile",
                                              "calibration_profile.json",
@@ -1370,23 +1373,35 @@ class MainWindow(QMainWindow):
         if not out:
             return
         try:
-            from ..calibration import build_profile, save_profile
+            from ..calibration import (build_profile, classify_inputs,
+                                       detect_apose_photos, save_profile)
             from ..pipeline import run_pipeline
             cfg = gs.apply_settings(self.cfg, self.collect_settings())
             cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = False
             cfg["tracking"].setdefault("face", {})["enabled"] = False
-            result = run_pipeline(video, cfg)
             joints = list(cfg["skeleton"]["joints"])
             parents = [joints.index(cfg["skeleton"]["parents"][j])
                        if cfg["skeleton"]["parents"][j] != -1 else -1 for j in joints]
-            profile = build_profile(result.positions3d, joints, parents, meas,
-                                    confidence=result.confidence,
-                                    keypoints2d=result.keypoints2d,
-                                    image_size=(result.width, result.height),
-                                    source_video=Path(video).name,
-                                    cfg=cfg.get("calibration") or {})
+            kind = classify_inputs(files)
+            if kind in ("photo", "photos"):
+                P, conf, kp2d, size = detect_apose_photos(files, cfg)
+                profile = build_profile(P, joints, parents, meas,
+                                        confidence=conf, keypoints2d=kp2d,
+                                        image_size=size, source_type=kind,
+                                        source_files=[Path(f).name for f in files],
+                                        cfg=cfg.get("calibration") or {})
+            else:
+                result = run_pipeline(files[0], cfg)
+                profile = build_profile(result.positions3d, joints, parents, meas,
+                                        confidence=result.confidence,
+                                        keypoints2d=result.keypoints2d,
+                                        image_size=(result.width, result.height),
+                                        source_video=Path(files[0]).name,
+                                        source_type="video",
+                                        source_files=[Path(files[0]).name],
+                                        cfg=cfg.get("calibration") or {})
             save_profile(profile, out)
-        except Exception as exc:  # noqa: BLE001 - show the re-record guidance
+        except Exception as exc:  # noqa: BLE001 - show re-take guidance
             QMessageBox.warning(self, "Calibration failed", str(exc))
             self._append_log(f"[gui] calibration failed: {exc}")
             return

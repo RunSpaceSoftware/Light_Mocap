@@ -117,3 +117,108 @@ def test_fit_overrides_and_no_profile_regression():
     off = {n: np.linalg.norm(cal.offsets[IDX[n]]) for n in JOINTS}
     assert off["l_knee"] + off["l_ankle"] == pytest.approx(0.80, abs=0.005)
     assert off["l_elbow"] + off["l_wrist"] == pytest.approx(0.50, abs=0.005)
+
+
+def test_measurements_only_profile():
+    from mocap.calibration import build_measurements_only_profile
+    prof = build_measurements_only_profile(MEAS, name="interim")
+    assert prof["source"] == "measurements_only"
+    d = prof["derived"]
+    assert d["height_m"] == pytest.approx(1.80)
+    assert d["finger_m"] == pytest.approx(0.09)
+    # A-pose-derived fields stay unset, not guessed
+    assert d["shoulder_width_m"] is None and d["pelvis_height_m"] is None
+    bl = d["bone_lengths_m"]
+    # only arm/leg segments overridden; torso/head/widths stay clip-estimated
+    assert set(bl) == {"l_elbow", "l_wrist", "r_elbow", "r_wrist",
+                       "l_knee", "l_ankle", "r_knee", "r_ankle"}
+    assert bl["l_elbow"] + bl["l_wrist"] == pytest.approx(0.62)
+    assert bl["l_knee"] + bl["l_ankle"] == pytest.approx(0.92)
+    assert bl["l_elbow"] > bl["l_wrist"]  # upper arm is the longer segment
+    # explicit segment measurements win over the ratio split
+    prof2 = build_measurements_only_profile(
+        {**MEAS, "upper_arm_cm": 30.0, "forearm_cm": 32.0,
+         "thigh_cm": 50.0, "shin_cm": 42.0})
+    bl2 = prof2["derived"]["bone_lengths_m"]
+    assert bl2["l_elbow"] == pytest.approx(0.30)
+    assert bl2["l_ankle"] == pytest.approx(0.42)
+    # applies like a full profile (height + finger + overrides)
+    cfg = apply_profile(load_config(), prof)
+    assert cfg["root_motion"]["body_height_m"] == pytest.approx(1.80)
+    assert cfg["calibration"]["finger_m"] == pytest.approx(0.09)
+    with pytest.raises(CalibrationError, match="missing measurement"):
+        build_measurements_only_profile({"height_cm": 180})
+
+
+def test_photo_profile_single_and_multi():
+    # one photo = one detection; no held-pose stability requirement
+    prof = build_profile(apose(T=1, noise=0.0), JOINTS, PARENTS, MEAS,
+                         source_type="photo", source_files=["me.jpg"])
+    assert prof["source"] == "photo" and prof["source_files"] == ["me.jpg"]
+    assert prof["quality"]["single_detection_risk"] is True
+    assert prof["derived"]["shoulder_width_m"] == pytest.approx(0.42, abs=0.01)
+    # three photos medianed; one bad (arm down) is dropped, not fatal
+    good1, good2 = apose(T=1, noise=0.0), apose(T=1, noise=0.002, seed=3)
+    bad = apose(T=1, noise=0.0)
+    bad[:, IDX["l_elbow"]] = bad[:, IDX["l_shoulder"]] + (0, -0.31, 0)
+    bad[:, IDX["l_wrist"]] = bad[:, IDX["l_elbow"]] + (0, -0.31, 0)
+    prof3 = build_profile(np.concatenate([good1, bad, good2]), JOINTS, PARENTS,
+                          MEAS, source_type="photos",
+                          source_files=["a.jpg", "b.jpg", "c.jpg"])
+    assert prof3["source"] == "photos"
+    assert prof3["quality"]["good_frames"] == 2
+    assert prof3["derived"]["bone_lengths_m"]["l_knee"] == pytest.approx(0.46, abs=0.01)
+    # single bad photo rejected with re-take guidance
+    with pytest.raises(CalibrationError, match="re-take"):
+        build_profile(bad, JOINTS, PARENTS, MEAS, source_type="photo")
+    conf = np.full((1, len(JOINTS)), 0.1)
+    with pytest.raises(CalibrationError, match="not clearly visible"):
+        build_profile(apose(T=1), JOINTS, PARENTS, MEAS, confidence=conf,
+                       source_type="photo")
+
+
+def test_classify_inputs():
+    from mocap.calibration import classify_inputs
+    assert classify_inputs(["a.jpg"]) == "photo"
+    assert classify_inputs(["a.JPG", "b.png", "c.webp"]) == "photos"
+    assert classify_inputs(["a.mp4"]) == "video"
+    with pytest.raises(CalibrationError, match="not a mix"):
+        classify_inputs(["a.jpg", "b.mp4"])
+    with pytest.raises(CalibrationError, match="unsupported"):
+        classify_inputs(["a.gif"])
+    with pytest.raises(CalibrationError, match="no calibration"):
+        classify_inputs([])
+
+
+def test_detect_apose_photos_fake_backend(tmp_path, monkeypatch):
+    import cv2
+
+    import mocap.calibration as cal
+    from mocap.pose2d.base import FramePose
+
+    img = tmp_path / "apose.png"
+    cv2.imwrite(str(img), np.full((480, 640, 3), 128, np.uint8))
+    P = apose(T=1, noise=0.0)[0]
+    cam = P.copy(); cam[:, 1] *= -1; cam[:, 2] *= -1   # to camera space
+
+    class FakeBackend:
+        def detect(self, image, ts=0.0):
+            return FramePose(keypoints2d=np.zeros((len(JOINTS), 2)),
+                             confidence=np.ones(len(JOINTS)),
+                             keypoints3d=cam.copy())
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mocap.pipeline.make_backend", lambda cfg: FakeBackend())
+    pos, conf, kp, size = cal.detect_apose_photos([img], load_config())
+    assert pos.shape == (1, len(JOINTS), 3) and size == (640, 480)
+    assert np.allclose(pos[0], P, atol=1e-9)   # world axes round-trip
+    prof = build_profile(pos, JOINTS, PARENTS, MEAS, confidence=conf,
+                         source_type="photo", source_files=["apose.png"])
+    assert prof["derived"]["height_m"] == pytest.approx(1.80)
+    # unreadable / missing image errors say how to fix it
+    junk = tmp_path / "junk.jpg"; junk.write_bytes(b"not an image")
+    with pytest.raises(CalibrationError, match="could not read"):
+        cal.detect_apose_photos([junk], load_config())
+    with pytest.raises(CalibrationError, match="not found"):
+        cal.detect_apose_photos([tmp_path / "nope.jpg"], load_config())

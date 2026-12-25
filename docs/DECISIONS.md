@@ -2,6 +2,52 @@
 
 One entry per design decision or measurement, newest first.
 
+## A-pose calibration photo support (2026-12-25)
+
+Owner suggestion, approved on Telegram: a photo instead of a calibration
+video.  `mocap calibrate` now accepts 1-3 A-pose photos (jpg/png/webp,
+medianed, bad ones dropped if at least one is good) as the easy default,
+or one held-pose video as before; mixing is rejected.  Same pose checks
+(full-body visibility, arms ~45 deg) with re-take guidance; held-pose
+stability check is video-only.  Profile records source
+photo/photos/video + source_files and quality.single_detection_risk for
+photo profiles (one detection can skew proportions; 2-3 photos safer).
+GUI picker accepts photos + video.  Photo detection needs a native-3D
+backend (MediaPipe default); 2D-only backends get a clear error.
+Tests: synthetic single/multi-photo profiles, bad-photo drop/reject,
+classify, fake-backend image detection + unreadable-image errors.
+Unverified: a real A-pose photo end-to-end (owner's photo not sent yet),
+Windows GUI.
+
+## Measurements-only interim calibration profile (2026-12-25)
+
+Owner supplied tape measurements (height 180, arm 60, leg 90, finger
+8 cm; arm re-confirmed after a plausibility flag) but cannot record the
+A-pose video yet, and asked for a measurements-only preview run of
+DOOOOM.  Added `mocap calibrate --measurements-only`: interim profile
+(source="measurements_only") applying true height, arm/leg totals
+(segment measurements or typical splits 0.545/0.51), finger size;
+widths/torso/floor unset (null), staying clip-estimated until the
+A-pose profile replaces it.  Profile with his measurements kept outside
+git.
+
+DOOOOM before -> after (real, provisional, 1 clip, no GT; fit fidelity
+not accuracy): detection 230/230 both; exported arm total 43.9 -> 60.0
+cm and leg 79.8/77.6 -> 90.0/90.0 cm (exact measured; detector
+underestimates arm length badly on this clip even after height
+rescaling, 49.4 cm); middle finger chain 8.0/9.3 -> 8.0/8.0 cm;
+pelvis height 0.813 -> 0.925 m, head y max 1.44 -> 1.56 m (still below
+1.80 m: torso/head stay clip-estimated until A-pose); slide planted
+0.015/0.104 -> 0.015/0.100 m/s, floor min -0.57 -> -0.49 cm, body rot
+max 31.8 -> 31.1 deg, body accel p99 5.53 -> 6.05 m/s2, root path
+0.240 -> 0.283 m (slightly worse standing-still drift, provisional).
+Elbow angles unchanged (median within 0.1 deg): the 60 cm arm causes
+no visible elbow/forearm distortion in skeleton sheet or MakeHuman
+retarget renders.  Suite 277 passed, 2 skipped, 1 known
+flaky-under-load lifter test (passes alone).  A-pose still needed for
+widths, torso/head/foot lengths at true scale, floor reference, and
+his real segment splits.
+
 ## One-time calibration intake: A-pose + measurements (2026-12-25)
 
 Owner requirement (supersedes the earlier discussion-only hold): clips need

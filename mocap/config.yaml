@@ -505,7 +505,7 @@ skeleton_fit:
 # Correction 3: cheap root motion estimate (approximate!).  Root X/Z come
 # from the 2D hip position and the apparent body scale under a pinhole camera
 # with the configured horizontal FOV; the result is smoothed heavily.
-# One-time per-person calibration (docs/CALIBRATION.md): A-pose video +
+# One-time per-person calibration (docs/CALIBRATION.md): A-pose photo(s)/video +
 # tape measurements (height/arm/leg/finger, cm) -> profile JSON via
 # `mocap calibrate`, then `mocap run clip.mp4 --calibration profile.json`.
 # profile: null = no calibration, previous behaviour unchanged.

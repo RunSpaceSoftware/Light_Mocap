@@ -7,7 +7,9 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
 
 
 - Calibration (docs/CALIBRATION.md) fixes proportions/scale from a one-time
-  A-pose + tape measurements; it does not fix occlusion or depth ambiguity,
+  A-pose photo(s)/video + tape measurements; a single photo rests on one
+  detection (no held-pose stability check; 2-3 photos medianed are safer,
+  profile quality flags this); it does not fix occlusion or depth ambiguity,
   camera FOV is not derivable from one A-pose without camera distance, and
   wrong measurements actively hurt (a deliberately wrong test profile on
   DOOOOM worsened root path 0.24 -> 0.58 m; provisional, 1 real clip).

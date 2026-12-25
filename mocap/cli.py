@@ -267,8 +267,13 @@ def build_parser() -> argparse.ArgumentParser:
     cb.add_argument("--out", default="tmp/calibration", help="output folder")
     cb.set_defaults(func=cmd_calibrate_bvh)
 
-    cal = sub.add_parser("calibrate", help="one-time A-pose calibration: video + measurements (cm) -> profile JSON")
-    cal.add_argument("video", help="A-pose calibration video (docs/CALIBRATION.md)")
+    cal = sub.add_parser("calibrate", help="one-time A-pose calibration: photo(s) or video + measurements (cm) -> profile JSON")
+    cal.add_argument("inputs", nargs="*", help="A-pose photo(s) jpg/png/webp (1-3, medianed; "
+                     "easy default) OR one A-pose video (docs/CALIBRATION.md); "
+                     "omit with --measurements-only")
+    cal.add_argument("--measurements-only", action="store_true",
+                     help="interim profile from tape measurements alone, no A-pose "
+                     "photo/video yet (widths/floor/torso stay clip-estimated)")
     cal.add_argument("--height-cm", type=float, required=True, help="standing height, floor to top of head")
     cal.add_argument("--arm-cm", type=float, required=True, help="shoulder joint to wrist, arm straight")
     cal.add_argument("--leg-cm", type=float, required=True, help="hip joint to ankle, leg straight")
@@ -450,36 +455,69 @@ def cmd_calibrate_bvh(args) -> int:
 
 
 def cmd_calibrate(args) -> int:
-    """One-time calibration: A-pose video + tape measurements -> profile JSON."""
-    from .calibration import build_profile, save_profile
+    """One-time calibration: A-pose photo(s)/video + measurements -> profile."""
+    from .calibration import (CalibrationError, build_measurements_only_profile,
+                              build_profile, classify_inputs,
+                              detect_apose_photos, save_profile)
     from .pipeline import run_pipeline
 
     cfg = load_config(args.config)
-    src = Path(args.video)
-    if not src.is_file():
-        print(f"error: video file not found: {src}", file=sys.stderr)
-        return 2
-    # body pose only: hands/face add nothing to the profile and slow it down
-    cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = False
-    cfg["tracking"].setdefault("face", {})["enabled"] = False
-    result = run_pipeline(src, cfg)
-    joints = list(cfg["skeleton"]["joints"])
-    parents = fit_offsets_parents(cfg, joints)
     meas = {k: getattr(args, k) for k in
             ("height_cm", "arm_cm", "leg_cm", "finger_cm", "upper_arm_cm",
              "forearm_cm", "thigh_cm", "shin_cm", "hand_cm")}
-    profile = build_profile(
-        result.positions3d, joints, parents, meas,
-        confidence=result.confidence, keypoints2d=result.keypoints2d,
-        image_size=(result.width, result.height),
-        name=args.name or "", source_video=src.name,
-        cfg=cfg.get("calibration") or {})
+    if args.measurements_only:
+        profile = build_measurements_only_profile(
+            meas, name=args.name or "", cfg=cfg.get("calibration") or {})
+        out = save_profile(profile, args.out)
+        print(f"Wrote measurements-only calibration profile {out}")
+        print("  interim: height/arm/leg/finger from tape; shoulder/hip widths, "
+              "torso lengths and floor stay clip-estimated until an A-pose "
+              "photo/video replaces this profile (docs/CALIBRATION.md)")
+        print(f"Use it with:  mocap run <clip.mp4> --calibration {out}")
+        return 0
+    if not args.inputs:
+        print("error: give A-pose photo(s) or one A-pose video, or "
+              "--measurements-only for an interim profile from tape "
+              "measurements alone", file=sys.stderr)
+        return 2
+    try:
+        kind = classify_inputs(args.inputs)
+    except CalibrationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    srcs = [Path(p) for p in args.inputs]
+    for src in srcs:
+        if not src.is_file():
+            print(f"error: calibration file not found: {src}", file=sys.stderr)
+            return 2
+    # body pose only: hands/face add nothing to the profile and slow it down
+    cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = False
+    cfg["tracking"].setdefault("face", {})["enabled"] = False
+    joints = list(cfg["skeleton"]["joints"])
+    parents = fit_offsets_parents(cfg, joints)
+    if kind in ("photo", "photos"):
+        P, conf, kp2d, size = detect_apose_photos(srcs, cfg)
+        profile = build_profile(
+            P, joints, parents, meas, confidence=conf, keypoints2d=kp2d,
+            image_size=size, name=args.name or "", source_type=kind,
+            source_files=[s.name for s in srcs],
+            cfg=cfg.get("calibration") or {})
+    else:
+        result = run_pipeline(srcs[0], cfg)
+        profile = build_profile(
+            result.positions3d, joints, parents, meas,
+            confidence=result.confidence, keypoints2d=result.keypoints2d,
+            image_size=(result.width, result.height),
+            name=args.name or "", source_video=srcs[0].name,
+            source_type="video", source_files=[srcs[0].name],
+            cfg=cfg.get("calibration") or {})
     out = save_profile(profile, args.out)
     d, q = profile["derived"], profile["quality"]
     print(f"Wrote calibration profile {out}")
     print(f"  height {d['height_m'] * 100:.0f} cm, shoulder width {d['shoulder_width_m'] * 100:.1f} cm, "
           f"hip width {d['hip_width_m'] * 100:.1f} cm, pelvis height {d['pelvis_height_m'] * 100:.1f} cm")
-    print(f"  A-pose quality: {q['good_frames']}/{q['frames']} good frames, "
+    unit = "photos" if kind in ("photo", "photos") else "frames"
+    print(f"  A-pose quality ({kind}): {q['good_frames']}/{q['frames']} good {unit}, "
           f"pose wander {q['median_joint_std_m'] * 100:.1f} cm")
     print(f"Use it with:  mocap run <clip.mp4> --calibration {out}")
     return 0

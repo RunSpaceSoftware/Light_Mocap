@@ -1,8 +1,8 @@
-"""One-time per-person calibration intake (A-pose video + tape measurements).
+"""One-time per-person calibration intake (A-pose photo/video + measurements).
 
 Requirement (owner, 2026-12-25): before performance clips, the user sends
-ONE calibration video (A-pose, see docs/CALIBRATION.md) plus measurements
-in centimetres:
+ONE A-pose calibration -- a photo (easy default; 2-3 photos medianed is
+better than one), or a held-pose video -- plus measurements in centimetres:
 
   height_cm   standing height, floor to top of head
   arm_cm      shoulder joint to wrist, arm straight
@@ -34,6 +34,32 @@ from .errors import MocapError
 
 PROFILE_VERSION = 1
 
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+
+
+def classify_inputs(paths) -> str:
+    """'photo' | 'photos' | 'video' for calibration inputs; raise on mixes."""
+    paths = [Path(p) for p in paths]
+    if not paths:
+        raise CalibrationError("no calibration photo or video given")
+    kinds = []
+    for p in paths:
+        ext = p.suffix.lower()
+        if ext in IMAGE_EXTS:
+            kinds.append("photo")
+        elif ext in VIDEO_EXTS:
+            kinds.append("video")
+        else:
+            raise CalibrationError(
+                f"unsupported calibration file {p.name!r}: give A-pose photo(s) "
+                f"({', '.join(sorted(IMAGE_EXTS))}) or one video "
+                f"({', '.join(sorted(VIDEO_EXTS))})")
+    if "video" in kinds and len(paths) > 1:
+        raise CalibrationError("give either one A-pose video OR 1-3 A-pose "
+                               "photos, not a mix / multiple videos")
+    return "video" if kinds == ["video"] else ("photo" if len(paths) == 1 else "photos")
+
 # measurement name -> (min_cm, max_cm, definition shown to the user)
 MEASUREMENTS = {
     "height_cm": (80.0, 230.0, "standing height, floor to top of head"),
@@ -55,6 +81,11 @@ DEFAULTS = {
     "arm_angle_deg": 45.0,       # A-pose: upper arm this far from torso-down
     "arm_angle_tol_deg": 25.0,
     "max_joint_std_m": 0.03,     # held-pose stability (root-relative)
+    # measurements-only interim profile: segment split ratios when the
+    # optional segment measurements are not given (upper arm share of
+    # shoulder->wrist, thigh share of hip->ankle; typical adult values)
+    "upper_arm_share": 0.545,
+    "thigh_share": 0.51,
 }
 
 
@@ -109,12 +140,17 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
                   keypoints2d: np.ndarray | None = None,
                   image_size: tuple[int, int] | None = None,
                   name: str = "", source_video: str = "",
-                  cfg: dict | None = None) -> dict:
+                  cfg: dict | None = None, source_type: str = "video",
+                  source_files: list[str] | None = None) -> dict:
     """A-pose result (T,J,3) metres, Y-up, root-relative + measurements -> profile.
 
-    Raises CalibrationError with re-record guidance when the pose is not a
-    usable held A-pose (full body, feet+hands visible, arms ~45 deg down,
-    stable)."""
+    source_type "video": T held-pose frames, stability checked.
+    "photo"/"photos": T = 1..3 still detections, medianed; no stability
+    check (nothing held), bad photos are dropped if at least one is good,
+    and quality records the single-detection risk.
+    Raises CalibrationError with re-take/re-record guidance when the pose
+    is not a usable A-pose (full body, feet+hands visible, arms ~45 deg)."""
+    photo = source_type in ("photo", "photos")
     c = {**DEFAULTS, **(cfg or {})}
     meas = validate_measurements(measurements_cm)
     P = np.asarray(positions3d, dtype=np.float64)
@@ -125,19 +161,20 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
     missing = [n for n in need if n not in idx]
     if missing:
         raise CalibrationError(f"skeleton is missing joints {missing}; cannot calibrate")
-    if P.ndim != 3 or len(P) < int(c["min_frames"]):
+    if P.ndim != 3 or len(P) < (1 if photo else int(c["min_frames"])):
         raise CalibrationError(
             f"calibration clip too short ({0 if P.ndim != 3 else len(P)} frames); "
-            "record 3-5 seconds holding the A-pose still")
+            "record 3-5 seconds holding the A-pose still, or give A-pose photo(s)")
     T = len(P)
     conf = (np.ones((T, len(joints))) if confidence is None
             else np.asarray(confidence, dtype=np.float64))
     good = np.ones(T, dtype=bool)
     reasons = []
     vis = conf[:, [idx[n] for n in need]].min(axis=1) >= float(c["min_confidence"])
-    if vis.mean() < float(c["min_good_frac"]):
+    if vis.mean() < (1.0 if photo else float(c["min_good_frac"])):
         reasons.append("the full body (head, hands and feet) is not clearly visible "
-                       "in most frames - step back so head-to-feet fits with margin, "
+                       + ("in the photo" if photo else "in most frames")
+                       + " - step back so head-to-feet fits with margin, "
                        "keep hands away from the body, use plain background and good light")
     good &= vis
     # A-pose arm angle: upper arm vs torso-down direction, both sides
@@ -146,19 +183,25 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
         upper = P[:, idx[f"{side}_elbow"]] - P[:, idx[f"{side}_shoulder"]]
         ang = np.array([_angle_deg(upper[t], down[t]) for t in range(T)])
         ok = np.abs(ang - float(c["arm_angle_deg"])) <= float(c["arm_angle_tol_deg"])
-        if ok.mean() < float(c["min_good_frac"]):
+        if ok.mean() < (1.0 if photo else float(c["min_good_frac"])):
             reasons.append(f"the {side.upper()} arm is not in an A-pose (upper arm "
                            f"~{c['arm_angle_deg']:.0f} deg from the torso, palms forward); "
                            f"median angle was {np.nanmedian(ang):.0f} deg")
         good &= ok
-    if good.mean() < float(c["min_good_frac"]):
+    if photo:
+        if not good.any():
+            raise CalibrationError("calibration pose not usable: " + "; ".join(reasons)
+                                   + ". See docs/CALIBRATION.md and re-take the photo.")
+        # bad photos among good ones are dropped (median of the rest);
+        # quality below records how many were used
+    elif good.mean() < float(c["min_good_frac"]):
         raise CalibrationError("calibration pose not usable: " + "; ".join(reasons)
                                + ". See docs/CALIBRATION.md and re-record.")
     G = P[good]
-    # held-pose stability, root-relative
+    # held-pose stability, root-relative (video only; photos have no hold)
     rel = G - G[:, :1, :]
-    std = float(np.median(rel.std(axis=0)))
-    if std > float(c["max_joint_std_m"]):
+    std = float(np.median(rel.std(axis=0))) if len(G) > 1 else 0.0
+    if not photo and std > float(c["max_joint_std_m"]):
         raise CalibrationError(
             f"the pose moves too much (median joint wander {std * 100:.1f} cm); "
             "hold the A-pose still for the whole clip, camera fixed")
@@ -206,7 +249,9 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
         "version": PROFILE_VERSION,
         "name": name,
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "source_video": source_video,
+        "source": source_type,   # "photo" | "photos" | "video"
+        "source_files": source_files or ([source_video] if source_video else []),
+        "source_video": source_video if source_type == "video" else "",
         "measurements_m": meas,
         "measurement_definitions": {k: v[2] for k, v in MEASUREMENTS.items()},
         "derived": {
@@ -228,6 +273,12 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
             "good_frac": float(good.mean()),
             "median_joint_std_m": std,
             "raw_height_estimate_m": raw_height,
+            # a photo profile rests on 1-3 detections, not a held-pose
+            # median over seconds: one bad detection can skew proportions
+            "single_detection_risk": bool(photo),
+            "note": ("from A-pose photo(s): no held-pose stability check; "
+                     "2-3 photos medianed beat one" if photo else
+                     "from held A-pose video"),
         },
     }
     # FOV estimate: only if the person fills a known fraction... without the
@@ -240,6 +291,119 @@ def build_profile(positions3d: np.ndarray, joints: list[str], parents: list[int]
         profile["derived"]["apose_image_size"] = list(image_size)
         profile["derived"]["fov_deg"] = None  # needs camera distance; not guessed
     return profile
+
+
+def detect_apose_photos(paths, cfg: dict):
+    """Run the body pose backend on 1-3 A-pose photos.
+
+    Returns (positions3d (N,J,3) Y-up metres root-relative, confidence
+    (N,J), keypoints2d (N,J,2) px, image_size (w,h) of first photo) ready
+    for build_profile(source_type="photo"/"photos").  Raises
+    CalibrationError with re-take guidance on unreadable images or no
+    person found.  Needs a backend with native 3D (MediaPipe default)."""
+    import cv2
+
+    from .pipeline import make_backend
+
+    paths = [Path(p) for p in paths]
+    max_side = int((cfg.get("video") or {}).get("max_side", 960))
+    backend = make_backend(cfg)
+    pos, conf, kp2d, size = [], [], [], None
+    try:
+        for p in paths:
+            if not p.is_file():
+                raise CalibrationError(f"calibration photo not found: {p}")
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)  # honours EXIF rotation
+            if img is None:
+                raise CalibrationError(
+                    f"could not read {p.name} as an image; give a jpg/png/webp "
+                    "photo of the full-body A-pose (docs/CALIBRATION.md)")
+            h, w = img.shape[:2]
+            if max(h, w) > max_side:
+                s = max_side / max(h, w)
+                img = cv2.resize(img, (round(w * s), round(h * s)),
+                                 interpolation=cv2.INTER_AREA)
+            pose = backend.detect(img, 0.0)
+            if pose.keypoints3d is None:
+                raise CalibrationError(
+                    "photo calibration needs a backend with native 3D "
+                    "(pose2d.backend: mediapipe); the configured backend is 2D-only")
+            if not pose.detected():
+                raise CalibrationError(
+                    f"no person found in {p.name}; re-take full body head-to-feet "
+                    "with margin, plain background, good light (docs/CALIBRATION.md)")
+            if size is None:
+                size = (int(img.shape[1]), int(img.shape[0]))
+            pos.append(np.asarray(pose.keypoints3d, dtype=np.float64))
+            conf.append(np.asarray(pose.confidence, dtype=np.float64))
+            kp2d.append(np.asarray(pose.keypoints2d, dtype=np.float64))
+    finally:
+        backend.close()
+    P = np.stack(pos)
+    # camera space (x right, y down, z into scene) -> world Y-up, same
+    # one-time conversion as the pipeline (skeleton.world_axes)
+    axes = tuple(int(a) for a in cfg["skeleton"].get("world_axes", (0, -1, -2)))
+    P = P[:, :, [abs(a) for a in axes]]
+    for k, a in enumerate(axes):
+        if a < 0:
+            P[:, :, k] *= -1.0
+    return P, np.stack(conf), np.stack(kp2d), size
+
+
+def build_measurements_only_profile(measurements_cm: dict, name: str = "",
+                                    cfg: dict | None = None) -> dict:
+    """Interim profile from tape measurements alone (no A-pose video yet).
+
+    Only what the tape actually says is overridden: true height (scale /
+    root depth), arm and leg totals (split by the optional segment
+    measurements, else typical ratios), and finger size.  Everything the
+    A-pose would derive -- shoulder/hip widths, torso/head/foot bone
+    lengths, floor reference -- is left unset (None), so those stay at
+    the clip-median estimates until the A-pose video is supplied and a
+    full profile replaces this one.  Marked source="measurements_only".
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    meas = validate_measurements(measurements_cm)
+    lengths: dict[str, float] = {}
+
+    def split(total_key, seg_keys, joint_pair, share_key):
+        if all(k in meas for k in seg_keys):
+            seg = (meas[seg_keys[0]], meas[seg_keys[1]])
+        else:
+            share = float(c[share_key])
+            seg = (meas[total_key] * share, meas[total_key] * (1.0 - share))
+        for side in ("l", "r"):
+            lengths[f"{side}_{joint_pair[0]}"] = seg[0]
+            lengths[f"{side}_{joint_pair[1]}"] = seg[1]
+
+    split("arm_cm", ("upper_arm_cm", "forearm_cm"), ("elbow", "wrist"),
+          "upper_arm_share")
+    split("leg_cm", ("thigh_cm", "shin_cm"), ("knee", "ankle"), "thigh_share")
+    if "hand_cm" in meas:
+        for side in ("l", "r"):
+            lengths[f"hand_{side}"] = 0.45 * meas["hand_cm"]
+    return {
+        "version": PROFILE_VERSION,
+        "name": name,
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": "measurements_only",
+        "source_video": "",
+        "measurements_m": meas,
+        "measurement_definitions": {k: v[2] for k, v in MEASUREMENTS.items()},
+        "derived": {
+            "height_m": meas["height_cm"],
+            "scale_applied": None,       # no A-pose to rescale
+            "bone_lengths_m": lengths,   # arm/leg segments only
+            "shoulder_width_m": None,    # A-pose only
+            "hip_width_m": None,
+            "pelvis_height_m": None,
+            "ankle_height_m": None,
+            "finger_m": meas["finger_cm"],
+        },
+        "quality": {"frames": 0, "good_frames": 0, "good_frac": None,
+                    "median_joint_std_m": None,
+                    "raw_height_estimate_m": None},
+    }
 
 
 def save_profile(profile: dict, path: str | Path) -> Path:
