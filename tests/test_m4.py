@@ -67,9 +67,9 @@ def test_ground_crouch_compensation_is_vertical_and_near_floor_only():
     cfg, skel = _skel()
     m4 = M.cfg_m4(cfg)
     feets = M._foot_ids(_idx(skel))
-    P = pose(12)
-    P[3:6, :, 1] += 0.05                   # body lifted 5 cm (near floor)
-    P[8:10, :, 1] += 0.25                  # 25 cm in the air (above near_floor_m)
+    P = pose(40)
+    P[10:25, :, 1] += 0.05                 # body lifted 5 cm (near floor)
+    P[32:35, :, 1] += 0.25                 # 25 cm in the air (above near_floor_m)
     out, rep = M.apply_ground(P, feets, 30.0, m4)
     ids = [j for v in feets.values() for j in v]
     # the root moved down only vertically
@@ -77,10 +77,11 @@ def test_ground_crouch_compensation_is_vertical_and_near_floor_only():
     assert np.allclose(out[:, :, 2], P[:, :, 2])
     assert rep["crouch_max_m"] == pytest.approx(0.05, abs=1e-6)
     assert rep["crouch_frames"] >= 3
-    # the near-floor frames are pulled back onto the floor (middle frame)
-    assert abs(out[4, ids, 1].min()) < 0.005
+    # the near-floor frames are pulled back onto the floor (middle frame;
+    # crouch_smooth_s spreads the correction, so use a long lift)
+    assert abs(out[17, ids, 1].min()) < 0.005
     # frames well above the floor are NOT pulled down
-    assert np.allclose(out[8:10, ids, 1].min(axis=1) - P[8:10, ids, 1].min(axis=1), 0.0,
+    assert np.allclose(out[32:35, ids, 1].min(axis=1) - P[32:35, ids, 1].min(axis=1), 0.0,
                        atol=1e-6)
 
 
@@ -386,3 +387,183 @@ def test_export_bvh_applies_m4_and_toggle(monkeypatch):
     export_bvh(res2, cfg_off, __import__("pathlib").Path("tmp") / "m4_test_off.bvh")
     assert res2.m4 == {"enabled": False}
     assert np.allclose(res2.fit.target, pose(T, lift=0.0))
+
+
+def test_antiskate_merges_fragmented_stand_into_one_plant():
+    """A standing foot whose speed briefly exceeds the contact gate (but
+    never lifts) is ONE plant, not several locked at different medians;
+    a foot that actually lifts between runs is not merged."""
+    cfg, skel = _skel()
+    idx = _idx(skel)
+    # right foot: slow drift, 4 fast frames (0.3 m/s, still on floor),
+    # slow again.  Left foot stays still the whole time.
+    P = pose(60)
+    x = 0.0
+    for t in range(60):
+        v = 0.30 if 28 <= t < 32 else 0.03
+        x += v / 30.0 if t else 0.0
+        for n in ("r_heel", "r_toe", "r_ankle"):
+            P[t, idx[n], 0] += x
+    out, rep = M.apply_m4(P, cfg, skel, 30.0)
+    a = rep["antiskate"]
+    assert a["merged_runs"] >= 1
+    # the merged right-foot plant holds one lock: foot x is constant
+    rh = out[:, idx["r_heel"], 0]
+    assert np.ptp(rh[5:55]) < 0.02
+    # merging off -> fragmented plants, foot steps between locks
+    cfg0 = dict(cfg)
+    cfg0["m4"] = dict(cfg["m4"])
+    cfg0["m4"]["antiskate"] = dict(cfg["m4"]["antiskate"], merge_gap_frames=0)
+    _, rep0 = M.apply_m4(P, cfg0, skel, 30.0)
+    assert rep0["antiskate"]["merged_runs"] == 0
+    assert rep0["antiskate"]["plants"] > a["plants"]
+    # a real lift (foot 20 cm up for the gap) must not merge
+    P2 = pose(60)
+    for n in ("r_heel", "r_toe", "r_ankle"):
+        P2[28:32, idx[n], 1] += 0.20
+        P2[32:, idx[n], 0] += 0.15
+    _, rep2 = M.apply_m4(P2, cfg, skel, 30.0)
+    assert rep2["antiskate"]["merged_runs"] == 0
+
+
+def test_export_bvh_refit_pass_relocks_and_keeps_fit_fidelity():
+    """m4.refit_passes re-runs M4 on the fitted world positions and
+    refits; the report carries the refit and fit fidelity stays the
+    first fit's (a refit against its own input would read ~0)."""
+    from pathlib import Path
+
+    from mocap.pipeline import RunResult, StageTimes, export_bvh
+
+    cfg, skel = _skel()
+    cfg["root_motion"] = dict(cfg.get("root_motion", {}), mode="off")
+    cfg["output"] = dict(cfg.get("output", {}), root_motion=False)
+    T = 60
+    P = pose(T, lift=0.0)
+    idx = _idx(skel)
+    # feet drift slowly in +x (root-relative): anti-skate territory
+    for t in range(T):
+        for n in ("r_heel", "r_toe", "r_ankle", "l_heel", "l_toe", "l_ankle"):
+            P[t, idx[n], 0] += 0.05 * t / 30.0
+    res = RunResult(
+        n_frames=T, detected_frames=T, fps=30.0, width=640, height=480,
+        duration=2.0, stage_times=StageTimes(), peak_mb=1.0,
+        keypoints2d=np.zeros((T, skel.n, 2)), confidence=np.ones((T, skel.n)),
+        positions3d=P, detected=np.ones(T, bool), video="",
+    )
+    export_bvh(res, cfg, Path("tmp") / "m4_refit_test.bvh")
+    assert res.m4.get("refit", {}).get("enabled")
+    assert res.fit.fit_error_cm > 0.01      # first-fit fidelity, not ~0
+    # exported feet sit on the floor
+    assert res.fit.positions[:, :, 1].min() > -0.02
+    # refit_passes=0 keeps the old single-pass path
+    cfg0 = dict(cfg)
+    cfg0["m4"] = dict(cfg["m4"], refit_passes=0)
+    res0 = RunResult(
+        n_frames=T, detected_frames=T, fps=30.0, width=640, height=480,
+        duration=2.0, stage_times=StageTimes(), peak_mb=1.0,
+        keypoints2d=np.zeros((T, skel.n, 2)), confidence=np.ones((T, skel.n)),
+        positions3d=P.copy(), detected=np.ones(T, bool), video="",
+    )
+    export_bvh(res0, cfg0, Path("tmp") / "m4_refit_off.bvh")
+    assert "refit" not in res0.m4
+
+
+def test_antiskate_plan_smoothing_spreads_root_correction():
+    """The root correction plan is smoothed (plan_smooth_frames): a
+    one-frame foot-error spike must not put a one-frame jump in the
+    root path."""
+    cfg, skel = _skel()
+    idx = _idx(skel)
+    P = pose(40)
+    # both feet offset +4 cm in x for frames 20..39 (a step in the error)
+    for n in ("r_heel", "r_toe", "r_ankle", "l_heel", "l_toe", "l_ankle"):
+        P[20:, idx[n], 0] += 0.04
+    out, _ = M.apply_m4(P, cfg, skel, 30.0)
+    root_step = np.abs(np.diff(out[:, 0, 0] - P[:, 0, 0]))
+    cfg1 = dict(cfg)
+    cfg1["m4"] = dict(cfg["m4"])
+    cfg1["m4"]["antiskate"] = dict(cfg["m4"]["antiskate"], plan_smooth_frames=1)
+    out1, _ = M.apply_m4(P, cfg1, skel, 30.0)
+    root_step1 = np.abs(np.diff(out1[:, 0, 0] - P[:, 0, 0]))
+    assert root_step.max() < root_step1.max()
+
+
+def test_depth_denoise_smooths_torso_head_z_only():
+    """Upper-body depth drift is smoothed relative to the pelvis; arms,
+    legs and x/y are untouched; strength 0 is the old behaviour."""
+    cfg, skel = _skel()
+    idx = _idx(skel)
+    P = pose(60)
+    t = np.arange(60)
+    P[:, idx["head"], 2] += 0.15 * np.sin(t / 3.0)      # fast depth wobble
+    P[:, idx["thorax"], 2] += 0.10 * np.sin(t / 3.0)
+    P[:, idx["l_wrist"], 2] += 0.15 * np.sin(t / 3.0)   # arm: must stay
+    out, rep = M.apply_depth_denoise(P, idx, 30.0, M.cfg_m4(cfg))
+    assert rep["enabled"] and rep["max_move_m"] > 0.01
+    for name in ("head", "thorax"):
+        before = np.abs(np.diff(P[:, idx[name], 2])).sum()
+        after = np.abs(np.diff(out[:, idx[name], 2])).sum()
+        assert after < 0.6 * before
+    assert np.allclose(out[:, idx["l_wrist"]], P[:, idx["l_wrist"]])
+    assert np.allclose(out[:, :, :2], P[:, :, :2])
+    cfg0 = dict(cfg)
+    cfg0["m4"] = dict(cfg["m4"], depth_denoise={"enabled": True,
+                                                "window_s": 0.5, "strength": 0.0})
+    out0, rep0 = M.apply_depth_denoise(P, idx, 30.0, M.cfg_m4(cfg0))
+    assert not rep0["enabled"] and np.allclose(out0, P)
+
+
+def test_straight_elbow_not_clamped_bent():
+    """Elbow/knee max is 175 deg: a straight (180) arm is pulled back
+    only to 175, not bent to 165 (measured on DOOOOM: 106/230 frames
+    clamped at the old limit)."""
+    cfg, skel = _skel()
+    assert M.cfg_m4(cfg)["limits"]["elbow"]["max_deg"] == 175
+    assert M.cfg_m4(cfg)["limits"]["knee"]["max_deg"] == 175
+    idx = _idx(skel)
+    P = pose(3)
+    # straight left arm pointing down: shoulder-elbow-wrist collinear
+    P[:, idx["l_shoulder"]] = (0.2, 1.4, 0.0)
+    P[:, idx["l_elbow"]] = (0.2, 1.1, 0.0)
+    P[:, idx["l_wrist"]] = (0.2, 0.85, 0.0)
+    out, rep = M.apply_joint_limits(P, idx, list(skel.parents), M.cfg_m4(cfg))
+    ang = M.angle_deg(out, idx["l_shoulder"], idx["l_elbow"], idx["l_wrist"])
+    assert np.allclose(ang, 175.0, atol=0.5)
+
+
+def test_root_anchor_standing_reduces_root_path_feet_stay_locked():
+    """Both feet in contact for >= 1 s = standing: the root path is
+    pulled to its slow trend (DOOOOM root path 0.50 -> 0.24 m) while
+    the leg IK keeps the feet locked.  Disabled = old behaviour."""
+    cfg, skel = _skel()
+    idx = _idx(skel)
+    T = 180
+    P = pose(T)
+    t = np.arange(T)
+    P[:, :, 2] += (0.04 * np.sin(2 * np.pi * t / 90.0))[:, None]  # slow z drift
+    out, rep = M.apply_m4(P, cfg, skel, 30.0)
+    assert rep["antiskate"]["root_anchor"]["enabled"]
+    assert rep["antiskate"]["root_anchor"]["anchored_frames"] > T // 2
+    cfg0 = dict(cfg)
+    cfg0["m4"] = dict(cfg["m4"], root_anchor={"enabled": False})
+    out0, rep0 = M.apply_m4(P, cfg0, skel, 30.0)
+    assert not rep0["antiskate"]["root_anchor"]["enabled"]
+    root_path = lambda Q: float(np.linalg.norm(np.diff(Q[:, 0], axis=0), axis=1).sum())
+    assert root_path(out) < 0.7 * root_path(out0)
+    # feet stay locked: foot z range does not grow vs the unanchored lock
+    for n in ("l_heel", "r_heel", "l_toe", "r_toe"):
+        assert np.ptp(out[:, idx[n], 2]) <= np.ptp(out0[:, idx[n], 2]) + 0.01
+
+
+def test_root_anchor_never_touches_travelling_root():
+    """No long both-feet contact run (here: airborne, travelling) ->
+    anchor inactive and the root travel is preserved exactly.  This is
+    the moonwalk guard: genuine travel must not be anchored away."""
+    cfg, skel = _skel()
+    T = 180
+    P = pose(T)
+    P[:, :, 1] += 0.30                       # feet off the ground
+    P[:, :, 0] += np.linspace(0, 3.0, T)[:, None]   # 3 m travel
+    out, rep = M.apply_m4(P, cfg, skel, 30.0)
+    assert not rep["antiskate"]["root_anchor"]["enabled"]
+    assert out[-1, 0, 0] - out[0, 0, 0] == pytest.approx(3.0, abs=0.05)

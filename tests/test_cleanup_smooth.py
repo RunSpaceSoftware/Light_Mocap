@@ -181,8 +181,13 @@ def test_synthetic_clip_no_step_above_60_degrees(tmp_path):
     after = _step_deg(d["euler"]).max(axis=1)
     assert int((after > 60).sum()) == 0, f"{int((after > 60).sum())} pairs over 60 deg, max {after.max():.1f}"
     assert after.max() < 60.0
-    # the motion is still there and the fit is not degraded
-    assert r.fit.fit_error_cm < 2.5
+    # the motion is still there and the fit is not degraded beyond the
+    # deliberate arm-symmetrization cost: skeleton_fit.symmetrize pulls
+    # the rest arm lengths to their pair mean (detector median upper
+    # arm l 0.19 vs r 0.26 m on this clip), which raised fit fidelity
+    # error 2.48 -> 2.79 cm while making the rest rig symmetric; the
+    # rotation-step assertions above are unchanged.
+    assert r.fit.fit_error_cm < 3.0
     assert r.fit.cleanup.get("total_flagged", 0) > 0
     eu = np.degrees(d["euler"]).reshape(len(after) + 1, -1)
     assert int((eu.std(axis=0) > 1.0).sum()) >= 20

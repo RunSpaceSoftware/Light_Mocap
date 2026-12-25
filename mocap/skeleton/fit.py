@@ -487,7 +487,8 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
                   cleanup: dict | None = None,
                   smooth: dict | None = None,
                   root_translation: np.ndarray | None = None,
-                  twist_plane: tuple[float, float] = (0.1, 0.4)) -> FitResult:
+                  twist_plane: tuple[float, float] = (0.1, 0.4),
+                  symmetrize: dict | None = None) -> FitResult:
     """Fit a BVH-ready motion from target 3D positions (T, J, 3).
 
     cleanup: dict(max_rel_dev=0.25) enables bone-length outlier rejection and
@@ -528,6 +529,57 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
         d = p[:, j] - p[:, par]
         rest_len[j] = float(np.median(np.linalg.norm(d, axis=1)))
         rest_dir[j] = _norm(p[0, j] - p[0, par])
+    # Optional left/right symmetrization of the limb segment lengths
+    # (config skeleton_fit.symmetrize): single-camera depth compression
+    # makes the median lengths strongly asymmetric (measured on DOOOOM:
+    # upper arm l 0.21 m vs r 0.29 m, thigh l 0.42 vs r 0.35, shin the
+    # other way; same pattern on the synthetic/moonwalk clips), which
+    # shows in the T-pose rest and hurts retargeting.  Human limb
+    # segments are symmetric to ~1 cm.  `pairs` are pulled towards their
+    # mean by `strength` (1 = fully symmetric, 0 = old behaviour).
+    # `ratio_chains` (opt-in, e.g. the leg thigh+shin) instead average
+    # the segment SHARES of each side's total while keeping each side's
+    # total length.  Leg symmetrization is NOT on by default: both the
+    # full and ratio forms measurably worsened floor penetration on the
+    # synthetic regression clips (base foot min -0.8 -> -1.6 cm,
+    # feet_cropped -0.9 -> -2.6 cm full / -1.1 cm ratio), while the arm
+    # pairs (whose total asymmetry is the artefact) symmetrize with no
+    # slide/floor/root change on any regression clip.
+    # Weak/derived joints (hand_*, heel, toe, head_top) are excluded:
+    # their lengths are not measured limb segments.
+    sym_cfg = symmetrize or {}
+    if sym_cfg.get("enabled", False):
+        strength = float(np.clip(sym_cfg.get("strength", 1.0), 0.0, 1.0))
+        if strength > 0.0:
+            pairs = sym_cfg.get("pairs")
+            if pairs is None:
+                pairs = ("hip", "shoulder", "elbow", "wrist")
+            for base in pairs:
+                ln, rn = f"l_{base}", f"r_{base}"
+                if ln in idx and rn in idx:
+                    li, ri = idx[ln], idx[rn]
+                    mean_len = 0.5 * (rest_len[li] + rest_len[ri])
+                    rest_len[li] += strength * (mean_len - rest_len[li])
+                    rest_len[ri] += strength * (mean_len - rest_len[ri])
+            chains = sym_cfg.get("ratio_chains") or ()
+            for chain in chains:
+                sides = {}
+                for side in ("l", "r"):
+                    js = [idx[f"{side}_{b}"] for b in chain
+                          if f"{side}_{b}" in idx]
+                    if len(js) == len(chain) and rest_len[js].sum() > 0:
+                        sides[side] = js
+                if len(sides) != 2:
+                    continue
+                shares = {s: rest_len[js] / rest_len[js].sum()
+                          for s, js in sides.items()}
+                mean_share = 0.5 * (shares["l"] + shares["r"])
+                for side, js in sides.items():
+                    total = rest_len[js].sum()
+                    target = total * ((1.0 - strength) * shares[side]
+                                      + strength * mean_share)
+                    rest_len[js] = target
+    for j, par in bones:
         rest_offsets[j] = rest_dir[j] * rest_len[j]
     rest = np.zeros((J, 3))
     for j, par in bones:

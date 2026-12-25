@@ -2,6 +2,137 @@
 
 One entry per design decision or measurement, newest first.
 
+## Accuracy pass 3: stationary root anchoring + arm symmetrization
+
+DOOOOM (real/provisional, one clip, no ground truth; fit = fidelity)
+root still travelled 0.50 m standing still (z path 0.40 m over a
+0.11 m range: the anti-skate plan locks the feet by moving the root,
+so the root inherits pelvis-vs-feet detector drift) and the rest arm
+lengths were asymmetric (upper arm l 0.21 m vs r 0.29 m, forearm
+0.175 vs 0.202; same pattern on synthetic/moonwalk clips).
+
+1. `m4.root_anchor` (inside anti-skate, config-gated): while BOTH
+   feet stay in contact continuously >= 1 s (standing evidence;
+   moonwalk/base/feet_cropped/legs_occluded have no both-feet contact
+   run >= 1 s, DOOOOM has 199 frames), the total root path (input
+   root + plan, xyz) is pulled to its 2 s moving-average trend with a
+   0.5 s weight ramp, and the existing leg IK re-locks the feet.
+   Post-hoc root smoothing alone was measured worse (slide median
+   0.019 -> 0.050 m/s: it un-locks the feet), hence anchoring inside
+   the plan.  Anchor only on DOOOOM: root path 0.50 -> 0.30 m, slide
+   0.019/0.109 -> 0.015/0.104 m/s, accel p99 6.5 -> 5.4, fit/floor
+   unchanged.
+2. `skeleton_fit.symmetrize`: arm pairs (hip/shoulder/elbow/wrist
+   segment lengths) go to their pair mean (upper arm 0.251/0.251 m).
+   Legs are NOT symmetrized by default: full and ratio-preserving
+   leg forms both worsened floor penetration on the synthetic clips
+   (base foot min -0.8 -> -1.6 cm, feet_cropped -0.9 -> -2.6/-1.1 cm)
+   despite slide gains; `ratio_chains: [[knee, ankle]]` opts in.
+   Cost: fit fidelity 2.24 -> 2.65 cm on DOOOOM (+0.3..0.5 cm on
+   regression clips) -- posed elbows/wrists sit at the symmetric
+   length instead of the detector's asymmetric estimate.
+
+Combined DOOOOM before -> after: root path 0.501 -> 0.240 m
+(displacement 0.109 m preserved), slide median/p90 0.019/0.109 ->
+0.015/0.104 m/s, floor min -0.59 -> -0.57 cm, max rotation step
+32.1 -> 31.8 deg, accel p99 6.46 -> 4.92 m/s^2, head path
+0.90 -> 0.70 m (head z range still 0.31 m: slow torso depth drift,
+not root).  Regressions (anchor inactive on all four, verified in
+the m4 report; synthetic = synthetic only): base/feet_cropped/
+legs_occluded/moonwalk slide, floor, root path and displacement
+unchanged from pass 2 (moonwalk root path 7.327 m and displacement
+0.234 m preserved exactly -- genuine travel is not anchored); only
+fit fidelity worsened by the arm symmetrization above.  Old
+behaviour: `m4.root_anchor.enabled: false` +
+`skeleton_fit.symmetrize.enabled: false`.  Calibration feature
+still NOT implemented (owner has not approved).
+
+## Blender/Unreal verification + DOOOOM accuracy pass 2
+
+Blender 4.5.14 LTS headless (official tarball, 361 MB, GPL; external
+test tool, not a project dependency) on the DOOOOM exports: BVH
+(24 + 64 joints) imports upright, action 1..230, pose-bone world
+positions vs BVH FK max error 0.001 mm at frames 1/60/120/180/230;
+glTF imports with the same 0.001 mm agreement at matching times
+(Blender rescales glTF second-based keys to scene fps: 230 frames at
+30 fps = action 0..183.2 at default 24 fps, duration preserved);
+Khronos glTF-Validator 0 errors/warnings on both .glb files; Cycles
+CPU renders of the imported skeleton checked visually (upright, feet
+on the ground plane).  Unreal: no UE install here, editor import
+unverified.  UE does not import BVH; glTF goes through Interchange
+(metres -> cm) with Light Mocap names and pelvis root, or convert
+BVH -> FBX in Blender with the new `scripts/blender_bvh_to_fbx.py`
+(--rename-unreal: Manny bone names, armature renamed `root` so UE
+gets root > pelvis, scene fps from BVH frame time, FBX unit header,
+no leaf bones; palm-helper name collision fixed).  FBX conversion
+verified by re-import into Blender (24/64 bones, scale 1.0, Manny
+names).  Exact steps in docs/EXPORTING.md.
+
+Accuracy (DOOOOM real/provisional, exported BVH FK; fit = fidelity):
+elbow/knee max 165/170 -> 175 deg (straight arm was clamped 15 deg
+bent on 106/230 frames), antiskate plan_smooth 9 -> 17,
+refit_passes 1 -> 2, new m4.depth_denoise (torso/head/shoulder z
+relative to pelvis, 0.5 s window, strength 0.7; head z range was
+35 cm standing still).  DOOOOM before -> after: slide median
+0.021 -> 0.019 m/s, slide p90 0.164 -> 0.109, floor min -0.4 ->
+-0.6 cm, max rotation step 35.9 -> 32.1 deg, accel p99 7.3 -> 6.5
+m/s^2, root path 0.52 -> 0.50 m, head path 1.11 -> 0.90 m, thorax
+path 0.95 -> 0.78 m, detection 230/230, fit fidelity 2.21 -> 2.24 cm
+(elbow clamp no longer distorts straight-arm targets).  Regressions
+(synthetic = synthetic only, moonwalk real/provisional): base slide
+med 0.410 -> 0.398, floor -1.1 -> -0.8 cm, rot max 12.6 -> 12.2;
+feet_cropped 0.261 -> 0.234, -1.4 -> -0.9, 41.9 -> 32.3; moonwalk
+0.558 -> 0.480, -2.7 -> -1.7, rot max 59.0 -> 46.7, accel p99
+63.3 -> 46.2.  Old behaviour: elbow/knee max 165/170 +
+plan_smooth_frames 9 + refit_passes 1 + depth_denoise strength 0.
+Calibration feature still NOT implemented (owner has not approved).
+
+## M4 refit pass + plant merging + smoothed anti-skate plan (DOOOOM clip)
+
+Owner clip DOOOOM (standing in place, arm gestures, feet at frame edge;
+real, provisional -- one clip, no ground truth; fit error = fit
+fidelity).  Diagnosis: the anti-skate lock is exact in target space
+(median contact speed after lock 0.004 m/s) but the rotation fit +
+smoothing + approximate root motion reintroduce slide in the exported
+BVH (median planted-foot horizontal speed 0.096 m/s, p90 0.25, floor
+penetration -2.9 cm, max rotation step 59 deg at head_top, root path
+0.82 m for a person standing still).  The speed gate also fragmented
+one stand into 33 plants, each locked at its own median.
+
+Changes (all config-gated, old behaviour = refit_passes 0 +
+merge_gap_frames 0 + plan_smooth_frames 1):
+1. `m4.refit_passes` (default 1): after the first fit, re-run M4 on
+   the fitted WORLD positions (root motion included) and refit.
+   Reported fit fidelity stays the first fit's.
+2. `m4.antiskate.merge_gap_frames` (default 10): contact runs
+   separated by a short gap while the foot stays near the floor merge
+   into one plant; a real step lifts the foot and never merges.
+3. `m4.antiskate.plan_smooth_frames` (default 9): moving-average the
+   root correction plan so detector jitter does not go straight into
+   the root path / lock-transition acceleration spikes.
+4. `m4.ground.crouch_smooth_s` 0.1 -> 0.3 s: the crouch correction
+   stepped the root Y when the near-floor gate toggled (synthetic
+   walk root step 6.0 -> 2.8 cm/frame, accel p99 35 -> 11 m/s^2).
+
+Measured before -> after (MediaPipe, exported BVH FK; DOOOOM real =
+provisional): slide median 0.096 -> 0.021 m/s, p90 0.25 -> 0.16,
+floor min -2.9 -> -0.5 cm, max rotation step 59.0 -> 35.9 deg,
+joint-acceleration p99 14.2 -> 7.3 m/s^2, root path 0.82 -> 0.52 m,
+root displacement 0.19 -> 0.09 m, detection 230/230 and fit fidelity
+2.21 cm unchanged, wall ~24 s, peak ~374 MB on this VM.
+RTMPose/RTMW (pinhole lift, lifter weights absent) also improved
+(RTMW slide median 0.170 -> 0.075, floor -2.9 -> -0.4 cm) but stay
+worse than MediaPipe on this clip.  Regression clips (synthetic =
+synthetic only; moonwalk real = provisional): base slide median
+0.61 -> 0.41, floor -8.4 -> -1.1 cm, rot max 28.3 -> 12.6 deg;
+feet_cropped 0.36 -> 0.25, -3.7 -> -1.2 cm, 59 -> 41.9 deg;
+legs_occluded 0.32 -> 0.20, -4.6 -> -1.3 cm, 57 -> 44.8 deg;
+moonwalk 0.60 -> 0.55, -4.5 -> -2.5 cm, rot max unchanged 59 deg
+(person-switch frames).  Detection and fit fidelity unchanged on all.
+A second refit pass helped DOOOOM further but raised acceleration
+p99 on synthetic clips, so the default stays 1.  Regression tests in
+tests/test_m4.py (plant merging, plan smoothing, refit pass).
+
 ## Ankle/heel flip repair at export (degenerate cluster interpolation + step cap)
 
 Owner-approved 2026-12-25 (repair, not just warn).  Diagnosis: the

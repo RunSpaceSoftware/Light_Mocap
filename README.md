@@ -125,8 +125,13 @@ with the pose bones matching the exported positions to < 2e-6 m (Blender
 BVH with `axis_forward='Y'`, `axis_up='Z'`, and rotate a Z-up `.glb` object
 +90° about X after import.  Blender steps (BVH import, numerical check
 `scripts/blender_check_bvh.py`, retargeting, face blendshapes) are in
-`docs/STATUS.md`.  Mixamo / Unity / Unreal are not installed here, so their
-imports are unverified.
+`docs/STATUS.md`.  Blender 4.5.14 LTS headless re-verified 2026-12-25 on
+the DOOOOM exports (BVH + glTF pose bones match FK to 0.001 mm; glTF
+validator 0 errors).  Unreal does not import BVH: use the glTF through
+Interchange, or convert BVH -> FBX in Blender with
+`scripts/blender_bvh_to_fbx.py --rename-unreal` (Manny bone names,
+root > pelvis); exact steps and what is still unverified in-editor are
+in `docs/EXPORTING.md`.  Mixamo / Unity imports are unverified.
 
 ## Samples
 
@@ -145,6 +150,7 @@ the owner's request (Step 9 Part F); the provenance notes are kept in
 | --- | --- |
 | `docs/STATUS.md` | Current status, detailed pipeline description, export details, Blender steps, sample inventory, measured timings, Part D person selection / speed / Windows build notes |
 | `docs/KNOWN_LIMITS.md` | Known limits (honest list) and recording tips |
+| `docs/EXPORTING.md` | Blender / Unreal import steps, units/axes, FBX conversion |
 | `docs/USER_GUIDE.md` | GUI guide |
 | `docs/DECISIONS.md` | Decision log with measured numbers (newest first) |
 | `MODELS.md` | Every model: source, size, licence, restrictions |

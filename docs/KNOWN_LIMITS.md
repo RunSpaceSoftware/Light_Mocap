@@ -51,7 +51,11 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   motion (the real clip, marching) works.  On `dance_street.mp4` MediaPipe
   only the toe points ever qualify as contact (heels stay 8-12 cm above the
   floor).  Anti-skate holds the lock frames to < 2 cm/s with MediaPipe
-  (max 0.000 m/s) but NOT fully with RTMPose+lifter (median 0.000, p90 0.023,
+  in target space; the exported BVH still slides more (rotation fit +
+  smoothing + approximate root motion), partly recovered by the M4
+  refit pass (`m4.refit_passes`, default 1: standing clip exported
+  slide median 0.096 -> 0.023 m/s, floor -2.9 -> -0.5 cm, provisional)
+  but NOT fully with RTMPose+lifter (median 0.000, p90 0.023,
   max 0.242 m/s: two feet locked at once with conflicting drift and a nearly
   straight leg, the root plan takes the average and the leg IK hits its
   length clamp).  The touch-down / lift-off frames at the edges of a lock and
@@ -190,6 +194,12 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   rotation after import).  A `.glb` plays at the Blender scene frame rate
   (set the scene fps before importing; the file has no fps field).  The
   Blender BVH importer puts the file's frame 0 on Blender frame 1.
+  Unreal Engine does not import BVH; the glTF imports via Interchange
+  (UE5) with Light Mocap bone names and pelvis as root (no ground
+  root bone), or convert BVH -> FBX in Blender
+  (`scripts/blender_bvh_to_fbx.py --rename-unreal`, Manny names,
+  root > pelvis; conversion verified by FBX re-import in Blender
+  4.5.14, UE editor import itself unverified).  See docs/EXPORTING.md.
 - GUI preview: playback/scrubbing reads a timeline-aligned **display proxy**
   (mp4v MP4 in `%TEMP%\LightMocap\proxy\`, built once per clip in ~2.9 s for
   457 frames of dance_street, removed on exit).  It is a lossy downscaled copy

@@ -837,7 +837,43 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
                         fps=result.fps, cleanup=cleanup, smooth=smooth,
                         root_translation=root_path,
                         twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),
-                                     float(sf_cfg.get("twist_plane_hi", 0.4))))
+                                     float(sf_cfg.get("twist_plane_hi", 0.4))),
+                        symmetrize=sf_cfg.get("symmetrize"))
+    # M4 refit passes: the rotation fit + smoothing reintroduce foot
+    # slide and floor penetration that the target-space anti-skate lock
+    # had removed (the lock is exact in target space, the exported BVH
+    # is not).  Re-run M4 on the fitted WORLD positions (root motion
+    # included, so plants are judged in world space) and refit; the
+    # refit targets are already skeleton-consistent, so this mostly
+    # re-locks the feet and re-grounds the floor.  Fit fidelity is kept
+    # from the first fit: a refit's error against its own input would
+    # read ~0 and is not comparable.
+    refit_passes = int(m4_cfg.get("refit_passes", 0)) if m4_cfg.get("enabled", True) else 0
+    if refit_passes > 0 and len(fit.positions):
+        from .m4 import apply_m4
+
+        first_error, first_per_joint = fit.fit_error_cm, fit.per_joint_cm
+        first_stretch = fit.stretch_ratio
+        first_cleanup, first_smooth = fit.cleanup, fit.smooth
+        for _ in range(refit_passes):
+            p_refit, rep_refit = apply_m4(fit.positions, cfg, skel, result.fps)
+            if not rep_refit.get("enabled"):
+                break
+            root_refit = p_refit[:, 0].copy()
+            fit = fit_rotations(p_refit - root_refit[:, None, :], skel,
+                                world_axes=(0, 1, 2), fps=result.fps,
+                                cleanup=cleanup, smooth=smooth,
+                                root_translation=root_refit,
+                                twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),
+                                             float(sf_cfg.get("twist_plane_hi", 0.4))),
+                                symmetrize=sf_cfg.get("symmetrize"))
+            result.m4 = dict(result.m4 or {})
+            result.m4["refit"] = rep_refit
+        fit.fit_error_cm = first_error
+        fit.per_joint_cm = first_per_joint
+        fit.stretch_ratio = first_stretch
+        fit.cleanup = first_cleanup
+        fit.smooth = first_smooth
     tr_cfg = cfg.get("tracking") or {}
     face_cfg = tr_cfg.get("face") or {}
     if result.face_tracks is not None and face_cfg.get("enabled", False):

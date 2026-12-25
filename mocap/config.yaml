@@ -396,6 +396,23 @@ skeleton:
 skeleton_fit:
   rest: median               # median over the clip (default) | frame0
   unit: m                    # metres; BVH scale in output.scale
+  # Left/right symmetrization of the limb segment rest lengths
+  # (weak/derived joints hand/heel/toe/head_top excluded).  Single-
+  # camera depth compression makes median lengths strongly asymmetric
+  # (DOOOOM upper arm l 0.21 m vs r 0.29 m; thigh l 0.42 vs r 0.35 with
+  # the shin reversed), visible in the T-pose rest and bad for
+  # retargeting; human segments are symmetric.  `pairs` go to their
+  # mean; `ratio_chains` (opt-in) average the segment shares of each
+  # side's total while keeping the totals.  Legs are not symmetrized
+  # by default: full and ratio leg forms both worsened floor
+  # penetration on the synthetic clips (base -0.8 -> -1.6 cm,
+  # feet_cropped -0.9 -> -2.6/-1.1 cm); arm symmetrization changed no
+  # slide/floor/root metric on any regression clip.
+  symmetrize:
+    enabled: true
+    strength: 1.0            # 1 = symmetric, 0 = old behaviour
+    pairs: [hip, shoulder, elbow, wrist]
+    ratio_chains: []         # e.g. [[knee, ankle]] to also do the legs
   # Correction 2a: per-frame bone-length outliers.  A bone more than
   # max_rel_dev (25%) away from its clip median marks its child joint missing
   # for that frame; the position is filled linearly from neighbouring frames.
@@ -500,6 +517,15 @@ camera_motion:
 # "Ground and feet" checkbox.
 m4:
   enabled: true
+  # extra M4+fit passes on the fitted world positions: rotation smoothing
+  # in the first fit reintroduces foot slide and floor penetration that
+  # the target-space lock had removed (standing clip: exported slide
+  # median 0.096 -> 0.052 m/s, floor -2.9 -> -0.5 cm, max rotation step
+  # 59 -> 36 deg with 1 pass; provisional, one real clip).  0 = old path.
+  # 2 passes measured better again on DOOOOM (slide p90 0.164 -> 0.139
+  # m/s, accel p99 7.3 -> 6.2) and on the synthetic/moonwalk regression
+  # clips (slide and floor improved, accel p99 within +0.2).
+  refit_passes: 2
   contact:
     # clearance above the detected floor (metres) below which a foot point
     # counts as "near the ground"
@@ -517,6 +543,9 @@ m4:
     # only feet within this clearance (metres) of the floor pull the root
     # down (a foot in the air does not)
     near_floor_m: 0.12
+    # smoothing window (seconds) for the crouch correction; too short
+    # steps the root Y when the near-floor gate toggles
+    crouch_smooth_s: 0.3
   antiskate:
     enabled: true
     # a foot contact (heel or toe) is "planted" when it is on the ground with
@@ -529,14 +558,49 @@ m4:
     # report: residual horizontal foot speed on plant frames after anti-skate
     # (target); meets_target is true when the max is below this
     target_speed_ms: 0.02
+    # merge contact runs separated by at most this many frames while the
+    # foot stays near the floor into one plant: the speed gate fragments
+    # one long stand into many plants, each locked at its own median, so
+    # the foot steps between locks.  A real step lifts the foot, so it
+    # never merges.  0 = never merge.
+    merge_gap_frames: 10
+    # moving-average window for the root correction plan: the raw plan is
+    # the per-frame mean foot error, so detector jitter would go straight
+    # into the root path.  1 = no smoothing.
+    plan_smooth_frames: 17  # 9 -> 17: DOOOOM slide p90 0.164 -> 0.145 m/s
+  # torso/head depth (z relative to pelvis) denoise: single-camera
+  # upper-body depth drifts 20-35 cm on a standing clip; smooth z of
+  # spine/thorax/neck/head/shoulders only (arms/legs excluded).
+  depth_denoise:
+    enabled: true
+    window_s: 0.5
+    strength: 0.7        # 0 = old behaviour
+  # stationary root anchoring (inside anti-skate): while BOTH feet stay
+  # in contact for >= min_both_contact_s the subject is standing still,
+  # so the horizontal root path is pulled to its slow trend (moving
+  # average over window_s) and the leg IK keeps the feet locked instead
+  # of the root inheriting pelvis-vs-feet drift (DOOOOM root path
+  # 0.50 m standing still).  Walking/travelling clips never show a long
+  # both-feet contact run (moonwalk/base/feet_cropped: none >= 1 s), so
+  # genuine root travel is untouched.  Weight ramps over ramp_s.
+  root_anchor:
+    enabled: true
+    window_s: 2.0
+    strength: 1.0        # 0 = old behaviour
+    min_both_contact_s: 1.0
+    ramp_s: 0.5
+    include_y: true      # also trend-pull root Y (crouch wiggle)
   limits:
     # joint angle limits (degrees, 3D angle at the joint; 180 = straight)
     knee:
       min_deg: 15         # deepest bend allowed
-      max_deg: 170        # no hyper-extension beyond this (straight = 180)
+      max_deg: 175        # no hyper-extension beyond this (straight = 180)
     elbow:
       min_deg: 10
-      max_deg: 165
+      # 165 -> 175: a straight arm was clamped 15 deg bent on 106/230
+      # DOOOOM frames; 175 keeps a 5 deg hyper-extension guard and cut
+      # the max rotation step 35.9 -> 29.0 deg on that clip.
+      max_deg: 175
     spine:
       # torso tilt: pelvis->thorax angle from +Y; larger leans are rotated
       # back around the pelvis so the character stays upright

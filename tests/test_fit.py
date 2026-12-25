@@ -186,3 +186,42 @@ def test_blend_twist_off_is_identity():
     rest_vec = np.array([1.0, 0.0, 0.0])
     cv = np.array([0.01, 0.0, 0.0])
     assert _blend_twist(cv, rest_vec, u, np.eye(3), 0.0, 0.0) is cv
+
+
+def test_symmetrize_arm_rest_lengths():
+    """Asymmetric median arm lengths (DOOOOM upper arm l 0.21 vs r
+    0.29 m) are pulled to the pair mean; disabled keeps the old
+    asymmetric rest; leg ratio_chains keep each side's total."""
+    skel = _skel()
+    idx = {n: i for i, n in enumerate(skel.joints)}
+    base = _rest_targets(skel)
+    # shorten the left upper arm + forearm by 30% (detector artefact)
+    p = base.copy()
+    p[idx["l_elbow"]] = p[idx["l_shoulder"]] + 0.7 * (p[idx["l_elbow"]] - p[idx["l_shoulder"]])
+    p[idx["l_wrist"]] = p[idx["l_elbow"]] + 0.7 * (base[idx["l_wrist"]] - base[idx["l_elbow"]])
+    p[idx["hand_l"]] = p[idx["l_wrist"]] + (base[idx["hand_l"]] - base[idx["l_wrist"]])
+    tgt = np.repeat(p[None], 10, axis=0)
+    plain = fit_rotations(tgt, skel)
+    assert np.linalg.norm(plain.offsets[idx["l_elbow"]]) < \
+        0.8 * np.linalg.norm(plain.offsets[idx["r_elbow"]])
+    sym = fit_rotations(tgt, skel, symmetrize={"enabled": True, "strength": 1.0})
+    for name in ("elbow", "wrist"):
+        assert np.linalg.norm(sym.offsets[idx[f"l_{name}"]]) == pytest.approx(
+            np.linalg.norm(sym.offsets[idx[f"r_{name}"]]), abs=1e-9)
+    # legs untouched by default
+    assert np.linalg.norm(sym.offsets[idx["l_knee"]]) == pytest.approx(
+        np.linalg.norm(plain.offsets[idx["l_knee"]]), abs=1e-9)
+    # ratio_chains: segment shares averaged, side totals preserved
+    p2 = base.copy()
+    p2[idx["l_knee"]] = p2[idx["l_hip"]] + 1.3 * (p2[idx["l_knee"]] - p2[idx["l_hip"]])
+    tgt2 = np.repeat(p2[None], 10, axis=0)
+    ratio = fit_rotations(tgt2, skel, symmetrize={
+        "enabled": True, "strength": 1.0, "pairs": [],
+        "ratio_chains": [["knee", "ankle"]]})
+    plain2 = fit_rotations(tgt2, skel)
+    for side in ("l", "r"):
+        tot = sum(np.linalg.norm(ratio.offsets[idx[f"{side}_{n}"]])
+                  for n in ("knee", "ankle"))
+        tot0 = sum(np.linalg.norm(plain2.offsets[idx[f"{side}_{n}"]])
+                   for n in ("knee", "ankle"))
+        assert tot == pytest.approx(tot0, abs=1e-9)

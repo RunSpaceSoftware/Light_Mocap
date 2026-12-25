@@ -57,12 +57,31 @@ FP = [f"{s}_{p}" for s in ("r", "l") for p in ("heel", "toe")]
 DEFAULTS = {
     "enabled": True,
     "contact": {"height_m": 0.06, "max_speed_ms": 0.15},
-    "ground": {"floor_percentile": 1, "max_crouch_m": 0.15, "near_floor_m": 0.12},
+    "ground": {"floor_percentile": 1, "max_crouch_m": 0.15, "near_floor_m": 0.12,
+               "crouch_smooth_s": 0.3},
     "antiskate": {"enabled": True, "min_run_frames": 3,
-                  "max_reach_m": 0.35, "target_speed_ms": 0.02},
+                  "max_reach_m": 0.35, "target_speed_ms": 0.02,
+                  "merge_gap_frames": 10, "plan_smooth_frames": 17},
+    # extra M4+fit passes on the fitted world positions (pipeline): the
+    # first fit's smoothing reintroduces foot slide / floor penetration
+    # that the target-space lock had removed, so re-lock and refit.
+    "refit_passes": 2,
+    # torso/head depth (z, relative to pelvis) is the noisiest axis of a
+    # single-camera estimate: slow drift of 20-35 cm on a standing clip
+    # while the subject is visibly upright.  A short moving average on
+    # the upper-body z only (arms/legs keep their fast depth motion).
+    "depth_denoise": {"enabled": True, "window_s": 0.5, "strength": 0.7},
+    # stationary root anchoring (inside apply_antiskate): while BOTH feet
+    # stay in contact for at least min_both_contact_s the subject is
+    # standing still, so the root path is pulled towards its
+    # own slow trend (moving average over window_s) and the leg IK keeps
+    # the feet locked.  Walking/travelling clips never show a long
+    # both-feet contact run, so their root travel is untouched.
+    "root_anchor": {"enabled": True, "window_s": 2.0, "strength": 1.0,
+                    "min_both_contact_s": 1.0, "ramp_s": 0.5, "include_y": True},
     "limits": {
-        "knee": {"min_deg": 15, "max_deg": 170},
-        "elbow": {"min_deg": 10, "max_deg": 165},
+        "knee": {"min_deg": 15, "max_deg": 175},
+        "elbow": {"min_deg": 10, "max_deg": 175},
         "spine": {"max_tilt_deg": 55, "upright_warn_deg": 45},
         "max_bend_plane_step_deg": 70,
     },
@@ -211,7 +230,7 @@ def apply_ground(P: np.ndarray, feet: dict[str, list[int]], fps: float, m4: dict
     near = low <= float(g.get("near_floor_m", 0.12))
     max_crouch = float(g.get("max_crouch_m", 0.15))
     corr = np.where(near, -np.clip(low, 0.0, max_crouch), 0.0)
-    k = max(int(round(0.1 * fps)), 1)
+    k = max(int(round(float(g.get("crouch_smooth_s", 0.1)) * fps)), 1)
     if k > 1:
         ker = np.ones(k) / k
         corr = np.convolve(np.pad(corr, (k // 2, k - 1 - k // 2), mode="edge"), ker, mode="valid")
@@ -220,6 +239,47 @@ def apply_ground(P: np.ndarray, feet: dict[str, list[int]], fps: float, m4: dict
     rep["crouch_max_m"] = float(np.abs(dy).max())
     rep["crouch_frames"] = int((np.abs(dy) > 1e-4).sum())
     return P, rep
+
+
+DEPTH_DENOISE_JOINTS = ("spine", "thorax", "neck", "head", "head_top",
+                        "l_shoulder", "r_shoulder")
+
+
+def apply_depth_denoise(P: np.ndarray, idx: dict[str, int], fps: float,
+                        m4: dict) -> tuple[np.ndarray, dict]:
+    """Smooth the depth (z) of the torso/head/shoulders relative to the
+    pelvis.  Single-camera depth for the upper body drifts slowly by
+    20-35 cm on a standing clip (measured on DOOOOM: head z range
+    35 cm, thorax 31 cm, subject visibly upright throughout), which
+    reads as the character leaning in/out.  Arms and legs are excluded:
+    their depth motion is fast and real (gestures, steps).  Config:
+    m4.depth_denoise {enabled, window_s, strength 0..1}; strength 0 or
+    enabled false is the old behaviour."""
+    cfg = m4.get("depth_denoise") or {}
+    if not cfg.get("enabled", True) or len(P) < 3 or "pelvis" not in idx:
+        return P, {"enabled": False}
+    strength = float(np.clip(cfg.get("strength", 0.7), 0.0, 1.0))
+    k = max(int(round(float(cfg.get("window_s", 0.5)) * fps)), 1)
+    if strength <= 0.0 or k <= 1:
+        return P, {"enabled": False}
+    P = P.copy()
+    pel = idx["pelvis"]
+    ker = np.ones(k) / k
+    moved = 0.0
+    joints = []
+    for name in DEPTH_DENOISE_JOINTS:
+        if name not in idx:
+            continue
+        j = idx[name]
+        rel = P[:, j, 2] - P[:, pel, 2]
+        sm = np.convolve(np.pad(rel, (k // 2, k - 1 - k // 2), mode="edge"),
+                         ker, mode="valid")
+        delta = strength * (sm - rel)
+        P[:, j, 2] += delta
+        moved = max(moved, float(np.abs(delta).max()))
+        joints.append(name)
+    return P, {"enabled": True, "window_frames": int(k), "strength": strength,
+               "joints": joints, "max_move_m": round(moved, 4)}
 
 
 # ---------------------------------------------------------------- uprightness
@@ -468,11 +528,29 @@ def apply_antiskate(P: np.ndarray, idx: dict[str, int], parents, fps: float, m4:
     released = 0
     # plants: (start, end, locked position per point) for runs >= min_run
     plants: list[tuple[int, int, dict[int, np.ndarray]]] = []
+    merge_gap = int(a_cfg.get("merge_gap_frames", 0))
+    height_m = float(m4["contact"]["height_m"])
+    merged = 0
     for k in range(len(ids)):
-        for (a, b) in _runs(contact[:, k]):
-            if b - a + 1 < min_run:
-                continue
-            pos = np.median(P[a:b + 1, ids[k]], axis=0)
+        runs = [(a, b) for (a, b) in _runs(contact[:, k])
+                if b - a + 1 >= min_run]
+        # Merge runs separated by a short gap while the foot stays near
+        # the floor: the speed gate fragments one long stand into many
+        # plants, each locked at its own median, so the foot steps
+        # between locks following the root drift (measured on a standing
+        # clip: 33 plants for feet that never left the ground).  A real
+        # step lifts the foot above the height gate, so it never merges.
+        spans: list[list[int]] = []
+        for a, b in runs:
+            if (spans and merge_gap > 0 and a - spans[-1][1] - 1 <= merge_gap
+                    and float(P[spans[-1][1] + 1:a, ids[k], 1].max(initial=0.0))
+                    <= height_m * 1.5):
+                spans[-1][1] = b
+                merged += 1
+            else:
+                spans.append([a, b])
+        for a, b in spans:
+            pos = np.median(P[a:b + 1, ids[k]][contact[a:b + 1, k]], axis=0)
             lock_pos[a:b + 1, k] = pos
             locked[a:b + 1, k] = True
             if plants and plants[-1][0] == a and plants[-1][1] == b:
@@ -557,8 +635,82 @@ def apply_antiskate(P: np.ndarray, idx: dict[str, int], parents, fps: float, m4:
         m = hi - lo + 2
         seg = _hermite(c0, c1, s0 * m * 0.5, s1 * m * 0.5, m)
         plan[lo:hi + 1] = seg[1:-1]
+    # Smooth the correction plan: the raw plan is the per-frame mean foot
+    # error, so detector jitter goes straight into the root path and the
+    # lock transitions spike joint acceleration in the exported BVH.
+    # A short moving average spreads the correction; the leg IK below
+    # still removes the per-side residual against the lock.
+    k_smooth = int(a_cfg.get("plan_smooth_frames", 1))
+    if k_smooth > 1 and T > 2:
+        ker = np.ones(k_smooth) / k_smooth
+        pad = np.pad(plan, ((k_smooth // 2, k_smooth - 1 - k_smooth // 2), (0, 0)),
+                     mode="edge")
+        plan = np.stack([np.convolve(pad[:, c], ker, mode="valid")
+                         for c in range(2)], axis=1)
+    # Stationary root anchoring: the plan above locks the feet by moving
+    # the root, so on a standing clip the root inherits the pelvis-vs-feet
+    # detector drift (measured on DOOOOM: 0.50 m root path, z range only
+    # 0.11 m, while standing still).  Smoothing the root alone would
+    # un-lock the feet; instead, while both feet have been in contact
+    # continuously for >= min_both_contact_s (standing evidence a walking
+    # or travelling clip does not produce: moonwalk/base/feet_cropped
+    # have no both-feet contact run >= 1 s), pull the TOTAL root path
+    # (input root + plan) towards its slow trend and let the leg IK below
+    # absorb the residual so the feet stay locked.  The weight ramps in
+    # over ramp_s so the correction has no step.  With include_y the
+    # same trend pull applies to root Y (crouch-compensation wiggle);
+    # the leg IK re-locks the feet on the floor either way.
+    anchor_rep: dict = {"enabled": False}
+    anchor_dy = np.zeros(T)
+    ra_cfg = m4.get("root_anchor") or {}
+    if ra_cfg.get("enabled", True) and T > 2 and "pelvis" in idx:
+        strength = float(np.clip(ra_cfg.get("strength", 1.0), 0.0, 1.0))
+        k_anchor = max(int(round(float(ra_cfg.get("window_s", 2.0)) * fps)), 1)
+        min_run = max(int(round(float(ra_cfg.get("min_both_contact_s", 1.0)) * fps)), 1)
+        ramp = max(int(round(float(ra_cfg.get("ramp_s", 0.5)) * fps)), 1)
+        side_cols = {s: [k for k, n in enumerate(names) if n.startswith(s + "_")]
+                     for s in ("r", "l")}
+        if strength > 0.0 and k_anchor > 1 and all(side_cols.values()):
+            both = np.ones(T, bool)
+            for cols in side_cols.values():
+                both &= contact[:, cols].any(axis=1)
+            weight = np.zeros(T)
+            for a, b in _runs(both):
+                if b - a + 1 >= min_run:
+                    weight[a:b + 1] = 1.0
+            if weight.any():
+                # ramp the weight edges (moving average over ramp frames)
+                ker_w = np.ones(ramp) / ramp
+                weight = np.convolve(
+                    np.pad(weight, (ramp // 2, ramp - 1 - ramp // 2), mode="edge"),
+                    ker_w, mode="valid")
+                weight = np.clip(weight, 0.0, 1.0)
+                include_y = bool(ra_cfg.get("include_y", False))
+                axes = [0, 1, 2] if include_y else [0, 2]
+                total = P[:, idx["pelvis"]][:, axes].copy()
+                total[:, [axes.index(0), axes.index(2)]] += plan
+                ker_a = np.ones(k_anchor) / k_anchor
+                pad_a = np.pad(total, ((k_anchor // 2, k_anchor - 1 - k_anchor // 2),
+                                       (0, 0)), mode="edge")
+                trend = np.stack([np.convolve(pad_a[:, c], ker_a, mode="valid")
+                                  for c in range(len(axes))], axis=1)
+                delta = (weight * strength)[:, None] * (trend - total)
+                plan = plan + delta[:, [axes.index(0), axes.index(2)]]
+                if include_y:
+                    anchor_dy = delta[:, axes.index(1)]
+                anchor_rep = {
+                    "enabled": True,
+                    "window_frames": int(k_anchor),
+                    "strength": strength,
+                    "anchored_frames": int((weight > 0.5).sum()),
+                    "weight_mean": round(float(weight.mean()), 4),
+                    "max_correction_m": round(float(np.abs(delta).max()), 4),
+                }
+    rep["root_anchor"] = anchor_rep
     P[:, :, 0] += plan[:, 0:1]
     P[:, :, 2] += plan[:, 1:2]
+    if anchor_dy.any():
+        P[:, :, 1] += anchor_dy[:, None]
     # leg IK: the residual of the plan (two feet planted at the same time ask
     # for different root corrections, so the plan can only take the average;
     # a foot may also be above its lock in Y) is removed by the two-bone leg
@@ -596,6 +748,7 @@ def apply_antiskate(P: np.ndarray, idx: dict[str, int], parents, fps: float, m4:
                                              "p90": round(float(np.percentile(v_after[contact2], 90)), 4),
                                              "max": round(float(v_after[contact2].max()), 4)}
     rep["plants"] = int(len(plants))
+    rep["merged_runs"] = int(merged)
     rep["released"] = int(released)
     rep["locked_frames"] = int(locked.any(axis=1).sum())
     rep["plant_frames"] = int(in_plant.sum())
@@ -622,6 +775,8 @@ def apply_m4(positions: np.ndarray, cfg: dict, skel, fps: float,
     report: dict = {"enabled": True}
     P, rep_g = apply_ground(P, feets, fps, m4)
     report["ground"] = rep_g
+    P, rep_d = apply_depth_denoise(P, idx, fps, m4)
+    report["depth_denoise"] = rep_d
     P, rep_u = apply_upright(P, idx, parents, m4)
     report["upright"] = rep_u
     P, rep_l = apply_joint_limits(P, idx, parents, m4)
