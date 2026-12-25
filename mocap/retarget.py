@@ -127,11 +127,24 @@ def build_retarget_maps(joints: list[str]) -> dict:
         maps[target] = {
             "joints": {k: v for k, v in jmap.items() if v is not None},
             "unmapped_source": [k for k, v in jmap.items() if v is None],
-            "notes": _NOTES[target],
+            "notes": _NOTES[target] + _NEUTRAL_NOTE,
         }
     return {"format": "light_mocap_retarget_map_v1", "source_joints": list(joints),
             "maps": maps}
 
+
+# Measured retargeting onto a skinned character (CesiumMan, Blender,
+# DOOOOM 24-joint BVH): the head joint sits in front of the neck in
+# posed frames, so neck/head carry a constant ~90 deg pitch delta vs
+# the T-pose rest, and ankle/toe carry a constant ~17-34 deg pitch
+# offset vs a flat character foot.  A plain rotation-delta transfer
+# pitches the character's head fully forward and sinks its feet;
+# subtract each such joint's median (neutral) delta first.
+_NEUTRAL_NOTE = (" Neutral offsets: neck/head carry a constant ~90 deg pitch delta vs rest "
+                 "(head joint sits in front of the neck) and ankle/toe a constant ~17-34 deg "
+                 "pitch offset; subtract each joint's median delta before retargeting or "
+                 "the character's head pitches forward and its feet sink.  Align A-pose "
+                 "target arm rest directions to the source T-pose before transfer.")
 
 _NOTES = {
     "mixamo": ("Mixamo has no clavicle-free equivalent of the project's l_shoulder/r_shoulder "

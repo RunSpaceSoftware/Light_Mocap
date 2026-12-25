@@ -30,6 +30,7 @@ from mocap.skeleton.wrist_fit import (
     finger_foreshorten,
     fit_wrist_series,
     limit_steps,
+    neutral_palm_normal,
     wrist_cfg,
 )
 
@@ -99,7 +100,7 @@ def _sweep_measured(F_rest, dev_deg, flex_deg, twist_deg) -> np.ndarray:
 
 
 def _track_sequence(F_rest, G, dev_deg, flex_deg, twist_deg, local_deg: float = 15.0,
-                    noise_deg: float = 0.0, seed: int = 0):
+                    noise_deg: float = 0.0, seed: int = 0, side: str = "l"):
     """Per-frame measured hand frames (G @ L) -> world_rel landmarks and 2D."""
     rng = np.random.default_rng(seed)
     T = len(twist_deg)
@@ -110,7 +111,7 @@ def _track_sequence(F_rest, G, dev_deg, flex_deg, twist_deg, local_deg: float = 
         tw = twist_deg[t] + (rng.normal(0.0, noise_deg) if noise_deg else 0.0)
         L = compose_wrist(np.radians(dev_deg[t]), np.radians(flex_deg[t]), np.radians(tw))
         F = G[t] @ L
-        local = default_hand_local("l", local_deg)
+        local = default_hand_local(side, local_deg)
         wr = local_to_world(local, F, np.zeros(3))
         world_rel[t] = wr
         pts2d[t] = wr[:, :2] * scale * np.array([1.0, -1.0])
@@ -254,19 +255,21 @@ def test_apply_hands_synthetic_sweep_monotone_and_capped(tmp_path):
         forearm_rest = fit.rest[w_i] - fit.rest[e_i]
         forearm_rest /= np.linalg.norm(forearm_rest)
         F_rest = frame_from_forearm(forearm_rest)
-        # body-pose forearm frame per frame (same construction as the fit)
+        # anatomical-neutral forearm frame per frame (same construction as
+        # the fit: palm to midline, not the body-fit wrist roll)
+        s_i = base_idx[f"{side}_shoulder"]
+        tri = base_idx["thorax"]
         G = np.empty((T, 3, 3))
         for k in range(T):
             ut = fit.positions[k, w_i] - fit.positions[k, e_i]
             ut = ut / max(float(np.linalg.norm(ut)), 1e-9)
-            pred = W_body[k, w_i] @ F_rest[:, 2]
-            z = pred - ut * float(np.dot(ut, pred))
-            z = z / max(float(np.linalg.norm(z)), 1e-9)
+            z = neutral_palm_normal(ut, side, fit.positions[k, e_i] - fit.positions[k, s_i],
+                                    fit.positions[k, w_i], fit.positions[k, tri])
             x = np.cross(ut, z)
             x = x / max(float(np.linalg.norm(x)), 1e-9)
             G[k] = np.column_stack([x, ut, z])
         # fingers in the image plane: 2D hand points from the same world_rel
-        wr, pts2d = _track_sequence(F_rest, G, dev_true, flex_true, twist_true)
+        wr, pts2d = _track_sequence(F_rest, G, dev_true, flex_true, twist_true, side=side)
         world = np.zeros((T, 21, 3))
         scale = 150.0 / 0.085
         wp = fit.positions[:, w_i]
@@ -403,3 +406,73 @@ def test_apply_hands_foreshortened_sweep_limits_finger_steps(tmp_path):
             over = steps > pair_lim + 1e-2
             assert not over.any(), (nm, float(steps[over].max()), int(np.argmax(steps - pair_lim)))
         assert max_finger_step > 1.0     # there was real finger motion to cap
+
+
+def test_hand_frame_palm_normal_sign_both_sides():
+    """Palm to camera (+Z), fingers up (+Y): z must point OUT of the palm
+    (+Z) for both hands, thumb on the palmar side, finger curl toward +z.
+    Regression: SIDE_SIGN was inverted, so z pointed out of the back of the
+    hand, flexion measured negative and was clamped away, and exported
+    palms faced backwards on a skinned character."""
+    for side in ("l", "r"):
+        local = default_hand_local(side, 45.0)
+        # local frame itself: thumb CMC palmar (+z), tips curl toward +z,
+        # index on the thumb side of the pinky
+        assert local[1, 2] > 0
+        assert local[12, 2] > local[9, 2] + 0.01
+        # place palm to camera, fingers up: x = cross(y, z) = +X
+        F = np.column_stack([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+        wr = local_to_world(local, F, np.zeros(3))
+        Fm = hand_frame(wr, side)
+        assert Fm[2, 2] > 0.9, (side, Fm)
+        assert Fm[1, 1] > 0.9
+        # thumb sits on the palm side of the knuckle plane
+        pc = wr[[0, 5, 9, 13, 17]].mean(axis=0)
+        assert float(np.dot(wr[1] - pc, Fm[:, 2])) > 0
+
+
+def test_neutral_palm_normal_and_pronated_extension():
+    """Forearm forward, elbow bent: neutral palm faces the midline.
+    Pronated (palm down) wrist extension (fingers up) must decompose as
+    twist ~+-90 + flex ~-70, NOT as >100 deg deviation (old Rz Rx Ry
+    order), or the deviation clamp destroys the pose."""
+    from mocap.skeleton.wrist_fit import neutral_palm_normal
+    for side, palm_in in (("l", -1.0), ("r", 1.0)):
+        u = np.array([0.0, 0.0, 1.0])            # forearm toward camera
+        a = np.array([0.0, -1.0, 0.0])           # upper arm down
+        wrist = np.array([palm_in * -0.3, 1.1, 0.3])
+        z0 = neutral_palm_normal(u, side, a, wrist, np.array([0.0, 1.3, 0.0]))
+        assert z0[0] * palm_in > 0.8, (side, z0)  # palm to midline
+        x = np.cross(u, z0); x /= np.linalg.norm(x)
+        G = np.column_stack([x, u, z0])
+        # measured: palm to camera, fingers up (pronated extension)
+        F = np.column_stack([[-palm_in, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+        if np.linalg.det(F) < 0:
+            F[:, 0] *= -1
+        dev, flex, twist = np.degrees(decompose_wrist(G.T @ F))
+        assert abs(abs(twist) - 90) < 25, (side, dev, flex, twist)
+        assert flex < -45, (side, dev, flex, twist)
+        assert abs(dev) < 45, (side, dev, flex, twist)
+
+
+def test_sign_choice_not_trapped_by_one_flipped_frame():
+    """One landmark depth-flip frame must not trap the twist+180 branch
+    for the following stretch (greedy choice did; DP + flip penalty)."""
+    T = 60
+    F_rest = frame_from_forearm(np.array([0.0, -1.0, 0.0]))
+    # forearm forward, neutral palm inward (left): G columns x/y/z
+    u = np.array([0.0, 0.0, 1.0]); z0 = np.array([-1.0, 0, 0])
+    x = np.cross(u, z0); G = np.column_stack([x, u, z0])
+    twist_true = np.full(T, 80.0)
+    F_meas = np.stack([G @ compose_wrist(0.0, np.radians(-20.0), np.radians(tw))
+                       for tw in twist_true])
+    F_meas[30] = G @ compose_wrist(0.0, np.radians(-20.0), np.radians(-18.0))
+    w = fit_wrist_series(
+        F_meas, F_rest, np.tile(np.eye(3), (T, 1, 1)),
+        np.tile(u, (T, 1)), np.ones(T), np.ones(T, bool), np.ones(T, int),
+        np.ones(T), np.tile(np.array([0.3, 1.1, 0.3]), (T, 1)),
+        np.tile(np.array([0.0, 1.3, 0.0]), (T, 1)), {},
+        side="l", upper_dir=np.tile(np.array([0.0, -1.0, 0.0]), (T, 1)))
+    psi = w["psi_deg"]
+    assert np.median(psi[35:]) > 45, psi[35:]
+    assert np.median(psi[:25]) > 45, psi[:25]

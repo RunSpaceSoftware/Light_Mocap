@@ -103,8 +103,8 @@ person:
 # is the body wrist the crop came from, never the model's handedness label.
 tracking:
   hands:
-    enabled: false             # GUI: "Hands and fingers"
-    fingers: true              # false = palm-plane wrist orientation only (24-joint skeleton)
+    enabled: true              # GUI: "Hands (palm orientation)" (on by default since 2026-12-25; --no-hands / GUI toggle to disable; missing model = warning + body-only export)
+    fingers: false             # false (DEFAULT since 2026-12-25) = tracked palm orientation + relaxed natural fingers exported (64 joints, fingers not tracked); true = tracked fingers (opt-in --fingers / GUI "Track fingers"; unreliable when hands are small in frame, see docs/KNOWN_LIMITS.md)
     backend: mediapipe         # mediapipe | rtmpose (see docs/DECISIONS.md for the comparison)
     model: models/hand_landmarker.task
     model_url: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
@@ -118,8 +118,15 @@ tracking:
     # old single shared VIDEO landmarker; rtmpose_models = the RTMPose model.
     mode: per_hand_video        # per_hand_image | per_hand_video | baseline (A/B winner, see DECISIONS)
     min_confidence: 0.25       # detection/presence/tracking threshold of the landmarker
-    min_confidence_validated: 0.25  # a detection that fails the shape check is only kept (flagged)
-                                    # above this score; below it, it is rejected and retried
+    min_confidence_validated: 0.99  # a detection that fails the shape check is only kept (flagged)
+                                    # at/above this handedness score; below it, it is rejected and
+                                    # the frame is interpolated instead. Was 0.25 (= min_confidence,
+                                    # so the shape check never rejected anything: 94/411 kept
+                                    # detections implausible on DOOOOM, palm flips 10/15). 0.99
+                                    # measured on DOOOOM (provisional): flips 8/8, implausible kept
+                                    # 94 -> 48, detection L/R 90/88.7% -> 89.1/76.5% (gaps are
+                                    # interpolated, not frozen). Handedness score alone cannot
+                                    # gate garbage (median 0.99 on implausible shapes).
     min_wrist_confidence: 0.3  # body wrist confidence needed to place a crop
     min_elbow_confidence: 0.5  # elbow confidence needed to aim/size the crop from
                                # the forearm (below: shoulder->wrist + body-height size)
@@ -149,6 +156,13 @@ tracking:
     blend_frames: 4            # ease a returning hand in over this many frames (no pop)
     fade_frames: 6             # fade to the relaxed pose after the predicted gap
     relaxed_flex_deg: 15       # finger flexion of the relaxed pose used when not tracked
+    # relaxed finger pose exported when fingers are NOT tracked (the default):
+    # per-segment flexion in degrees, slight natural curl (not stiff, not fist)
+    relaxed_pose:
+      mcp: 18                  # knuckle flexion, index/middle/ring/pinky
+      pip: 26
+      dip: 16
+      thumb: 10                # every thumb joint
     # fist / curl check (2D finger geometry, no model): a finger is curled
     # when bend >= curl_bend_deg AND tip-to-MCP chord / segment sum <=
     # curl_chord; extended when bend <= ext_bend_deg AND chord >= ext_chord;
@@ -195,28 +209,36 @@ tracking:
       thumb_ip_flex: [-15, 80]
     # finger rotations are filtered in quaternion space (never Euler)
     smooth:
-      window: 11
+      window: 7          # was 11: 367 ms Savitzky-Golay flattened curl peaks (fitted/measured bend ~0.65 on DOOOOM); 7 keeps flicker capped by max_step
       polyorder: 2
       max_step_deg: 12          # hard cap on the per-frame step of a finger joint (was 20, before that 30). A/B on the 2 real clips (heavy model): window 11 + cap 12 cut exported-BVH finger flicker 15-27% (street R mean bone-direction step 11.04 -> 8.62 deg, p95 31.7 -> 23.1) with hand fit error unchanged within ~1% (urban L 4.52 -> 4.54 cm, R 5.86 -> 5.92 cm). Window 15 cut flicker more but risks lagging fast gestures; measured in docs/DECISIONS.md.
     # wrist / palm orientation model (mocap/skeleton/wrist_fit.py): the
     # measured hand frame is decomposed relative to the body-pose forearm
-    # as Rz(dev) Rx(flex) Ry(twist); the palm-normal sign is chosen by temporal
+    # as Ry(twist) Rx(flex) Rz(dev) about the anatomical neutral palm
+    # (palm to midline); the palm-normal sign is chosen by temporal
     # continuity + body prior, the angles are limited anatomically, low-
     # confidence frames (edge-on palm, foreshortened fingers, predicted/faded)
     # are interpolated, the twist is median-filtered and smoothed in quaternion
     # space, and every step is capped
     wrist:
-      max_twist_deg: 90          # pronation/supination about the forearm, both sides
-      max_flex_deg: 80           # wrist flexion/extension about the lateral axis
-      radial_deviation_deg: 20   # +deviation (toward the thumb side)
-      ulnar_deviation_deg: 30    # -deviation (toward the pinky side)
+      # limits widened 2026-12-25 (provisional, DOOOOM measured): with the
+      # anatomical neutral reference the measured angles run twist p95
+      # ~105, flex extension median -25..-34 (p5 -66), radial deviation
+      # median ~21 (p75 ~44) -- body-wrist direction error + landmark depth
+      # inflate all three, and the old textbook limits (90/80/20/30) clamped
+      # real gestures into flipped palms.  Still hard bounds vs 180 flips.
+      max_twist_deg: 110         # pronation/supination about the forearm, both sides
+      max_flex_deg: 95           # wrist flexion/extension about the lateral axis
+      radial_deviation_deg: 45   # deviation toward the thumb side (sign mirrors per side)
+      ulnar_deviation_deg: 45    # deviation toward the pinky side
       conflict_margin_deg: 20    # |twist| beyond max_twist + this = outlier (discarded)
       edge_on_min: 0.25          # |palm normal . camera axis| below this = low confidence
       foreshorten_min: 0.45      # 2D/3D finger ratio below this = low confidence
       median_window: 5           # running median window for twist outliers
       median_outlier_deg: 30     # twist further than this from the running median is replaced by it
       max_step_deg: 20           # hard cap on the per-frame wrist step (was 45 for the twist alone)
-      prior_weight: 0.35         # weight of the body prior vs temporal continuity (sign choice)
+      prior_weight: 0.05         # body prior weight in sign choice (gestures often palm-out)
+      flip_penalty_deg: 45       # cost of choosing the mirrored twist+180 branch over measured
       anatomy_weight: 1.0        # weight of the anatomical range in the sign choice
       smooth_window: 5
       smooth_polyorder: 2
@@ -224,6 +246,7 @@ tracking:
       open_chord: 0.85           # 2D curl chord at/above this = clearly extended finger
       open_flex_cap_deg: 35      # flexion limit for a clearly extended (open) finger
       hold_alpha: 0.5            # foreshortened frames: blend toward the previous finger bend
+      jump_outlier_deg: 70       # single-frame orientation jump vs both neighbours = outlier
     warn_hand_forearm_ratio: [0.5, 1.0]   # measured hand length / forearm length outside this warns
   face:
     enabled: false             # GUI: "Head and face" (off by default, optional model)
@@ -326,9 +349,15 @@ skeleton:
     l_shoulder: 11
     l_elbow: 13
     l_wrist: 15
+    # Palm centre = midpoint(index, pinky) knuckles (~0.07-0.09 m from the
+    # wrist).  These were missing until 2026-12-25: unmapped joints default
+    # to the origin, so the exported wrist->hand bone measured the
+    # wrist-to-origin distance (0.33/0.36 m on DOOOOM, the "long sleeve").
+    hand_l: [19, 17]
     r_shoulder: 12
     r_elbow: 14
     r_wrist: 16
+    hand_r: [20, 18]
   # Halpe-26 (RTMPose body with feet) -> unified joints.  Values: a Halpe
   # index, [a, b] midpoint, [a, b, t] = a + t*(b-a), or [a, b, c, d, t] =
   # mid(a,b) + t*(mid(c,d) - mid(a,b)).
@@ -476,6 +505,19 @@ skeleton_fit:
 # Correction 3: cheap root motion estimate (approximate!).  Root X/Z come
 # from the 2D hip position and the apparent body scale under a pinhole camera
 # with the configured horizontal FOV; the result is smoothed heavily.
+# One-time per-person calibration (docs/CALIBRATION.md): A-pose video +
+# tape measurements (height/arm/leg/finger, cm) -> profile JSON via
+# `mocap calibrate`, then `mocap run clip.mp4 --calibration profile.json`.
+# profile: null = no calibration, previous behaviour unchanged.
+calibration:
+  profile: null
+  min_frames: 30
+  min_confidence: 0.5
+  min_good_frac: 0.7
+  arm_angle_deg: 45
+  arm_angle_tol_deg: 25
+  max_joint_std_m: 0.03
+
 root_motion:
   mode: approx               # approx | off
   fov_deg: 60                # horizontal field of view of the camera

@@ -44,6 +44,8 @@ mocap run walking.mp4 --person 420,310   # track the person at x,y (display pixe
 mocap bench walking.mp4                  # per-stage timing + peak RAM
 mocap preview walking.mp4 -o preview.mp4 # video | fitted skeleton, side by side
 mocap compare walking.mp4 -o compare_report.md   # MediaPipe vs RTMPose + 3D lifter
+mocap calibrate apose.mp4 --height-cm 180 --arm-cm 62 --leg-cm 92 --finger-cm 9 -o me.json
+mocap run walking.mp4 --calibration me.json  # one-time per-person calibration (docs/CALIBRATION.md)
 mocap calibrate-bvh --out tmp/calibration   # BVH calibration set for checks
 mocap check-bvh file.bvh                 # independent second-parser FK check
 mocap hands-diag walking.mp4 --out hands_out   # hand diagnostics + worst frames
@@ -92,11 +94,17 @@ launch a dialog offers the one-time model download into `models\` next to the
 exe; afterwards the app runs offline.  Not code-signed; verified on this PC
 only (clean-folder launch + worker run).
 
-Optional stages, off by default: **Hands and fingers** (`tracking.hands.enabled`,
-64-joint BVH) and **Head and face** (`tracking.face.enabled`, head rotation +
-52 blendshape weights as `.face.json` / `.face.csv`).  The GUI header shows
-whether their models are found; a stage whose model is missing is refused with
-the exact download command (`python scripts/download_models.py --only hands|face`).
+**Hands** (`tracking.hands.enabled`, 64-joint BVH) are **on by default**
+for palm orientation, with relaxed natural fingers following the palm -
+GUI "Hands (palm orientation)" toggle or CLI `--no-hands` to disable
+(`--hands` to force on).  **Tracked fingers** are opt-in (`--fingers` /
+GUI "Track fingers (experimental)"): at full-body framing fingers are
+~10 px and tracked fingers look wrong; film closer (upper-body) for
+finger work.  **Head and face** (`tracking.face.enabled`, head
+rotation + 52 blendshape weights as `.face.json` / `.face.csv`) stays off by
+default.  The GUI header shows whether their models are found; a missing hand
+model warns and exports body-only (24 joints) instead of failing, and the GUI
+shows the exact download command (`python scripts/download_models.py --only hands|face`).
 Both are **provisional** (2 real clips, no ground truth) - see
 `docs/KNOWN_LIMITS.md`.
 

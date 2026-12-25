@@ -663,14 +663,18 @@ class MainWindow(QMainWindow):
             "frames (street 457 -> 135, urban 337 -> 97) at the cost of ~11-12 cm mean target "
             "displacement per frame; validate visually before enabling.")
         _add_row(f, "", self.w_self_collision)
-        self.w_hands = QCheckBox("Hands and fingers")
+        self.w_hands = QCheckBox("Hands (palm orientation)")
         self.w_hands.setToolTip("Track both hands (MediaPipe HandLandmarker on full-resolution crops) "
-                                "and fit 3-segment fingers; adds ~60-75 finger joints to the BVH "
-                                "(64 joints total) and roughly doubles the run time. Finger tracking "
-                                "from one camera is noisy and limited by hand pixel size; relaxed "
-                                "hands are a fixed rest hand (fit), not tracked motion.")
+                                "for palm orientation; exported fingers are a relaxed natural pose "
+                                "that follows the palm (64 joints total). Adds run time.")
         self.w_hands.toggled.connect(self._update_tracking_status)
         _add_row(f, "", self.w_hands)
+        self.w_fingers = QCheckBox("Track fingers (experimental)")
+        self.w_fingers.setToolTip("Fit tracked 3-segment fingers instead of the relaxed pose. "
+                                  "Only reliable when hands are large in frame (film closer / "
+                                  "upper-body framing); at full-body distance fingers are ~10 px "
+                                  "and the result looks wrong. Off by default.")
+        _add_row(f, "", self.w_fingers)
         self.w_face = QCheckBox("Head and face")
         self.w_face.setToolTip("MediaPipe FaceLandmarker on a full-resolution head crop: head/neck "
                                "rotation, face overlay + blendshape panel, ARKit blendshapes exported next to the BVH; "
@@ -756,6 +760,41 @@ class MainWindow(QMainWindow):
         self.adv_box.toggled.connect(lambda on: self.adv_body.setVisible(on))
         self.adv_body.setVisible(False)
         form.addWidget(self.adv_box)
+
+        # -- Calibration (one-time per person; docs/CALIBRATION.md)
+        cal_box = QGroupBox("Calibration (one-time per person)")
+        fc = QFormLayout(cal_box)
+        fc.setContentsMargins(4, 4, 4, 4)
+        fc.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.w_cal_profile = QLineEdit()
+        self.w_cal_profile.setPlaceholderText("no profile (assumed proportions)")
+        self.w_cal_profile.setToolTip("Calibration profile JSON from an A-pose video + measurements. "
+                                      "Empty = previous behaviour with assumed proportions.")
+        btn_cal_pick = QPushButton("Load...")
+        btn_cal_pick.clicked.connect(self._on_pick_calibration_profile)
+        cal_row = QHBoxLayout()
+        cal_row.addWidget(self.w_cal_profile, 1)
+        cal_row.addWidget(btn_cal_pick)
+        _add_row(fc, "Profile", cal_row)
+        self.w_cal_meas = {}
+        for key, label, tip, hi in (
+                ("calib_height_cm", "Height", "Standing height, floor to top of head, cm", 230),
+                ("calib_arm_cm", "Arm", "Shoulder joint to wrist, arm straight, cm", 110),
+                ("calib_leg_cm", "Leg", "Hip joint to ankle, leg straight, cm", 130),
+                ("calib_finger_cm", "Finger", "Middle finger, base knuckle to fingertip, cm", 16)):
+            w = QDoubleSpinBox()
+            w.setRange(0, hi)
+            w.setDecimals(1)
+            w.setSuffix(" cm")
+            w.setToolTip(tip + " (needed only to create a profile)")
+            self.w_cal_meas[key] = w
+            _add_row(fc, label, w)
+        self.btn_cal_create = QPushButton("Create profile from A-pose video...")
+        self.btn_cal_create.setToolTip("Pick the one-time A-pose calibration video; measurements above "
+                                       "are required. See docs/CALIBRATION.md for how to record it.")
+        self.btn_cal_create.clicked.connect(self._on_create_calibration)
+        fc.addRow(self.btn_cal_create)
+        form.addWidget(cal_box)
 
         self.btn_save_settings = QPushButton("Save settings")
         self.btn_save_settings.setObjectName("tool")
@@ -1208,7 +1247,8 @@ class MainWindow(QMainWindow):
         self.w_root.setChecked(bool(s["root_motion"]))
         self.w_m4.setChecked(bool(s.get("ground_and_feet", True)))
         self.w_self_collision.setChecked(bool(s.get("avoid_self_intersection", False)))
-        self.w_hands.setChecked(bool(s.get("hands_enabled", False)))
+        self.w_hands.setChecked(bool(s.get("hands_enabled", True)))
+        self.w_fingers.setChecked(bool(s.get("fingers_enabled", False)))
         self.w_face.setChecked(bool(s.get("face_enabled", False)))
         self._update_tracking_status()
         self.w_fov.setValue(float(s["fov_deg"]))
@@ -1231,6 +1271,9 @@ class MainWindow(QMainWindow):
         self.w_threads.setCurrentIndex({"balanced": 0, "all": 1, "custom": 2}.get(s["threads_mode"], 0))
         self.w_threads_n.setValue(int(s["threads_custom"]))
         self.w_mem.setValue(int(s["memory_limit_mb"]))
+        self.w_cal_profile.setText(s.get("calibration_profile") or "")
+        for _k, _w in self.w_cal_meas.items():
+            _w.setValue(float(s.get(_k, 0.0)))
         self.settings_box.setChecked(bool(s.get("show_settings", True)))
         self.settings_scroll.setVisible(bool(s.get("show_settings", True)))
         self._update_export_summary()
@@ -1244,6 +1287,7 @@ class MainWindow(QMainWindow):
         s["ground_and_feet"] = bool(self.w_m4.isChecked())
         s["avoid_self_intersection"] = bool(self.w_self_collision.isChecked())
         s["hands_enabled"] = bool(self.w_hands.isChecked())
+        s["fingers_enabled"] = bool(self.w_fingers.isChecked())
         s["face_enabled"] = bool(self.w_face.isChecked())
         s["fov_deg"] = float(self.w_fov.value())
         s["body_height_m"] = float(self.w_height.value())
@@ -1274,6 +1318,9 @@ class MainWindow(QMainWindow):
         s["threads_custom"] = int(self.w_threads_n.value())
         s["memory_limit_mb"] = int(self.w_mem.value())
         s["show_settings"] = bool(self.settings_box.isChecked())
+        s["calibration_profile"] = self.w_cal_profile.text().strip()
+        for _k, _w in self.w_cal_meas.items():
+            s[_k] = float(_w.value())
         out = gs.sanitize(s)
         return out
 
@@ -1293,6 +1340,60 @@ class MainWindow(QMainWindow):
         self.settings = dict(gs.DEFAULTS)
         self._apply_settings_to_widgets()
         self._append_log("[gui] settings reset to defaults (not saved yet)")
+
+    def _on_pick_calibration_profile(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "Calibration profile", "",
+                                           "Calibration profile (*.json)")
+        if f:
+            self.w_cal_profile.setText(f)
+
+    def _on_create_calibration(self) -> None:
+        """Create a profile from an A-pose video + the measurement fields.
+
+        Runs the body pipeline on the (short) calibration clip; errors from
+        the pose checks are shown verbatim so the user knows how to
+        re-record (docs/CALIBRATION.md)."""
+        meas = {k.replace("calib_", ""): float(w.value())
+                for k, w in self.w_cal_meas.items()}
+        if any(v <= 0 for v in meas.values()):
+            QMessageBox.warning(self, "Calibration",
+                                "Fill in height, arm, leg and finger measurements (cm) first.")
+            return
+        video, _ = QFileDialog.getOpenFileName(
+            self, "A-pose calibration video", "",
+            "Videos (*.mp4 *.mov *.mkv *.avi *.webm)")
+        if not video:
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Save calibration profile",
+                                             "calibration_profile.json",
+                                             "Calibration profile (*.json)")
+        if not out:
+            return
+        try:
+            from ..calibration import build_profile, save_profile
+            from ..pipeline import run_pipeline
+            cfg = gs.apply_settings(self.cfg, self.collect_settings())
+            cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = False
+            cfg["tracking"].setdefault("face", {})["enabled"] = False
+            result = run_pipeline(video, cfg)
+            joints = list(cfg["skeleton"]["joints"])
+            parents = [joints.index(cfg["skeleton"]["parents"][j])
+                       if cfg["skeleton"]["parents"][j] != -1 else -1 for j in joints]
+            profile = build_profile(result.positions3d, joints, parents, meas,
+                                    confidence=result.confidence,
+                                    keypoints2d=result.keypoints2d,
+                                    image_size=(result.width, result.height),
+                                    source_video=Path(video).name,
+                                    cfg=cfg.get("calibration") or {})
+            save_profile(profile, out)
+        except Exception as exc:  # noqa: BLE001 - show the re-record guidance
+            QMessageBox.warning(self, "Calibration failed", str(exc))
+            self._append_log(f"[gui] calibration failed: {exc}")
+            return
+        self.w_cal_profile.setText(out)
+        self._append_log(f"[gui] calibration profile written to {out}")
+        QMessageBox.information(self, "Calibration",
+                                f"Profile saved to {out}.\nRuns will use it until cleared.")
 
     def _on_pick_output(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Output folder")
@@ -1341,7 +1442,7 @@ class MainWindow(QMainWindow):
     def _check_models_and_warn(self) -> dict:
         """Startup model check: log + Quality rows for missing hand/face models."""
         st = self._update_tracking_status()
-        for key, label in (("hands", "Hands and fingers"), ("face", "Head and face")):
+        for key, label in (("hands", "Hands (palm orientation)"), ("face", "Head and face")):
             if not st[key]["found"]:
                 line = (f"{label}: model file missing ({st[key]['model']}). "
                         f"Download it: {st[key]['download']}")

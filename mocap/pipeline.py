@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import resolve
-from .errors import NoPersonError, QualityWarning
+from .errors import MissingModelError, NoPersonError, QualityWarning
 from .export.bvh import write_bvh
 from .io import video_reader
 from .pose2d.base import PoseBackend
@@ -310,10 +310,20 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     else:
         backend = make_backend(cfg, backend_name) if pt_ana is None else make_backend(cfg, backend_name, person=pt_ana)
     trackers = {"hands": None, "face": None}
+    early_warnings: list[QualityWarning] = []
     if hands_on:
         from .tracking.hands import HandTracker
 
-        trackers["hands"] = HandTracker(cfg, threads=resolve_threads(cfg["bench"].get("threads", 4)))
+        try:
+            trackers["hands"] = HandTracker(cfg, threads=resolve_threads(cfg["bench"].get("threads", 4)))
+        except MissingModelError as exc:
+            # Hands are on by default; a missing hand model must not break a
+            # body-only run.  Skip fingers, say so, keep the 24-joint export.
+            hands_on = False
+            early_warnings.append(QualityWarning(
+                f"Hand tracking skipped: {exc} Fingers are not in this export; "
+                "download the model or pass --no-hands to silence this.",
+                category="hands"))
     if face_on:
         from .tracking.face import FaceTracker
 
@@ -367,7 +377,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     conf = np.stack(conf).astype(np.float32)
     pos3d = np.stack(pos3d).astype(np.float32)
     n_frames = len(conf)
-    warnings: list[QualityWarning] = []
+    warnings: list[QualityWarning] = list(early_warnings)
     person_report = {}
     try:
         person_report = dict(backend.person_report() or {})
@@ -595,8 +605,29 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
             raw_hands, prop_report = propagate_hands(video, raw_hands, n_frames, cfg, fs, fps,
                                                      body_wrist_full)
             times.hands += time.perf_counter() - t_prop
+        # orient the relaxed/fist fallback along each forearm (neutral palm)
+        from .skeleton.wrist_fit import neutral_palm_normal
+        relaxed_frames = {}
+        tri_i = idx_body.get("thorax", idx_body.get("pelvis", 0))
+        for _side in ("l", "r"):
+            _wi, _ei, _si = (idx_body[f"{_side}_wrist"], idx_body[f"{_side}_elbow"],
+                             idx_body[f"{_side}_shoulder"])
+            _frames = np.tile(np.eye(3), (n_frames, 1, 1))
+            for _t in range(n_frames):
+                _u = pos3d[_t, _wi] - pos3d[_t, _ei]
+                _nu = float(np.linalg.norm(_u))
+                if _nu < 1e-9:
+                    continue
+                _u = _u / _nu
+                _z = neutral_palm_normal(_u, _side, pos3d[_t, _ei] - pos3d[_t, _si],
+                                         pos3d[_t, _wi], pos3d[_t, tri_i])
+                _x = np.cross(_u, _z)
+                _x = _x / max(float(np.linalg.norm(_x)), 1e-9)
+                _frames[_t] = np.column_stack([_x, _u, _z])
+            relaxed_frames[_side] = _frames
         hand_tracks = postprocess_hand(raw_hands, n_frames, cfg, fps,
-                                       (info.out_width, info.out_height), fs, body_wrist)
+                                       (info.out_width, info.out_height), fs, body_wrist,
+                                       relaxed_frames=relaxed_frames)
         hand_report = dict(hand_tracks["report"])
         hand_report["propagation"] = prop_report
         trk = trackers.get("hands")
@@ -838,7 +869,8 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
                         root_translation=root_path,
                         twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),
                                      float(sf_cfg.get("twist_plane_hi", 0.4))),
-                        symmetrize=sf_cfg.get("symmetrize"))
+                        symmetrize=sf_cfg.get("symmetrize"),
+                        bone_lengths=(cfg.get("calibration") or {}).get("bone_lengths_m"))
     # M4 refit passes: the rotation fit + smoothing reintroduce foot
     # slide and floor penetration that the target-space anti-skate lock
     # had removed (the lock is exact in target space, the exported BVH
@@ -866,7 +898,8 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
                                 root_translation=root_refit,
                                 twist_plane=(float(sf_cfg.get("twist_plane_lo", 0.1)),
                                              float(sf_cfg.get("twist_plane_hi", 0.4))),
-                                symmetrize=sf_cfg.get("symmetrize"))
+                                symmetrize=sf_cfg.get("symmetrize"),
+                                bone_lengths=(cfg.get("calibration") or {}).get("bone_lengths_m"))
             result.m4 = dict(result.m4 or {})
             result.m4["refit"] = rep_refit
         fit.fit_error_cm = first_error
@@ -905,7 +938,7 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         stage("export", 0.94)
     write_names = skel.joints
     write_parents = skel.parents
-    if fit.hand_report.get("fingers") and fit.hand_report.get("joints"):
+    if fit.hand_report.get("joints"):  # hands fit (tracked or relaxed fingers)
         write_names = fit.hand_report["joints"]
         write_parents = fit.hand_report["parents"]
     gcfg = out.get("gltf") or {}
@@ -1006,6 +1039,14 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
     out_path.parent.mkdir(parents=True, exist_ok=True)
     names = [str(n) for n in names]
     parents = [int(p) for p in parents]
+    # A hands fit is wider than the 24-joint body skeleton; if the caller
+    # passed body names for a finger fit, use the fit's own joint list
+    # (hands are on by default, so this is the common GUI export path).
+    hr = getattr(fit, "hand_report", None) or {}
+    if len(np.asarray(fit.offsets)) != len(names) and hr.get("joints") \
+            and len(hr["joints"]) == len(np.asarray(fit.offsets)):
+        names = [str(n) for n in hr["joints"]]
+        parents = [int(p) for p in hr["parents"]]
     fps_use = float(fps if fps is not None else 30.0)
     if not opt["include_fingers"] and len(names) > 24:
         # drop the 40 finger joints (a finger joint's parent may be another

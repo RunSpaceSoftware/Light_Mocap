@@ -7,10 +7,22 @@ facing the camera), metres.
 
 Per frame, from the measured hand frame F (columns: x lateral, y wrist ->
 middle MCP, z palm normal out of the palm, `hand_model.hand_frame`) and the
-forearm frame G built from the body-pose forearm direction u and the body-pose
-predicted palm normal:
+forearm frame G built from the body-pose forearm direction u and the
+ANATOMICAL NEUTRAL palm normal (palm facing the body midline, thumb up when
+the forearm points forward): z0 = side_sign * cross(upper_arm_dir, u)
+blended with the towards-body and down directions for near-straight arms.
+The neutral reference matters: the body-fit wrist roll is a minimal rotation
+from the hanging rest forearm, whose "predicted palm" is palm-UP when the
+forearm points forward, so palm-down poses measured ~180 deg of twist,
+exceeded the anatomical clamp, and flipped to the palm-up branch (the
+scary-hands defect of 2026-12-25, together with the inverted palm-normal
+sign in hand_model).  Without `upper_dir`/`side` the old predicted-palm
+reference is used (unit tests with synthetic frames built on it).
 
-    L = G^T F = Rz(dev) Rx(flex) Ry(twist)
+    L = G^T F = Ry(twist) Rx(flex) Rz(dev)   (intrinsic: twist about the
+    forearm first, then flexion about the twisted lateral axis, then
+    deviation; the old Rz Rx Ry order read pronated wrist extension as
+    >100 deg of deviation and clamped it away)
 
   twist  pronation/supination about the forearm axis, limited to
          +-`max_twist_deg` (90);
@@ -70,6 +82,8 @@ DEFAULTS = {
     "open_chord": 0.85,
     "open_flex_cap_deg": 35.0,
     "hold_alpha": 0.5,
+    "jump_outlier_deg": 70.0,
+    "flip_penalty_deg": 45.0,
 }
 
 
@@ -83,12 +97,13 @@ def wrist_cfg(hcfg: dict | None) -> dict:
 
 
 def decompose_wrist(L: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(dev, flex, twist) radians of L = Rz(dev) Rx(flex) Ry(twist), vectorised
-    over leading axes of L (..., 3, 3)."""
+    """(dev, flex, twist) radians of L = Ry(twist) Rx(flex) Rz(dev),
+    vectorised over leading axes of L (..., 3, 3).  Row 1 of L is
+    [cos(flex) sin(dev), cos(flex) cos(dev), -sin(flex)]."""
     L = np.asarray(L, dtype=np.float64)
-    flex = np.arcsin(np.clip(L[..., 2, 1], -1.0, 1.0))
-    dev = np.arctan2(-L[..., 0, 1], L[..., 1, 1])
-    # Ry = Rx(-flex) Rz(-dev) L
+    flex = np.arcsin(np.clip(-L[..., 1, 2], -1.0, 1.0))
+    dev = np.arctan2(L[..., 1, 0], L[..., 1, 1])
+    # Ry = L @ Rz(-dev) @ Rx(-flex)
     cd, sd = np.cos(-dev), np.sin(-dev)
     cf, sf = np.cos(-flex), np.sin(-flex)
     Rz = np.zeros(L.shape)
@@ -99,13 +114,13 @@ def decompose_wrist(L: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     Rx[..., 0, 0] = 1.0
     Rx[..., 1, 1], Rx[..., 1, 2] = cf, -sf
     Rx[..., 2, 1], Rx[..., 2, 2] = sf, cf
-    Ry = Rx @ Rz @ L
+    Ry = L @ Rz @ Rx
     twist = np.arctan2(Ry[..., 0, 2], Ry[..., 0, 0])
     return dev, flex, twist
 
 
 def compose_wrist(dev, flex, twist) -> np.ndarray:
-    """Rz(dev) Rx(flex) Ry(twist) for scalar or (T,) angles."""
+    """Ry(twist) Rx(flex) Rz(dev) for scalar or (T,) angles."""
     dev = np.asarray(dev, dtype=np.float64)
     flex = np.asarray(flex, dtype=np.float64)
     twist = np.asarray(twist, dtype=np.float64)
@@ -125,7 +140,7 @@ def compose_wrist(dev, flex, twist) -> np.ndarray:
     Ry[..., 0, 0], Ry[..., 0, 2] = ct, st
     Ry[..., 1, 1] = 1.0
     Ry[..., 2, 0], Ry[..., 2, 2] = -st, ct
-    return Rz @ Rx @ Ry
+    return Ry @ Rx @ Rz
 
 
 def wrap180(a):
@@ -268,11 +283,44 @@ def limit_steps(loc: np.ndarray, max_deg) -> np.ndarray:
     return matrix_from_quat(q)
 
 
+def neutral_palm_normal(u: np.ndarray, side: str, upper_dir: np.ndarray,
+                        wrist_pos: np.ndarray, body_center: np.ndarray) -> np.ndarray:
+    """Anatomical neutral palm normal for one frame (unit, perpendicular to
+    forearm direction u): palm to the midline / thumb up.  Elbow bend-plane
+    term (magnitude sin(bend)) dominates when the elbow is bent; towards-body
+    (palm to the thigh when hanging) and down (palm down in a T-pose)
+    stabilise near-straight arms.  See module docstring for why the neutral
+    reference must not be the body-fit wrist roll."""
+    ut = np.asarray(u, dtype=np.float64)
+    s = 1.0 if side == "l" else -1.0
+    a = np.asarray(upper_dir, dtype=np.float64)
+    na = float(np.linalg.norm(a))
+    a = a / na if na > 1e-9 else ut
+    z = 2.0 * s * np.cross(a, ut)
+    inward = np.asarray(body_center, dtype=np.float64) - np.asarray(wrist_pos, dtype=np.float64)
+    inward = inward - ut * float(np.dot(ut, inward))
+    ni = float(np.linalg.norm(inward))
+    if ni > 1e-6:
+        z = z + 0.5 * inward / ni
+    down = np.array([0.0, -1.0, 0.0])
+    down = down - ut * float(np.dot(ut, down))
+    nd = float(np.linalg.norm(down))
+    if nd > 1e-6:
+        z = z + 0.25 * down / nd
+    z = z - ut * float(np.dot(ut, z))
+    nz = float(np.linalg.norm(z))
+    if nz < 1e-6:
+        z = np.array([0.0, 0.0, 1.0]) - ut * float(ut[2])
+        nz = max(float(np.linalg.norm(z)), 1e-9)
+    return z / nz
+
+
 def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.ndarray,
                      u: np.ndarray, weight: np.ndarray, detected: np.ndarray,
                      state: np.ndarray, foreshorten: np.ndarray,
                      wrist_pos: np.ndarray, body_center: np.ndarray,
-                     hcfg: dict | None = None) -> dict:
+                     hcfg: dict | None = None, side: str | None = None,
+                     upper_dir: np.ndarray | None = None) -> dict:
     """Full wrist fit (see module docstring).  Returns:
       psi_deg / phi_deg / delta_deg : final (interpolated, clamped, smoothed)
         anatomical angles in degrees, scaled by the state weight;
@@ -280,7 +328,8 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
         body-fit wrist joint (quaternion-smoothed, step-capped);
       hand_world (T,3,3): W_body_wrist @ hand_local;
       F_used (T,3,3): hand frame of the final orientation
-        (hand_world @ F_rest^T);
+        (hand_world @ F_rest: the hand joint world rotation carries the
+        rest hand geometry, which is expressed in the F_rest frame);
       flags: counts + masks (sign_flip_frames, outlier_frames,
         low_conf_frames, edge_on, foreshorten, raw twist etc.)."""
     cfg = wrist_cfg(hcfg)
@@ -295,13 +344,17 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
     edge_on = np.zeros(T)
     for t in range(T):
         ut = u[t]
-        p0 = W_body_wrist[t] @ n_rest
-        z = p0 - ut * float(np.dot(ut, p0))
-        nz = float(np.linalg.norm(z))
-        if nz < 1e-6:
-            z = W_body_wrist[t][:, 0] - ut * float(np.dot(ut, W_body_wrist[t][:, 0]))
-            nz = max(float(np.linalg.norm(z)), 1e-9)
-        z = z / nz
+        if upper_dir is not None and side in ("l", "r"):
+            z = neutral_palm_normal(ut, side, upper_dir[t], wrist_pos[t],
+                                    body_center[t])
+        else:
+            p0 = W_body_wrist[t] @ n_rest
+            z = p0 - ut * float(np.dot(ut, p0))
+            nz = float(np.linalg.norm(z))
+            if nz < 1e-6:
+                z = W_body_wrist[t][:, 0] - ut * float(np.dot(ut, W_body_wrist[t][:, 0]))
+                nz = max(float(np.linalg.norm(z)), 1e-9)
+            z = z / nz
         x = np.cross(ut, z)
         nx = float(np.linalg.norm(x))
         if nx < 1e-6:
@@ -330,48 +383,102 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
     prior_w = float(cfg["prior_weight"])
     anat_w = float(cfg["anatomy_weight"])
 
-    # ---- palm-normal sign disambiguation (per active frame) --------------
+    # ---- palm-normal sign disambiguation --------------------------------
+    # Global (Viterbi) choice between twist and twist+180 per active run:
+    # greedy previous-frame choice lets one flipped landmark frame trap the
+    # wrong branch for tens of frames (measured on DOOOOM f145 -> f146-167
+    # palm inverted).  Emission = body prior + anatomy penalty; transition
+    # = angular distance between consecutive chosen twists.
     active = np.asarray(weight, dtype=np.float64) > 0.0
     psi_sign = np.full(T, np.nan)
     sign_flip_frames = []
-    prev = None
-    prev_t = None
     gap_reset = 10
+
+    flip_penalty = float(cfg.get("flip_penalty_deg", 45.0))
+
+    def _emit(t, c, flipped=False):
+        # the measured branch is trusted by default: with the correct
+        # palm-normal sign the twist+180 candidate is a mirrored hand, only
+        # chosen when continuity/anatomy strongly prefer it (landmark depth
+        # flips).  The body prior alone must not flip a measured palm.
+        s = prior_w * abs((c - twist_prior[t] + 180.0) % 360.0 - 180.0)
+        s += anat_w * max(0.0, abs(c) - max_twist)
+        if flipped:
+            s += flip_penalty
+        return s
+
+    def _dist(a, b):
+        return abs((a - b + 180.0) % 360.0 - 180.0)
+
+    runs = []
+    cur = []
     for t in range(T):
-        if not active[t]:
-            prev = None
-            continue
-        c1 = float(wrap180(twist[t]))
-        c2 = float(wrap180(twist[t] + 180.0))
-        cands = (c1, c2)
-
-        def score(c):
-            s = prior_w * abs((c - twist_prior[t] + 180.0) % 360.0 - 180.0)
-            s += anat_w * max(0.0, abs(c) - max_twist)
-            if prev is not None and (t - prev_t) <= gap_reset:
-                s += abs((c - prev + 180.0) % 360.0 - 180.0)
-            return s
-
-        best = min(cands, key=score)
-        if prev is not None and (t - prev_t) <= gap_reset:
-            d_prev = abs((best - prev + 180.0) % 360.0 - 180.0)
-            raw_d = abs((c1 - prev + 180.0) % 360.0 - 180.0)
-            if d_prev > 90.0 and raw_d > 90.0:
+        if active[t] and (not cur or t - cur[-1] <= gap_reset):
+            cur.append(t)
+        elif active[t]:
+            runs.append(cur)
+            cur = [t]
+    if cur:
+        runs.append(cur)
+    for run in runs:
+        cands = [(float(wrap180(twist[t])), float(wrap180(twist[t] + 180.0)))
+                 for t in run]
+        cost = [_emit(run[0], cands[0][0]), _emit(run[0], cands[0][1], True)]
+        back = []
+        for i in range(1, len(run)):
+            new_cost, choice = [], []
+            for k in range(2):
+                opts = [cost[j] + _dist(cands[i][k], cands[i - 1][j])
+                        for j in range(2)]
+                j = int(np.argmin(opts))
+                new_cost.append(opts[j] + _emit(run[i], cands[i][k], k == 1))
+                choice.append(j)
+            back.append(choice)
+            cost = new_cost
+        k = int(np.argmin(cost))
+        chosen = [0] * len(run)
+        for i in range(len(run) - 1, -1, -1):
+            chosen[i] = k
+            if i > 0:
+                k = back[i - 1][k]
+        for i, t in enumerate(run):
+            psi_sign[t] = cands[i][chosen[i]]
+            if i > 0 and _dist(psi_sign[t], psi_sign[run[i - 1]]) > 90.0:
                 sign_flip_frames.append(t)
-        psi_sign[t] = best
-        prev = best
-        prev_t = t
+
+    # orientation jump outliers: measured frame far from BOTH neighbours
+    # while the neighbours agree with each other (single-frame landmark
+    # depth flip); excluded from the confident set and interpolated over
+    jump_outlier = np.zeros(T, dtype=bool)
+    jump_deg = float(cfg.get("jump_outlier_deg", 70.0))
+    if T >= 3 and jump_deg > 0:
+        def _f_ang(a, b):
+            rel = F_meas[a].T @ F_meas[b]
+            return float(np.degrees(np.arccos(np.clip(
+                (np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))))
+        for t in range(1, T - 1):
+            if active[t] and active[t - 1] and active[t + 1]:
+                if (_f_ang(t, t - 1) > jump_deg and _f_ang(t, t + 1) > jump_deg
+                        and _f_ang(t - 1, t + 1) < jump_deg):
+                    jump_outlier[t] = True
 
     # ---- validity mask ------------------------------------------------------
     low_edge = edge_on < float(cfg["edge_on_min"])
     low_fore = np.asarray(foreshorten, dtype=np.float64) < float(cfg["foreshorten_min"])
     confident_state = np.asarray(detected, dtype=bool) & (np.asarray(weight) >= 0.99)
     raw_outlier = active & (np.abs(psi_sign) > max_twist + conflict)
-    valid = confident_state & ~low_edge & ~low_fore & ~raw_outlier & np.isfinite(psi_sign)
+    valid = (confident_state & ~low_edge & ~low_fore & ~raw_outlier
+             & ~jump_outlier & np.isfinite(psi_sign))
 
     psi_f = np.where(active, np.nan_to_num(psi_sign), 0.0)
-    dev_f = np.where(active, np.clip(dev, -float(cfg["ulnar_deviation_deg"]),
-                                     float(cfg["radial_deviation_deg"])), 0.0)
+    # deviation sign mirrors per side: in the G frame radial (thumb-side)
+    # deviation is +dev for the left hand and -dev for the right (the G
+    # x axis points pinky-side left, thumb-side right at neutral)
+    if side == "r":
+        dev_lo, dev_hi = -float(cfg["radial_deviation_deg"]), float(cfg["ulnar_deviation_deg"])
+    else:
+        dev_lo, dev_hi = -float(cfg["ulnar_deviation_deg"]), float(cfg["radial_deviation_deg"])
+    dev_f = np.where(active, np.clip(dev, dev_lo, dev_hi), 0.0)
     flex_f = np.where(active, np.clip(flex, -float(cfg["max_flex_deg"]),
                                       float(cfg["max_flex_deg"])), 0.0)
     # angles of non-confident frames are interpolated from confident frames
@@ -396,7 +503,7 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
     max_step = float(cfg["max_step_deg"])
     for arr in (psi_s, dev_s, flex_s):
         arr[:] = _cap_angle_steps(arr, max_step, active)
-    # hand rotation for every frame: G @ Rz(dev) Rx(flex) Ry(psi) @ F_rest^T
+    # hand rotation for every frame: G @ Ry(psi) Rx(flex) Rz(dev) @ F_rest^T
     R_hand = np.zeros((T, 3, 3))
     for t in range(T):
         L = compose_wrist(np.radians(dev_s[t]), np.radians(flex_s[t]), np.radians(psi_s[t]))
@@ -420,7 +527,7 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
     cap[fore_mask] = min(max_step, float(cfg["foreshorten_step_deg"]))
     hand_local = limit_steps(hand_local, cap)
     hand_world = np.matmul(W_body_wrist, hand_local)
-    F_used = np.matmul(hand_world, F_rest.T)
+    F_used = np.matmul(hand_world, F_rest)
     # final twist used by the 24-joint (no fingers) mode: twist about the
     # forearm from the final local hand rotation projected on the forearm axis
     return {
@@ -437,7 +544,7 @@ def fit_wrist_series(F_meas: np.ndarray, F_rest: np.ndarray, W_body_wrist: np.nd
             "raw_twist_out_of_range_frames": int((active & (np.abs(twist) > max_twist)).sum()),
             "twist_clamped_frames": int((active & (np.abs(psi_sign) > max_twist) & (np.abs(psi_sign) <= max_twist + conflict)).sum()),
             "flex_clamped_frames": int((active & (np.abs(flex) > float(cfg["max_flex_deg"]))).sum()),
-            "dev_clamped_frames": int((active & ((dev < -float(cfg["ulnar_deviation_deg"])) | (dev > float(cfg["radial_deviation_deg"])))).sum()),
+            "dev_clamped_frames": int((active & ((dev < dev_lo) | (dev > dev_hi))).sum()),
             "raw_twist_max_abs_deg": float(np.max(np.abs(twist[active]))) if active.any() else 0.0,
             "final_twist_max_abs_deg": float(np.max(np.abs(psi_s))) if T else 0.0,
             "edge_on_min": float(cfg["edge_on_min"]),

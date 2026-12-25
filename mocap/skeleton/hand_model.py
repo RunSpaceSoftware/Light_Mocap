@@ -37,8 +37,15 @@ SEG_NAMES = {
 }
 # palm landmarks used for the palm centre (wrist + four MCPs)
 PALM_LANDMARKS = (0, 5, 9, 13, 17)
-# +1 for right, -1 for left: n = SIDE_SIGN * cross(y, index_mcp - pinky_mcp)
-SIDE_SIGN = {"r": 1.0, "l": -1.0}
+# -1 for right, +1 for left: n = SIDE_SIGN * cross(y, index_mcp - pinky_mcp)
+# World axes are Y-up, +X = subject's left, +Z towards the camera.  Check:
+# right hand, palm to camera, fingers up: index MCP is medial (+X of the
+# pinky), so cross(y, lateral) = Y x X = -Z, and the palm normal must be
+# +Z, hence -1.  Left hand mirrored: lateral = -X, cross = +Z, hence +1.
+# (The signs were inverted until 2026-12-25: z pointed out of the BACK of
+# the hand, finger flexion measured negative and was clamped away, and the
+# exported palms faced backwards on a skinned character.)
+SIDE_SIGN = {"r": -1.0, "l": 1.0}
 
 # default relaxed/open hand geometry in the local hand frame (metres, 0.085 m
 # wrist-to-middle-tip): only used when a clip has no usable tracked hand

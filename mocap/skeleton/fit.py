@@ -488,7 +488,8 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
                   smooth: dict | None = None,
                   root_translation: np.ndarray | None = None,
                   twist_plane: tuple[float, float] = (0.1, 0.4),
-                  symmetrize: dict | None = None) -> FitResult:
+                  symmetrize: dict | None = None,
+                  bone_lengths: dict | None = None) -> FitResult:
     """Fit a BVH-ready motion from target 3D positions (T, J, 3).
 
     cleanup: dict(max_rel_dev=0.25) enables bone-length outlier rejection and
@@ -579,6 +580,12 @@ def fit_rotations(positions: np.ndarray, skel: SkeletonDef,
                     target = total * ((1.0 - strength) * shares[side]
                                       + strength * mean_share)
                     rest_len[js] = target
+    # Calibration profile (mocap.calibration): measured/A-pose bone lengths
+    # win over the clip median.  None (no profile) = previous behaviour.
+    if bone_lengths:
+        for name, length in bone_lengths.items():
+            if name in idx and float(length) > 0:
+                rest_len[idx[name]] = float(length)
     for j, par in bones:
         rest_offsets[j] = rest_dir[j] * rest_len[j]
     rest = np.zeros((J, 3))

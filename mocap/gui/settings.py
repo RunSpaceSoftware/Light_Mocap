@@ -20,7 +20,8 @@ DEFAULTS: dict = {
     "root_motion": True,
     "ground_and_feet": True,       # M4: ground plane, foot contact, anti-skate, joint limits
     "avoid_self_intersection": False,  # optional capsule self-collision resolver (m4.self_collision.enabled)
-    "hands_enabled": False,        # hands + fingers tracking (tracking.hands.enabled)
+    "hands_enabled": True,        # hand palm-orientation tracking (tracking.hands.enabled)
+    "fingers_enabled": False,     # tracked fingers (tracking.hands.fingers); off = relaxed fingers follow the palm
     "face_enabled": False,         # head orientation + face blendshapes (experimental)
     "fov_deg": 60.0,
     "body_height_m": 1.6,
@@ -39,10 +40,17 @@ DEFAULTS: dict = {
     "threads_custom": 4,
     "memory_limit_mb": 3500,
     "show_settings": True,
+    "calibration_profile": "",     # profile JSON path (mocap calibrate); "" = none
+    "calib_height_cm": 0.0,        # tape measurements for creating a profile (0 = unset)
+    "calib_arm_cm": 0.0,
+    "calib_leg_cm": 0.0,
+    "calib_finger_cm": 0.0,
 }
 _INTS = {"smoothness": (1, 5), "output_fps": (0, 240), "memory_limit_mb": (256, 65536),
          "threads_custom": (1, 128)}
-_FLOATS = {"fov_deg": (10.0, 150.0), "body_height_m": (1.0, 2.5), "scale": (0.001, 100.0)}
+_FLOATS = {"fov_deg": (10.0, 150.0), "body_height_m": (1.0, 2.5), "scale": (0.001, 100.0),
+           "calib_height_cm": (0.0, 230.0), "calib_arm_cm": (0.0, 110.0),
+           "calib_leg_cm": (0.0, 130.0), "calib_finger_cm": (0.0, 16.0)}
 
 
 def settings_path() -> Path:
@@ -195,6 +203,7 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     m4.setdefault("self_collision", {})["enabled"] = bool(s["avoid_self_intersection"])
     tr = c.setdefault("tracking", {})
     tr.setdefault("hands", {})["enabled"] = bool(s["hands_enabled"])
+    tr["hands"]["fingers"] = bool(s.get("fingers_enabled", False))
     tr.setdefault("face", {})["enabled"] = bool(s["face_enabled"])
     out = c.setdefault("output", {})
     out["root_motion"] = bool(s["root_motion"])
@@ -202,6 +211,12 @@ def apply_settings(cfg: dict, s: dict) -> dict:
     out["fps"] = int(s["output_fps"]) if int(s["output_fps"]) > 0 else None
     out["scale"] = float(s["scale"])
     out["axis_convention"] = s["axis_convention"]
+    if s.get("calibration_profile"):
+        try:
+            from ..calibration import apply_profile, load_profile
+            apply_profile(c, load_profile(s["calibration_profile"]))
+        except Exception:
+            pass  # missing/bad profile: GUI surfaces it; never break a run here
     b = c.setdefault("bench", {})
     b["threads"] = resolve_threads(s)
     b["memory_limit_mb"] = int(s["memory_limit_mb"])
@@ -223,6 +238,7 @@ def settings_to_dict(s: dict, cfg: dict | None = None) -> dict:
         "m4.enabled": bool(s["ground_and_feet"]),
         "m4.self_collision.enabled": bool(s["avoid_self_intersection"]),
         "tracking.hands.enabled": bool(s["hands_enabled"]),
+        "tracking.hands.fingers": bool(s.get("fingers_enabled", False)),
         "tracking.face.enabled": bool(s["face_enabled"]),
         "output.fps": int(s["output_fps"]) or "clip fps",
         "output.scale": s["scale"],

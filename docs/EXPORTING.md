@@ -114,3 +114,79 @@ route today.
 Manny/Quinn rest in A-pose while Light Mocap exports T-pose: in the
 IK Retargeter, use Edit Retarget Pose on the source to match, or the
 arms will be offset by the T/A difference.
+
+## Retargeting onto a skinned character (verified)
+
+Verified 2026-12-25 in Blender 4.5.14 headless: DOOOOM 24-joint BVH
+retargeted onto CesiumMan (Khronos glTF Sample Assets, CC BY 4.0,
+Cesium; 19-bone skinned mesh, A-pose rest) with world-space
+rotation-delta transfer, root translation scaled by the
+pelvis-to-ankle leg ratio (0.754). Three corrections were measured
+necessary, in order of impact:
+
+1. **Neutral offsets (neck/head, ankle/toe).** The head joint sits in
+   front of the neck in posed frames, so neck/head carry a constant
+   ~91 deg pitch delta vs the T-pose rest; ankle/toe carry a constant
+   17-34 deg pitch offset vs a flat character foot. Plain delta
+   transfer pitches the character's head fully forward and sinks the
+   mesh 5-7 cm through the floor. Subtract each such joint's median
+   delta over the clip first; motion variation around neutral is
+   preserved.
+2. **A-pose arm alignment.** Align the target's rest upper-arm and
+   forearm directions to the source T-pose directions before transfer
+   (27 deg / 40 deg on CesiumMan), or the arms stay biased down and
+   inward, worst under elbow twist. Leg alignment was measured worse
+   (stance straightened, mesh sank 3-5 cm) and is not recommended.
+3. **Root scale + grounding lift.** Scale root translation by the
+   leg-length ratio and lift ~3 cm so the soles, not the ankle
+   joints, meet the floor.
+
+After corrections: rotation-delta error 0.0 deg at sampled frames,
+mesh lowest point within -2.1..+1.4 cm of the floor at sampled
+frames, gestures (arms down -> forearms forward at chest -> arms
+toward camera -> down) readable on the character. The retarget map
+notes carry the neutral-offset warning for every target.
+
+### Hands/fingers retarget (verified on MakeHuman, 2026-12-25)
+
+DOOOOM 64-joint BVH retargeted onto the MakeHuman CC0 base mesh +
+game-engine rig (53 bones, 3 joints/finger + thumb) in Blender.
+Three corrections are required, in order of impact:
+
+1. **Map `hand_l`/`hand_r` to the character hand bone, not
+   `l_wrist`/`r_wrist`.**  In the standard BVH convention a joint's
+   rotation orients its children: `l_wrist` orients the forearm bone,
+   `hand_l` carries the palm orientation (twist/flex/deviation).
+   Mapping the wrist joint to the hand bone discards the palm
+   orientation entirely -- palms end up twisted the wrong way even
+   though the BVH itself is correct.  Finger joints map directly
+   (`l_index_mcp` -> `index_01_l`, ..., `l_thumb_cmc` -> `thumb_01_l`).
+2. **Full palm-frame alignment for hand, finger and arm bones.**
+   Direction-only rest alignment leaves roll arbitrary, so fingers
+   curl sideways instead of toward the palm.  Build a palm frame per
+   rig from knuckle positions (lat = index-pinky MCP, fwd = wrist ->
+   middle MCP, nrm = lat x fwd; same formula on both rigs) and align
+   with `align = palm_src @ palm_tgt^-1` for the hand bone; for finger
+   and arm bones align frames of (bone direction, palm normal).
+3. **Split wrist twist into the forearm** on rigs without twist
+   bones: rotate the forearm bone by ~0.5x the hand twist about the
+   forearm axis (hand/finger world orientations unchanged), or the
+   full pronation/supination landing on the hand bone candy-wrappers
+   the forearm skin.  A production rig with twist bones should
+   distribute it there instead.
+
+After corrections the DOOOOM gestures read on the character (palms
+inward at chest, palms to camera with fingers spread, relaxed hanging
+hands); remaining limits are tracking-side (single-frame depth flips,
+thumb/curl underfit), not retarget-side.
+
+Default exports (since 2026-12-25) carry tracked palm orientation plus a
+relaxed finger pose (`tracking.hands.fingers: false`); the finger bones
+above then receive a constant natural curl that follows the palm -- map
+them as usual, no special handling.  Tracked fingers (`--fingers`) need
+hands large in frame; at full-body distance they are unreliable (see
+KNOWN_LIMITS).  In the exported BVH/glTF the palm rotation appears on the
+`l_wrist`/`r_wrist` joint channels (standard convention shifts a joint's
+rotation to its parent; `hand_l`/`hand_r` local channels are constant) --
+retarget by world orientation, mapping `hand_l`/`hand_r` to the character
+hand bone as above.

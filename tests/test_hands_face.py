@@ -6,7 +6,7 @@ Covers:
 - left/right from the body wrist crop (model handedness ignored), duplicate
   hand suppression, redetect-on-loss
 - temporal state machine: hold <= hold_frames, fade, blend-in, relaxed
-- 64-joint BVH export + FK round trip; body-only (24 joints) wrist twist mode
+- 64-joint BVH export + FK round trip; palm + relaxed-finger default mode
 - anatomical limit clamp helpers
 - face yaw/pitch gating, hidden hold/fade, blendshape fade, sidecar export
 - head/neck rotation override preserving neck/head positions
@@ -701,40 +701,55 @@ def test_hand_return_after_long_gap_respects_step_cap(tmp_path):
     per = np.degrees(np.arccos(np.clip((tr - 1.0) / 2.0, -1.0, 1.0)))
     hand_joints = {f"hand_{s}" for s in ("l", "r")} | {j[0] for j in all_finger_joints()}
     max_step = float(cfg["tracking"]["hands"]["smooth"]["max_step_deg"])
+    wrist_step = float(cfg["tracking"]["hands"]["wrist"]["max_step_deg"])
     checked = 0
     for j, n in enumerate(names):
         if n in hand_joints:
             checked += 1
-            assert float(np.nanmax(per[:, j])) <= max_step + 1e0, (n, float(np.nanmax(per[:, j])))
+            cap = wrist_step if n in ("hand_l", "hand_r") else max_step
+            assert float(np.nanmax(per[:, j])) <= cap + 1e0, (n, float(np.nanmax(per[:, j])))
     assert checked > 40
 
 
-def test_apply_hands_body_only_mode_keeps_24_joints_and_wrist_twist():
+def test_apply_hands_palm_mode_relaxed_fingers_follow_palm():
+    """Default mode (fingers: false): tracked palm orientation on hand_l/r
+    plus constant relaxed finger curl on the 64-joint skeleton.  The wrist
+    joint itself is NOT twisted (the old palm-only mode twisted it, and the
+    standard-BVH conversion moved that twist onto the exported elbow)."""
     cfg = load_config()
+    assert cfg["tracking"]["hands"]["enabled"] is True
+    assert cfg["tracking"]["hands"]["fingers"] is False
+    assert cfg["tracking"]["hands"]["min_confidence_validated"] >= 0.99
     cfg2 = load_config()
     cfg2["tracking"]["hands"]["fingers"] = False
     fit, skel = _body_fit(cfg2, T=8)
     raw, body_wrist = _hand_records(cfg2, fit, skel, T=8, twist_deg=0.0)
     tracks = postprocess_hand(raw, 8, cfg2, 30.0, (540, 960), (1080, 1920), body_wrist)
     fit_no, rep = apply_hands(fit, tracks, cfg2, 30.0, cfg2["skeleton"], skel)
-    assert fit_no.euler.shape == (8, 24, 3)
+    assert fit_no.euler.shape == (8, 64, 3)
     assert not rep["fingers"]
-    idx = {n: i for i, n in enumerate(skel.joints)}
-    # wrist positions unchanged (twist is about the forearm axis)
+    names = fit_no.hand_report["joints"]
+    idx = {n: i for i, n in enumerate(names)}
+    bidx = {n: i for i, n in enumerate(skel.joints)}
+    # wrist positions and wrist-joint rotations unchanged from the body fit
     for side in ("l", "r"):
         w = idx[f"{side}_wrist"]
-        assert np.allclose(fit_no.positions[:, w], fit.positions[:, w])
-    # a 40 deg palm twist changes the wrist rotation channels
+        assert np.allclose(fit_no.positions[:, w], fit.positions[:, bidx[f"{side}_wrist"]])
+        assert np.allclose(fit_no.euler[:, w], fit.euler[:, bidx[f"{side}_wrist"]])
+    # finger rotations are the constant relaxed pose: identical every frame,
+    # with real curl (not identity / stiff straight fingers)
+    fing = [idx[d[0]] for d in all_finger_joints()]
+    assert np.allclose(fit_no.euler[:, fing], fit_no.euler[0:1, fing])
+    assert np.abs(fit_no.euler[0, fing]).max() > 0.15  # radians: real curl
+    # a 40 deg palm twist changes the hand_l rotation (palm orientation),
+    # not the wrist/elbow rotations
     raw_r, bw_r = _hand_records(cfg2, fit, skel, T=8, twist_deg=40.0)
     tracks_r = postprocess_hand(raw_r, 8, cfg2, 30.0, (540, 960), (1080, 1920), bw_r)
     fit_r, rep_r = apply_hands(fit, tracks_r, cfg2, 30.0, cfg2["skeleton"], skel)
-    w_l = idx["l_wrist"]
-    assert not np.allclose(fit_r.euler[:, w_l], fit_no.euler[:, w_l])
+    assert not np.allclose(fit_r.euler[:, idx["hand_l"]], fit_no.euler[:, idx["hand_l"]])
+    assert np.allclose(fit_r.euler[:, idx["l_wrist"]], fit_no.euler[:, idx["l_wrist"]])
+    assert np.allclose(fit_r.euler[:, idx["l_elbow"]], fit_no.euler[:, idx["l_elbow"]])
     assert rep_r["sides"]["l"]["twist_max_deg"] > 1.0
-    for side in ("l", "r"):
-        assert np.allclose(fit_r.positions[:, idx[f"{side}_wrist"]],
-                           fit.positions[:, idx[f"{side}_wrist"]])
-
 
 def test_anatomical_limit_helpers():
     lim = load_config()["tracking"]["hands"]["limits"]
@@ -893,15 +908,15 @@ def test_apply_face_preserves_neck_head_positions_and_twists():
 def test_gui_settings_map_hands_and_face():
     from mocap.gui.settings import DEFAULTS, apply_settings, sanitize, settings_to_dict
 
-    assert DEFAULTS["hands_enabled"] is False
+    assert DEFAULTS["hands_enabled"] is True  # on by default since 2026-12-25
     assert DEFAULTS["face_enabled"] is False
     cfg = load_config()
     c = apply_settings(cfg, {"hands_enabled": True, "face_enabled": True})
     assert c["tracking"]["hands"]["enabled"] is True
     assert c["tracking"]["face"]["enabled"] is True
-    # defaults leave both off (face is off until validated)
+    # defaults: hands on, face off until validated
     c0 = apply_settings(cfg, {})
-    assert c0["tracking"]["hands"]["enabled"] is False
+    assert c0["tracking"]["hands"]["enabled"] is True
     assert c0["tracking"]["face"]["enabled"] is False
     s = sanitize({"hands_enabled": 1, "face_enabled": 0})
     assert s["hands_enabled"] is True and s["face_enabled"] is False
@@ -1035,7 +1050,7 @@ def test_tracking_model_status_and_missing_model_refusal(tmp_path):
         assert st[key]["download"] == f"python scripts/download_models.py --only {key}"
         assert "enabled" in st[key] and "found" in st[key] and st[key]["model"]
     msg = tracking_model_message(st)
-    assert "Hands: OFF" in msg and "Face: OFF" in msg and "model" in msg.lower()
+    assert "Hands: ON" in msg and "Face: OFF" in msg  # hands on by default and "model" in msg.lower()
     # point the model at a non-existing file: found False, message says missing
     cfg2 = load_config()
     cfg2["tracking"]["hands"]["model"] = str(tmp_path / "nope.task")
@@ -1052,7 +1067,7 @@ def test_tracking_model_status_and_missing_model_refusal(tmp_path):
     w = mw.MainWindow(settings_path=tmp_path / "s.json", auto_check=False)
     try:
         txt = w.track_status.text()
-        assert "Hands: OFF" in txt and "Face: OFF" in txt
+        assert "Hands: ON" in txt and "Face: OFF" in txt
         w.w_hands.setChecked(True)
         w.w_face.setChecked(False)
         w.cfg["tracking"]["hands"]["model"] = str(tmp_path / "missing.task")
@@ -1371,6 +1386,9 @@ def test_retarget_maps_cover_targets_and_fingers():
         assert t in maps
         assert maps[t]["joints"].get("pelvis")
         assert "hand_l" in maps[t]["unmapped_source"]
+    # neutral-offset warning measured on a skinned character retarget
+    for t in maps:
+        assert "median delta" in maps[t]["notes"]
     assert maps["mixamo"]["joints"]["l_index_mcp"] == "mixamorig:LeftHandIndex1"
     assert maps["rigify"]["joints"]["l_index_mcp"] == "index.01.L"
     assert maps["unity_humanoid"]["joints"]["l_index_mcp"] == "Left Index Proximal"

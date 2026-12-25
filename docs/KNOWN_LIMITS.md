@@ -6,6 +6,11 @@ motion data exists in this project.  Anything measured on fewer than 3 real
 clips is **provisional**.  Synthetic-clip results are labelled as such.
 
 
+- Calibration (docs/CALIBRATION.md) fixes proportions/scale from a one-time
+  A-pose + tape measurements; it does not fix occlusion or depth ambiguity,
+  camera FOV is not derivable from one A-pose without camera distance, and
+  wrong measurements actively hurt (a deliberately wrong test profile on
+  DOOOOM worsened root path 0.24 -> 0.58 m; provisional, 1 real clip).
 - Monocular depth is ambiguous for forward/back motion. The **root motion is
   approximate** (2D hip position + body-scale pinhole model, Y = 0, assumed
   static camera and 1.6 m body height); it is not measured translation.
@@ -140,9 +145,21 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   within 3 cm of the floor on 99% of frames (MediaPipe).  Timing anomaly:
   one compare run reported a MediaPipe stream loop of 16.3 s vs a 6.8 s
   bench for the same clip, unreproduced.
-- Hands/fingers and head/face (both optional, off by default) are
-  **provisional**: measured on 2 real clips only, no ground truth. Finger
-  tracking from a single camera is noisy and limited by hand pixel size;
+- Hands (palm orientation on by default since 2026-12-25; `--no-hands` or
+  the GUI toggle disables) and head/face (optional, off by default) are
+  **provisional**: measured on 2 real clips only, no ground truth.
+  **Tracked fingers are OFF by default** (`--fingers` / GUI "Track fingers"
+  to opt in): the default export carries tracked palm orientation plus a
+  relaxed natural finger pose.  Reason, measured on DOOOOM: at full-body
+  framing hands are ~19-22 px wrist->MCP in the analysis frame (~70 px at
+  1080p, fingers ~10 px), so single-camera finger tracking is unreliable
+  (23% of kept detections implausible before the 0.99 shape gate, palm
+  flips 10/15).  **For finger work, film closer** (upper-body framing,
+  hands several times larger in frame, plain background, avoid motion
+  blur); no model swap fixes 10 px fingers (RTMPose-m hand measured ~2.5x
+  worse; HaMeR/WiLoR/MANO need PyTorch + restrictive licences, see
+  DECISIONS).  Finger tracking from a single camera is noisy and limited
+  by hand pixel size;
   fists, motion blur, hands behind the body, hands crossing or in front of
   the face fail (MediaPipe returns the wrong hand or landmarks); such frames
   are flagged by the shape check, rejected if the score is low, or predicted
@@ -151,7 +168,13 @@ clips is **provisional**.  Synthetic-clip results are labelled as such.
   `DOOOOM.mp4` R 92.6%, L 91.3% (its left arm-forward segment f178–218
   was 31.7% before the hand-size floor below).  So the >= 70%
   detection target is met on both clips — but detection is not
-  correctness (no ground truth), and the < 15% non-real-frame target is
+  correctness (no ground truth): palm orientation was inverted until
+  2026-12-25 despite good detection/step numbers (see DECISIONS "Hand
+  orientation correctness pass"); judge hands from skinned-character
+  close-ups vs source frames.  Remaining hand defects: single-frame
+  landmark depth flips, thumb opposition and finger curl underfit
+  (~25%), forearm candy-wrapper on rigs without twist bones (split the
+  wrist twist in the retargeter, see EXPORTING.md).  The < 15% non-real-frame target is
   still **not met** for the street right hand: long predicted stretches
   remain, e.g. f451–456 where the hand is too fast/blurred to detect and
   only predicted poses following the body wrist are available (finger

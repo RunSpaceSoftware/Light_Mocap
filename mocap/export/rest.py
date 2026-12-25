@@ -347,7 +347,20 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
     Q = np.zeros_like(R)
     clusters = _clusters(parents)
     for j, kids in clusters.items():
-        if kids:
+        if kids and names[j] in ("hand_l", "hand_r"):
+            # Palm helper: its orientation is already the anatomical palm
+            # frame from hand fitting (wrist_fit), step-capped internally.
+            # A per-frame Kabsch over the five knuckle offsets re-derived it
+            # from near-collinear points and flipped by up to 59 deg/frame on
+            # DOOOOM (the exported finger locals counter-jumped, although the
+            # internal finger steps were capped at 12 deg).  Use the internal
+            # world rotation with one constant alignment B mapping the rest
+            # knuckle cluster onto the internal rest cluster.
+            B = _kabsch(F[list(kids)], O[list(kids)])
+            Q[:, j] = np.matmul(W[:, j], B)
+            if max_step_deg and max_step_deg > 0:
+                Q[:, j] = _cap_rotation_steps(Q[:, j], float(max_step_deg))
+        elif kids:
             # cluster orientation: Kabsch of the rest offsets onto the posed
             # (parent -> child) directions scaled back to the rest lengths
             Fv = F[list(kids)]

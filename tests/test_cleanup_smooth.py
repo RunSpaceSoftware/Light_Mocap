@@ -164,9 +164,11 @@ def test_fit_cleanup_removes_collapsed_thigh_spike():
 @needs_clip
 def test_synthetic_clip_no_step_above_60_degrees(tmp_path):
     cfg = load_config()
+    cfg["tracking"]["hands"]["enabled"] = False  # body rotation-step test
     # before the correction (M1.5 pipeline: no 2D cleanup, no bone-length
     # cleanup, no smoothing): 7 pairs > 90 deg, max 155.7 deg (frame 70)
     raw_cfg = load_config()
+    raw_cfg["tracking"]["hands"]["enabled"] = False
     raw_cfg["cleanup"]["enabled"] = False
     raw_cfg["skeleton_fit"]["cleanup"]["enabled"] = False
     raw_cfg["skeleton_fit"]["smooth"]["type"] = "none"

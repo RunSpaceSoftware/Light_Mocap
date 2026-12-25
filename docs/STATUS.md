@@ -102,8 +102,9 @@ are **RESEARCH ONLY** (Human3.6M) - see `MODELS.md`.
   ground truth.
 - Frames where no person is detected repeat the nearest detected pose, and a
   warning is printed (`Low confidence: ...`).
-- **Hands and fingers** (`tracking.hands.*`, default off; GUI "Hands and
-  fingers"): each body wrist/elbow places a square crop cut from the
+- **Hands** (`tracking.hands.*`, palm orientation on by default since 2026-12-25,
+  relaxed fingers follow the palm; tracked fingers opt-in `--fingers`, GUI
+  "Hands (palm orientation)" + "Track fingers (experimental)"): each body wrist/elbow places a square crop cut from the
   **full-resolution** source frame, axis-aligned (side = `crop_scale` 2.5 x
   estimated hand length = `hand_size_forearm_ratio` 0.75 x forearm,
   body-height fallback).  One MediaPipe HandLandmarker in VIDEO mode **per

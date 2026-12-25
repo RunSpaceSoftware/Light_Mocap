@@ -2,11 +2,18 @@
 
 Takes the body FitResult (24 joints) plus the temporally filled hand tracks
 (world_rel = 21 landmarks in world axes relative to the wrist) and either:
-  - `fingers: false`: keeps the 24-joint skeleton and replaces the wrist
-    twist about the forearm bone with the palm-plane orientation (wrist
-    position is unchanged because the rotation is about the forearm axis);
-  - `fingers: true`: extends the skeleton with 20 finger joints per hand (64
-    joints total) and fits hand_l + finger rotations with anatomical limits.
+  - `fingers: false` (default): tracked palm orientation on hand_l/hand_r
+    plus a constant relaxed finger pose (slight natural curl from
+    tracking.hands.relaxed_pose) on the extended 64-joint skeleton, so a
+    skinned character shows natural hands that follow the palm.  Finger
+    tracking from one camera is unreliable when hands are small in frame
+    (DOOOOM: ~19-22 px wrist->MCP in the analysis frame), hence opt-in.
+    (The old palm-only mode rotated the wrist joint about the forearm; the
+    standard-BVH conversion then moved that twist onto the exported elbow
+    bone, doubling its rotation step.  Palm orientation now lives on the
+    hand joint in both modes.)
+  - `fingers: true`: fits hand_l + tracked finger rotations with
+    anatomical limits on the same 64-joint skeleton.
 
 Finger rotations are swing + twist from the hand-plane frame, decomposed in
 the canonical hand basis (flexion about lateral x, abduction about palm
@@ -370,7 +377,7 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
                 base_skel_cfg: dict, skel_body: SkeletonDef) -> tuple[FitResult, dict]:
     """Apply tracked hands to the body fit.  Returns (new_fit, hand_report)."""
     hcfg = cfg.get("tracking", {}).get("hands", {})
-    fingers_on = bool(hcfg.get("fingers", True))
+    fingers_on = bool(hcfg.get("fingers", False))
     T = fit.euler.shape[0]
     base_idx = {n: i for i, n in enumerate(skel_body.joints)}
     W_body = _body_world_rotations(fit, skel_body)
@@ -396,6 +403,18 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         wr = tr["world_rel"]
         det = tr["detected"]
         rest_local = _canonical_rest(side, wr, det)
+        # Calibration profile: scale the whole rest hand so the middle
+        # finger (MCP->tip chain, landmarks 9-12) matches the measured
+        # finger size.  No profile = unchanged.  Clamped so a bad tape
+        # measurement cannot explode the hand.
+        _finger_m = (cfg.get("calibration") or {}).get("finger_m")
+        if _finger_m:
+            _chain = float(sum(np.linalg.norm(rest_local[b] - rest_local[a])
+                               for a, b in ((9, 10), (10, 11), (11, 12))))
+            if _chain > 1e-6:
+                _s = float(np.clip(float(_finger_m) / _chain, 0.7, 1.4))
+                rest_local = rest_local * _s
+                hand_rep.setdefault("calibration_hand_scale", {})[side] = _s
         w_i, e_i = base_idx[f"{side}_wrist"], base_idx[f"{side}_elbow"]
         forearm_rest = _norm(fit.rest[w_i] - fit.rest[e_i])
         F_rest = frame_from_forearm(forearm_rest)
@@ -411,10 +430,15 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
             ratio = np.ones(T)
         else:
             ratio, _raw = finger_foreshorten(np.asarray(pts2d, dtype=np.float64), wr)
+        s_i = base_idx[f"{side}_shoulder"]
+        upper_dir = fit.positions[:, e_i] - fit.positions[:, s_i]
+        upper_dir = upper_dir / np.maximum(
+            np.linalg.norm(upper_dir, axis=1, keepdims=True), 1e-9)
         wres = fit_wrist_series(
             F_meas, F_rest, W_body[:, w_i], u_meas, weights,
             np.asarray(det, dtype=bool), np.asarray(state), ratio,
-            fit.positions[:, w_i], body_center, hcfg)
+            fit.positions[:, w_i], body_center, hcfg,
+            side=side, upper_dir=upper_dir)
         prep[side] = {"rest_local": rest_local, "F_rest": F_rest, "w_i": w_i,
                       "e_i": e_i, "rest_local_forearm": forearm_rest,
                       "wrist": wres, "foreshorten": ratio, "pts2d": pts2d}
@@ -425,35 +449,6 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
             "rest_landmarks_local_m": rest_local.tolist(),
             "wrist": dict(wres["flags"]),
         }
-
-    if not fingers_on:
-        # 24-joint wrist-twist-only mode: rotate the wrist joint about the
-        # measured forearm axis by the constrained twist
-        for side in ("l", "r"):
-            tr = tracks[side]
-            if tr.get("pts2d") is None:
-                pts2d = None
-            p = prep[side]
-            e_i, w_i = base_idx[f"{side}_elbow"], base_idx[f"{side}_wrist"]
-            u_meas = fit.positions[:, w_i] - fit.positions[:, e_i]
-            u_meas = u_meas / np.maximum(np.linalg.norm(u_meas, axis=1, keepdims=True), 1e-9)
-            ang = np.radians(p["wrist"]["psi_deg"])
-            for t in range(T):
-                if abs(ang[t]) > 1e-9:
-                    W_body_wrist[t, w_i] = _rotate_about_axis(W_body[t, w_i], u_meas[t], float(ang[t]))
-        loc_body = np.empty_like(W_body)
-        for j in range(skel_body.n):
-            p = skel_body.parents[j]
-            loc_body[:, j] = W_body_wrist[:, j] if p < 0 else np.swapaxes(W_body_wrist[:, p], -1, -2) @ W_body_wrist[:, j]
-        euler_raw = matrix_to_euler(loc_body, skel_body.channels)
-        euler = continuous_euler(euler_raw, skel_body.channels,
-                                 max_half_step_deg=float(cfg.get("skeleton_fit", {}).get("smooth", {}).get("rotation_limit_deg", 60.0)))
-        root = fit.root_translation
-        fitted = _fk_batch(euler, fit.offsets, skel_body, root)
-        rep_out = {"fingers": False, "n_joints": skel_body.n, "sides": hand_rep}
-        fit2 = replace(fit, euler=euler, positions=fitted, hand_report=rep_out)
-        # body target unchanged; hand_l/hand_r are weak leaves, ignore drift
-        return fit2, rep_out
 
     # body world rotations: the body wrist keeps the body-fit orientation;
     # the hand joint (child of the wrist) carries the measured wrist
@@ -579,6 +574,24 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
             parent_W_all[:, 1 + k] = pw @ Lc
         n_local[:, 1:] = Lh_all
         n_local[:, 0] = wres["hand_local"]
+        if not fingers_on:
+            # relaxed natural fingers: constant per-segment flexion in the
+            # hand canvas (Rx, curling towards the palm +z), following the
+            # tracked palm orientation on hand_l/hand_r
+            rp = hcfg.get("relaxed_pose", {}) or {}
+            flex_deg = {"mcp": float(rp.get("mcp", 18.0)),
+                        "pip": float(rp.get("pip", 26.0)),
+                        "dip": float(rp.get("dip", 16.0)),
+                        "thumb": float(rp.get("thumb", 10.0))}
+            for k, (_nm, _par, _lm, finger, seg) in enumerate(defs):
+                if seg == "tip":
+                    deg = 0.0
+                elif finger == "thumb":
+                    deg = flex_deg["thumb"]
+                else:
+                    deg = flex_deg.get(seg, 0.0)
+                Lh = _rx(np.radians(deg))
+                n_local[:, 1 + k] = F_rest @ Lh @ F_rest.T
         # quaternion-space bidirectional filter + step cap on the 21 local
         # rotations: runs only inside contiguous "active" stretches (a hand
         # that leaves and returns is not pulled back towards its left-hand
@@ -609,7 +622,8 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         # blend the hand back in after a gap: the first frames of a returning
         # stretch start from the relaxed/predicted pose and ease in; then
         # re-apply the step cap so the blend itself can never pop
-        n_sm = _blend_returns(n_sm, state, hcfg)
+        if fingers_on:
+            n_sm = _blend_returns(n_sm, state, hcfg)
         n_sm = limit_steps(n_sm, cap)
         for k, name in enumerate(hand_names):
             local[:, ext_idx[name]] = n_sm[:, k]
@@ -635,6 +649,11 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         rest[j] = rest[par] + off[j]
     rest -= rest[0]
 
+    if not fingers_on:
+        # relaxed fingers have no measured target; do not report their
+        # distance to the (untracked) landmarks as fit error
+        fidx = [ext_idx[d[0]] for d in all_finger_joints()]
+        target[:, fidx] = fitted[:, fidx]
     # errors: body target (unchanged) and hand targets on tracked frames
     err_all = np.linalg.norm(fitted - target, axis=2) * 100.0
     per_joint = {skel_ext.joints[j]: float(err_all[:, j].mean()) for j in range(J)}
@@ -644,7 +663,9 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
         if not det.any():
             hand_err[side] = None
             continue
-        jidx = [ext_idx[n] for n in [f"hand_{side}"] + [d[0] for d in all_finger_joints() if d[0].startswith(side + "_")]]
+        jidx = [ext_idx[f"hand_{side}"]] + (
+            [ext_idx[d[0]] for d in all_finger_joints() if d[0].startswith(side + "_")]
+            if fingers_on else [])
         hand_err[side] = float(err_all[det][:, jidx].mean())
     # bone-length stretch of the extended skeleton
     measured = []
@@ -662,8 +683,8 @@ def apply_hands(fit: FitResult, tracks: dict, cfg: dict, fps: float,
                    target=target, fit_error_cm=float(err_all.mean()),
                    stretch_ratio=stretch, per_joint_cm=per_joint,
                    hand_report={"sides": hand_rep, "fit_error_cm": hand_err,
-                                "fingers": True, "joints": list(skel_ext.joints),
+                                "fingers": fingers_on, "joints": list(skel_ext.joints),
                                 "parents": list(skel_ext.parents)})
-    rep = {"fingers": True, "n_joints": J, "hand_fit_error_cm": hand_err,
+    rep = {"fingers": fingers_on, "n_joints": J, "hand_fit_error_cm": hand_err,
            "sides": hand_rep}
     return fit2, rep

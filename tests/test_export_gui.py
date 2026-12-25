@@ -69,6 +69,7 @@ def synth_run():
         pytest.skip("mediapipe model or synthetic clip missing")
     cfg = load_config()
     cfg["video"]["constant_fps"] = 30
+    cfg["tracking"]["hands"]["enabled"] = False  # body-only fixture
     res = run_pipeline(str(SYNTH), cfg)
     skel = from_config(cfg["skeleton"])
     export_bvh(res, cfg, Path(tempfile.mkdtemp(prefix="lm_partc_")) / "base.bvh")

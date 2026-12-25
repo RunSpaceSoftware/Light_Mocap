@@ -44,6 +44,9 @@ def cmd_run(args) -> int:
     from .pipeline import export_bvh, run_pipeline
 
     cfg = load_config(args.config)
+    if getattr(args, "calibration", None):
+        from .calibration import apply_profile, load_profile
+        apply_profile(cfg, load_profile(args.calibration))
     src = Path(args.video)
     if not src.is_file():
         print(f"error: video file not found: {src}", file=sys.stderr)
@@ -55,6 +58,10 @@ def cmd_run(args) -> int:
         return 2
     if getattr(args, "gltf", False):
         cfg.setdefault("output", {}).setdefault("gltf", {})["enabled"] = True
+    if getattr(args, "hands", None) is not None:
+        cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = bool(args.hands)
+    if getattr(args, "fingers", None) is not None:
+        cfg.setdefault("tracking", {}).setdefault("hands", {})["fingers"] = bool(args.fingers)
     out = Path(args.out) if args.out else src.with_suffix(".bvh")
     t0 = time.perf_counter()
     progress = _make_progress(sys.stderr.isatty())
@@ -154,6 +161,10 @@ def cmd_preview(args) -> int:
     from .pipeline import export_bvh, run_pipeline
 
     cfg = load_config(args.config)
+    if getattr(args, "hands", None) is not None:
+        cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = bool(args.hands)
+    if getattr(args, "fingers", None) is not None:
+        cfg.setdefault("tracking", {}).setdefault("hands", {})["fingers"] = bool(args.fingers)
     src = Path(args.video)
     if not src.is_file():
         print(f"error: video file not found: {src}", file=sys.stderr)
@@ -195,6 +206,13 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gltf", action="store_true",
                      help="also write .glb (skeleton + face morph targets) and .retarget.json")
     run.add_argument("--config", help="config.yaml path")
+    run.add_argument("--calibration", help="calibration profile JSON (mocap calibrate); "
+                                           "true height/bone lengths/finger size for this person")
+    run.add_argument("--hands", action=argparse.BooleanOptionalAction, default=None,
+                     help="hand palm-orientation tracking on/off (default: tracking.hands.enabled in config)")
+    run.add_argument("--fingers", action=argparse.BooleanOptionalAction, default=None,
+                     help="tracked fingers on/off (default off: relaxed fingers follow the palm; "
+                          "tracked fingers need hands large in frame)")
     run.set_defaults(func=cmd_run)
 
     ppl = sub.add_parser("people", help="list the people detected on one frame (x,y for --person)")
@@ -215,6 +233,11 @@ def build_parser() -> argparse.ArgumentParser:
     prev.add_argument("--bvh", help="also write the BVH here")
     prev.add_argument("--max-frames", type=int, default=240)
     prev.add_argument("--config", help="config.yaml path")
+    prev.add_argument("--hands", action=argparse.BooleanOptionalAction, default=None,
+                     help="hand palm-orientation tracking on/off (default: tracking.hands.enabled in config)")
+    prev.add_argument("--fingers", action=argparse.BooleanOptionalAction, default=None,
+                     help="tracked fingers on/off (default off: relaxed fingers follow the palm; "
+                          "tracked fingers need hands large in frame)")
     prev.set_defaults(func=cmd_preview)
 
     cmp_ = sub.add_parser("compare", help="run two backends on one clip and write a comparison report")
@@ -243,6 +266,22 @@ def build_parser() -> argparse.ArgumentParser:
     cb = sub.add_parser("calibrate-bvh", help="write the calibration BVH set + expected positions")
     cb.add_argument("--out", default="tmp/calibration", help="output folder")
     cb.set_defaults(func=cmd_calibrate_bvh)
+
+    cal = sub.add_parser("calibrate", help="one-time A-pose calibration: video + measurements (cm) -> profile JSON")
+    cal.add_argument("video", help="A-pose calibration video (docs/CALIBRATION.md)")
+    cal.add_argument("--height-cm", type=float, required=True, help="standing height, floor to top of head")
+    cal.add_argument("--arm-cm", type=float, required=True, help="shoulder joint to wrist, arm straight")
+    cal.add_argument("--leg-cm", type=float, required=True, help="hip joint to ankle, leg straight")
+    cal.add_argument("--finger-cm", type=float, required=True, help="middle finger, base knuckle to fingertip")
+    cal.add_argument("--upper-arm-cm", type=float, help="shoulder to elbow (optional)")
+    cal.add_argument("--forearm-cm", type=float, help="elbow to wrist (optional)")
+    cal.add_argument("--thigh-cm", type=float, help="hip to knee (optional)")
+    cal.add_argument("--shin-cm", type=float, help="knee to ankle (optional)")
+    cal.add_argument("--hand-cm", type=float, help="wrist to middle fingertip (optional)")
+    cal.add_argument("--name", default="", help="person name stored in the profile")
+    cal.add_argument("-o", "--out", default="calibration_profile.json", help="profile JSON to write")
+    cal.add_argument("--config", help="config.yaml path")
+    cal.set_defaults(func=cmd_calibrate)
 
     chk = sub.add_parser("check-bvh", help="independent FK check of a BVH (second parser)")
     chk.add_argument("bvh")
@@ -407,6 +446,42 @@ def cmd_calibrate_bvh(args) -> int:
         print(f"  {name:<13} {c['frames']:>3} frames  {c['description']}")
         print(f"                BVH round-trip max |error| {c['roundtrip_max_abs_m']:.2e} m")
     print(f"  expected JSON: {out / 'calibration_expected.json'}")
+    return 0
+
+
+def cmd_calibrate(args) -> int:
+    """One-time calibration: A-pose video + tape measurements -> profile JSON."""
+    from .calibration import build_profile, save_profile
+    from .pipeline import run_pipeline
+
+    cfg = load_config(args.config)
+    src = Path(args.video)
+    if not src.is_file():
+        print(f"error: video file not found: {src}", file=sys.stderr)
+        return 2
+    # body pose only: hands/face add nothing to the profile and slow it down
+    cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = False
+    cfg["tracking"].setdefault("face", {})["enabled"] = False
+    result = run_pipeline(src, cfg)
+    joints = list(cfg["skeleton"]["joints"])
+    parents = fit_offsets_parents(cfg, joints)
+    meas = {k: getattr(args, k) for k in
+            ("height_cm", "arm_cm", "leg_cm", "finger_cm", "upper_arm_cm",
+             "forearm_cm", "thigh_cm", "shin_cm", "hand_cm")}
+    profile = build_profile(
+        result.positions3d, joints, parents, meas,
+        confidence=result.confidence, keypoints2d=result.keypoints2d,
+        image_size=(result.width, result.height),
+        name=args.name or "", source_video=src.name,
+        cfg=cfg.get("calibration") or {})
+    out = save_profile(profile, args.out)
+    d, q = profile["derived"], profile["quality"]
+    print(f"Wrote calibration profile {out}")
+    print(f"  height {d['height_m'] * 100:.0f} cm, shoulder width {d['shoulder_width_m'] * 100:.1f} cm, "
+          f"hip width {d['hip_width_m'] * 100:.1f} cm, pelvis height {d['pelvis_height_m'] * 100:.1f} cm")
+    print(f"  A-pose quality: {q['good_frames']}/{q['frames']} good frames, "
+          f"pose wander {q['median_joint_std_m'] * 100:.1f} cm")
+    print(f"Use it with:  mocap run <clip.mp4> --calibration {out}")
     return 0
 
 

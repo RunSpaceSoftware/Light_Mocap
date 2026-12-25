@@ -105,6 +105,9 @@ class MediaPipeBackend(PoseBackend):
                 hips = raw_pts[idx[2:4]].mean(axis=0)
                 sh = raw_pts[idx[:2]].mean(axis=0)
                 pts, conf = sh + 0.25 * (sh - hips), raw_conf[idx].mean()
+            elif len(idx) == 2:
+                # [a, b] = midpoint (e.g. hand_l = midpoint(index, pinky))
+                pts, conf = raw_pts[idx].mean(axis=0), raw_conf[idx].mean()
             else:
                 pts, conf = raw_pts[idx[0]], raw_conf[idx[0]]
             out[j] = pts

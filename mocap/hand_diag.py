@@ -2,7 +2,8 @@
 
 Per hand, per frame (computed from a hand track + the fitted skeleton):
   - twist_deg        signed wrist twist about the forearm axis (measured palm
-                     normal relative to the body-pose predicted palm normal),
+                     normal relative to the anatomical neutral palm normal
+                     (palm to midline, wrist_fit.neutral_palm_normal)),
                      degrees, wrapped to (-180, 180]
   - palm_sign        +1 when the measured palm normal points to the body side
                      opposite the outward body direction (back of hand faces
@@ -187,15 +188,12 @@ def diagnose_side(arr, side: str, hcfg: dict | None = None, jump_deg: float = 20
     palm_cam = np.full(T, np.nan)
     edge_on = np.zeros(T)
     edge_on_raw = np.zeros(T)
+    from .skeleton.wrist_fit import neutral_palm_normal
+    s_i = names.index(f"{side}_shoulder")
     for t in range(T):
         ut = u[t]
-        pred = W[t, w_i] @ n_rest
-        z = pred - ut * float(np.dot(ut, pred))
-        nz = float(np.linalg.norm(z))
-        if nz < 1e-6:
-            z = W[t, w_i][:, 0] - ut * float(np.dot(ut, W[t, w_i][:, 0]))
-            nz = max(float(np.linalg.norm(z)), 1e-9)
-        z = z / nz
+        z = neutral_palm_normal(ut, side, pos[t, e_i] - pos[t, s_i],
+                                pos[t, w_i], pos[t, tri])
         x = np.cross(ut, z)
         x = x / max(float(np.linalg.norm(x)), 1e-9)
         G = np.column_stack([x, ut, z])
@@ -206,16 +204,8 @@ def diagnose_side(arr, side: str, hcfg: dict | None = None, jump_deg: float = 20
             # twist about the forearm axis = twist component of the swing-twist
             # decomposition of L = G^T F about y:
             # tw = atan2(L02 - L20, L00 + L22)
-            L = G.T @ F
-            # twist of L = Rz(dev) Rx(flex) Ry(twist): remove flex and dev
-            flex = float(np.arcsin(np.clip(L[2, 1], -1.0, 1.0)))
-            dev = float(np.arctan2(-L[0, 1], L[1, 1]))
-            cd, sd = np.cos(-dev), np.sin(-dev)
-            cf, sf = np.cos(-flex), np.sin(-flex)
-            Rz = np.array([[cd, -sd, 0.0], [sd, cd, 0.0], [0.0, 0.0, 1.0]])
-            Rx = np.array([[1.0, 0.0, 0.0], [0.0, cf, -sf], [0.0, sf, cf]])
-            Ry = Rx @ Rz @ L
-            tw = float(np.arctan2(Ry[0, 2], Ry[0, 0]))
+            from .skeleton.wrist_fit import decompose_wrist
+            _dev, _flex, tw = decompose_wrist(G.T @ F)
             acc_t[t] = np.degrees(tw)
             out = pos[t, w_i] - pos[t, tri]
             o = out - ut * float(np.dot(ut, out))

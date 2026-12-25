@@ -2,6 +2,203 @@
 
 One entry per design decision or measurement, newest first.
 
+## One-time calibration intake: A-pose + measurements (2026-12-25)
+
+Owner requirement (supersedes the earlier discussion-only hold): clips need
+a one-time per-person calibration -- A-pose video plus height/arm/leg/finger
+measurements (cm; definitions in mocap/calibration.py MEASUREMENTS and
+docs/CALIBRATION.md, optional upper/forearm, thigh/shin, hand).
+
+Built: `mocap calibrate apose.mp4 --height-cm .. --arm-cm .. --leg-cm ..
+--finger-cm .. -o profile.json` (pose checks: full-body visibility, arm
+~45 deg, held-pose stability; rejects with re-record guidance), profile
+JSON v1 (measurements m + derived bone lengths rescaled to measured
+height, arm/leg totals = measured, shoulder/hip widths, pelvis/ankle floor
+heights, finger size; FOV not guessed -- needs camera distance),
+`mocap run --calibration profile.json`, GUI Settings > Calibration
+(measurement fields, create/load profile).  Pipeline: true height replaces
+assumed 1.6/1.7 m in lift/lifter/root motion; profile bone lengths are
+rest-length overrides in fit_rotations (measured wins); finger size scales
+the rest hand (clamped 0.7-1.4x).  No profile = previous behaviour
+(regression-tested byte-identical offsets).
+
+Measured (synthetic only): detector biased 10% small (1.62 m reported,
+1.80 m true) -- leg error 9.2 cm -> 0.0 cm, arm 0.9 -> 0.0 cm with
+calibration; fit fidelity worsens (1.14 -> 6.82 cm) because the targets
+themselves are biased, which is exactly the point.  DOOOOM with a
+deliberately-labelled TEST profile (not the owner's measurements):
+detection 230/230 both, no crash, arm/leg offsets exactly as profiled;
+root path worsened 0.24 -> 0.58 m because the test measurements are wrong
+for that clip -- wrong measurements hurt, provisional (1 real clip).
+Unverified: a real A-pose calibration end-to-end (none supplied yet),
+Windows GUI.
+
+## Palm-default hands: relaxed fingers, implausible-detection gate (2026-12-25)
+
+Owner verdict on the orientation-fix preview: still "horrible".  A model-swap
+evaluation on DOOOOM (provisional, 1 real clip) measured why no swap fixes
+it: hands are ~19-22 px wrist->MCP in the 960 px analysis frame (~70 px at
+1080p, fingers ~10 px) with motion blur and monocular depth.  MediaPipe
+current: detection L/R 90/88.7%, palm-sign flips 10/15, 94/411 kept
+detections implausible by the project shape check.  RTMPose-m hand is ~2.5x
+worse (bone-step mean 19-22 deg vs 7-9, flips 30/34) -- do NOT swap to it.
+RTMW body + MediaPipe hands: hand fit error 7.7/9.3 cm, bad.  HaMeR / WiLoR /
+MANO-class hand models are not an option here: they need PyTorch (banned by
+AGENTS.md hard rule 1) and MANO weights carry a restrictive licence; an
+ONNX/OpenVINO export would still need licence + size review and owner
+approval before any dependency is added.
+
+Changes, evidence-based:
+
+1. **Default = palm orientation + relaxed natural fingers**
+   (`tracking.hands.fingers: false` default; tracked fingers opt-in via
+   `--fingers`, GUI "Track fingers (experimental)", or config).  Hands stay
+   ON by default for palm orientation.  The relaxed pose (MCP 18 / PIP 26 /
+   DIP 16 / thumb 10 deg flexion, `tracking.hands.relaxed_pose`) is exported
+   on the 64-joint skeleton and follows the tracked palm, so a skinned
+   character shows natural hands instead of tracked garbage or stiff
+   straight fingers.  The old palm-only mode rotated the wrist joint about
+   the forearm; standard-BVH conversion moved that twist onto the exported
+   elbow bone (elbow rotation step mean doubled, DOOOOM L 4.17 -> 8.24
+   deg/frame).  Palm orientation now lives on `hand_l`/`hand_r` in both
+   modes; elbow step is back to the body value (4.17/2.69).  Note
+   `hand_l`/`hand_r` local rotation step 0.0 in exported BVH is the
+   standard convention (rotation shifts to the parent `l_wrist`/`r_wrist`
+   joint), not a defect -- retarget by world orientation / map `hand_l`.
+2. **Gate implausible detections**: `min_confidence_validated` 0.25 -> 0.99.
+   It equalled `min_confidence`, so the shape check never rejected anything
+   (23% of kept detections implausible; handedness score median 0.99 even
+   on garbage, so score alone cannot gate).  DOOOOM measured: palm flips
+   10/15 -> 8/8, implausible kept 94 -> 48 (46 rejected -> interpolated),
+   detection L/R 90/88.7% -> 89.1/76.5%, bone-step mean 8.8/7.3 ->
+   7.6/6.5 deg.  0.97 was worse (flips 9/12, det 90.4/82.2%).  Rejecting
+   more exposed a crash in gap propagation (`prop_to` None at clip-edge
+   gaps); fixed.
+3. Filming guidance (KNOWN_LIMITS): finger tracking at full-body framing
+   is unreliable at ~10 px/finger; film closer (upper-body) so hands are
+   several times larger for finger work.
+
+## Hand orientation correctness pass (DOOOOM visual, provisional)
+
+Owner verdict on the MakeHuman hands64 preview: "scary bad" -- palms
+twisted the wrong way, fingers splayed, forearm candy-wrapper.  The
+previous report's detection % / step caps were not visual correctness.
+Diagnosed against DOOOOM source frames f30/60/120/180/210 and close-up
+renders; five defect classes, each fixed where it lives:
+
+1. **Palm-normal sign inverted** (`hand_model.SIDE_SIGN`).  z pointed out
+   of the BACK of the hand for both sides: thumb palmar offset was
+   negative on 91-95% of DOOOOM frames and fingertip curl measured
+   toward -z, so the flexion clamp (-20..90, positive = toward palm)
+   clamped real curl away and the rest hand was a mirrored hand.
+   Skeleton positions partly compensated (rest geometry flipped too),
+   which is why position metrics looked fine while a skinned character
+   showed backwards palms.  Fixed sign; thumb offset now positive on
+   91-95%, curl toward +z.
+2. **Wrist neutral reference was palm-up.**  G was built from the
+   body-fit wrist roll (minimal rotation from hanging forearm), so
+   palm-down poses measured ~180 deg twist, exceeded the clamp, and
+   flipped to the palm-up branch.  G now uses the anatomical neutral
+   palm (to midline / thumb up, from the elbow bend plane + inward/down
+   blend, `neutral_palm_normal`).  `F_used` also had a transposed
+   F_rest.  Deviation limits now mirror per side (radial is +dev left,
+   -dev right).
+3. **Decomposition order** Rz(dev) Rx(flex) Ry(twist) read pronated
+   wrist extension (palm to camera, fingers up, DOOOOM f180) as
+   111 deg deviation + -9 flex and clamped it away.  Intrinsic
+   Ry(twist) Rx(flex) Rz(dev) reads it as twist ~90 + flex ~-70.
+4. **Sign choice trapped by one flipped frame.**  Greedy twist/twist+180
+   choice let a single landmark depth-flip (DOOOOM f145) invert the
+   palm for f146-167.  Now a global DP over both branches with a
+   measured-branch flip penalty (45 deg), near-zero body prior (gestures
+   are often palm-out), and single-frame orientation-jump outliers
+   excluded from the confident set.  Wrist limits widened to measured
+   ranges (twist 110, flex 95, deviation 45/45; DOOOOM p95 twist ~105,
+   radial deviation median ~21) -- textbook limits clamped real
+   gestures into flips given body-wrist direction error.
+5. **Dropout fallback pose** was fixed fingers-up/palm-to-camera
+   regardless of arm direction; now oriented along the forearm with
+   the neutral palm.  Finger smoothing window 11 -> 7 (367 ms flattened
+   curl peaks; flicker 4.6 -> 5.4 deg on DOOOOM, still step-capped).
+
+Retarget-side defects (documented in EXPORTING.md, verified on
+MakeHuman CC0): mapping `l_wrist` (forearm bone) to the character hand
+bone discards palm orientation -- map `hand_l`/`hand_r`; direction-only
+alignment leaves finger roll arbitrary (fingers curl sideways) -- use
+full palm-frame alignment for hand/finger/arm bones; split wrist twist
+into the forearm bone (0.5) on rigs without twist bones.
+
+Measured after (DOOOOM, provisional, fit = fidelity): fitted-vs-measured
+palm-normal dot median 1.0 both hands, >0.5 on 82-85% of detected frames
+(before: R 51%); fingertip fit error 3.4-5.1 cm (before 5.3-7.3);
+fitted/measured finger bend ratio median 0.72-0.78; detection unchanged
+L 207/230 R 204/230; finger step max 12 deg, wrist step max 20 deg.
+Remaining: single-camera depth flips on individual frames (f52/58/60 R,
+f145 L), thumb opposition underfit, curl still ~25% under-measured,
+forearm twist visible without twist bones.  Roll back with
+`git revert <this commit>`.
+
+## Hand presentation fix + hands on by default (DOOOOM, provisional)
+
+Owner report: the hand looked like a too-long sleeve and hand tracking
+seemed missing. Two root causes, both measured on DOOOOM (230 f, real/
+provisional, fit = fidelity not accuracy):
+
+1. `hand_l`/`hand_r` were missing from `mediapipe_map`, so they defaulted
+   to the origin: the exported wrist->hand bone was the wrist-to-origin
+   distance, 0.326/0.361 m. Now mapped to the palm centre
+   (midpoint of index/pinky knuckles, landmarks 19/17 and 20/18):
+   0.062/0.107 m on DOOOOM, 0.070/0.052 moonwalk, 0.055/0.079 synthetic
+   base (synthetic only). Body joint positions moved <= 1.5 mm; fit
+   fidelity 2.65 -> 2.35 cm; wrist step max 7.6 -> 13.8 deg (real palm
+   direction now drives wrist flex). A test asserts every backend map
+   covers every joint.
+2. `to_standard` Kabsch-fitted the palm helper over five near-collinear
+   knuckle offsets per frame, flipping it up to 59 deg/frame in the
+   exported 64-joint BVH (finger locals counter-jumped) although internal
+   finger steps are capped at 12 deg. The palm helper now keeps its
+   anatomical palm frame (one constant cluster alignment): exported
+   finger step max 59.0 -> 23.7 deg, no finger joint over 30 deg.
+   Hand detection on DOOOOM: L 205/230 (89%), R 203/230 (88%), mean
+   score 0.95/0.96; the rest is predicted/blend interpolation, no relaxed
+   fallback frames.
+
+Hands are now ON by default (`tracking.hands.enabled`, GUI default;
+`--hands`/`--no-hands` CLI switch added - there was none). Reasoning:
+detection is high on the owner's clip, body metrics are unchanged, and
+the owner needs fingers for game/animation work. Cost measured on the
+Linux VM: 26.1 -> 39.4 s for the 7.7 s clip (+51%, peak RAM 359 ->
+520 MB); Windows target unverified. A missing hand model no longer
+breaks a run: warning + 24-joint body-only export (GUI still refuses
+with the download command, and first-run offers the download). Face
+stays off by default (owner: not important). Verified on a skinned
+character WITH fingers: MakeHuman CC0 base mesh + game-engine rig
+(53 bones, 3 joints/finger), DOOOOM hands64 retargeted in Blender;
+gestures and finger curl read correctly, forearm candy-wrapper twist
+remains because that rig has no twist bones. Roll back with
+`git revert <this commit>`.
+
+## Skinned-character retarget verified (CesiumMan); neutral offsets documented
+
+DOOOOM 24-joint BVH retargeted onto CesiumMan (Khronos sample asset,
+CC BY 4.0, Cesium; 19-bone skinned mesh, A-pose) in Blender 4.5.14
+headless, world-space rotation-delta transfer, root scaled by leg
+ratio 0.754. Plain delta transfer failed two ways, both from joint
+semantics, not export corruption (BVH FK was already verified):
+neck/head carry a constant ~91 deg pitch delta vs T-pose rest (head
+joint sits in front of the neck in posed frames), pitching the
+character head fully forward; ankle/toe carry constant 17-34 deg
+pitch offsets, sinking the mesh 5-7 cm. Subtracting each such
+joint's median delta, aligning A-pose arm rest directions to the
+T-pose (27/40 deg; leg alignment measured worse, -3..-5 cm floor),
+and a 3 cm grounding lift gave: rotation-delta error 0.0 deg at
+sampled frames, mesh floor clearance -2.1..+1.4 cm, gestures
+readable on the character. The neutral-offset warning now ships in
+every retarget map's notes (`mocap/retarget.py`, regression test in
+`tests/test_hands_face.py`) and `docs/EXPORTING.md`. No pipeline or
+export-format change; head-joint placement itself is unchanged
+(provisional, one real clip).
+
 ## Accuracy pass 3: stationary root anchoring + arm symmetrization
 
 DOOOOM (real/provisional, one clip, no ground truth; fit = fidelity)

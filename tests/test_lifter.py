@@ -437,6 +437,7 @@ def test_pipeline_falls_back_to_pinhole_when_lifter_missing(gradient_video, monk
     cfg = load_config()
     cfg["output"]["root_motion"] = True
     cfg["video"]["constant_fps"] = None
+    cfg["tracking"]["hands"]["enabled"] = False  # lifter/body test
     cfg["pose2d"]["backend"] = "rtmpose"
     cfg["pose2d"]["lifter"]["enabled"] = True
     cfg["pose2d"]["lifter"]["kind"] = "motionbert_lite"
@@ -453,6 +454,7 @@ def test_pipeline_uses_lifter_when_available(gradient_video, monkeypatch, tmp_pa
     cfg = load_config()
     cfg["output"]["root_motion"] = True
     cfg["video"]["constant_fps"] = None
+    cfg["tracking"]["hands"]["enabled"] = False  # lifter/body test
     cfg["pose2d"]["backend"] = "rtmpose"
     cfg["pose2d"]["lifter"]["enabled"] = True
     cfg["pose2d"]["lifter"]["kind"] = "motionbert_lite"

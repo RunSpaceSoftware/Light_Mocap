@@ -32,6 +32,7 @@ class _Stub(PoseBackend):
 
 def _cfg():
     cfg = load_config()
+    cfg["tracking"]["hands"]["enabled"] = False  # body-only stub tests
     cfg["output"]["root_motion"] = True
     cfg["video"]["constant_fps"] = None  # keep the fixture's 10 fps timeline
     return cfg

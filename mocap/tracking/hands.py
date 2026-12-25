@@ -23,10 +23,10 @@ Detection modes (tracking.hands.mode):
 
 Every detection is checked by `hand_plausibility` (fingertip self-intersection,
 palm collapse, bone-length ratios, hand size vs the forearm estimate, edge-on
-palm normal).  With the default low score gate (0.25) implausible shapes are
-kept but flagged (`plausible: False`, reasons recorded, counter `flagged`);
-a detection whose score is below `tracking.hands.min_confidence_validated`
-is rejected and counted in `rejected`.  The flag rate is reported.
+palm normal).  Implausible shapes are rejected (counted in `rejected`, the
+frame is interpolated by the temporal state machine) unless the handedness
+score is at least `tracking.hands.min_confidence_validated` (default 0.99;
+then kept but flagged `plausible: False`).  The flag/reject rates are reported.
 
 Temporal post-processing (per hand, after all frames are seen):
   - confidence gate (tracking.hands.min_confidence)
@@ -863,7 +863,8 @@ def propagate_hands(video_path, raw: list, n_frames: int, cfg: dict, full_size,
                "prop_seed_score": float(ref_rec.get("score", 0.0)),
                "prop_gap": [int(left if left is not None else -1),
                             int(right if right is not None else -1)],
-               "prop_from": int(t_from), "prop_to": int(t_to)}
+               "prop_from": int(t_from) if t_from is not None else -1,
+               "prop_to": int(t_to) if t_to is not None else -1}
         return rec, "ok"
 
     top_stats = {"gaps": 0, "gap_frames": 0, "roi_calls": 0, "accepted": 0,
@@ -973,13 +974,19 @@ def _blend_pose(p0, p1, u: float):
 
 def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                      out_size: tuple[int, int], full_size: tuple[int, int],
-                     body_wrist_out: dict[str, np.ndarray]) -> dict:
+                     body_wrist_out: dict[str, np.ndarray],
+                     relaxed_frames: dict[str, np.ndarray] | None = None) -> dict:
     """Temporal gate / predict / fade / blend per hand (offline: uses both
     past and future frames).
 
     raw[t] = {"l": rec|None, "r": rec|None} from HandTracker.detect().
     body_wrist_out[side]: (T, 2) body wrist in the pipeline output frame
     (used to anchor 2D poses when predicted/faded).
+    relaxed_frames[side]: optional (T, 3, 3) hand frames (columns x/y/z as
+    hand_model) orienting the relaxed/fist fallback pose per frame along
+    the forearm with the neutral palm; without it the fallback is a fixed
+    fingers-up/palm-to-camera pose regardless of arm direction (wrong for
+    a hanging or forward arm, kept only for callers without body pose).
     Returns {"l": track, "r": track, "report": {...}} where track has
     state (T,), detected (T,), score (T,), pts2d (T,21,2) in output-frame
     pixels, world_rel (T,21,3) world axes relative to the wrist, weight (T,).
@@ -1074,6 +1081,15 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
         relaxed_pose = (relaxed_rel2d, relaxed)
         fist_rel2d = relaxed_fist[:, :2] * scale2d * np.array([1.0, -1.0])
         fist_pose = (fist_rel2d, relaxed_fist)
+        _rframes = (relaxed_frames or {}).get(side)
+
+        def _fallback_pose(t, fist=False):
+            if _rframes is None or t >= len(_rframes):
+                return fist_pose if fist else relaxed_pose
+            local = relaxed_fist if fist else relaxed
+            world = local @ np.asarray(_rframes[t], dtype=np.float64).T
+            rel2d = world[:, :2] * scale2d * np.array([1.0, -1.0])
+            return (rel2d, world)
         fist_detected = np.zeros(n_frames, dtype=bool)
         fist_out = np.zeros(n_frames, dtype=bool)
         for t in range(n_frames):
@@ -1167,7 +1183,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                 ni = det_ts[det_ts > t]
                 fist_near = bool((len(pi) and fist_detected[int(pi[-1])])
                                  or (len(ni) and fist_detected[int(ni[0])]))
-                target = fist_pose if (fist_near and last_good is not None) else relaxed_pose
+                target = _fallback_pose(t, fist_near and last_good is not None)
                 if last_good is not None and gap <= predict_frames:
                     disp = predict_at(t)
                     st = STATE_PREDICTED
@@ -1183,7 +1199,7 @@ def postprocess_hand(raw: list[dict], n_frames: int, cfg: dict, fps: float,
                     w = max(0.0, 1.0 - a)
                     fist_out[t] = fist_near
                 else:
-                    disp = relaxed_pose
+                    disp = _fallback_pose(t)
                     st = STATE_RELAXED
                     w = 0.0
                     fist_out[t] = False
