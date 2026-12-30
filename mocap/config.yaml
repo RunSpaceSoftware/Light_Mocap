@@ -8,7 +8,7 @@ video:
   constant_fps: 30         # VFR clips are resampled to this rate; null = keep source
 
 pose2d:
-  backend: mediapipe       # mediapipe | rtmpose | rtmw (RTMW whole-body 133 + temporal lifter)
+  backend: mediapipe       # mediapipe | rtmpose | rtmw | instanthmr (optional, see below)
   rtmpose:
     model: models/rtmpose_m_halpe26.onnx
     model_url: https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605.zip
@@ -24,6 +24,21 @@ pose2d:
     fallback_fps_below: 20   # use RTMPose-s when measured pose FPS is below this
     fov_deg: 60              # pinhole FOV for the 2D->3D lift (RTMPose gives 2D only)
     body_height_m: 1.6       # assumed real body height (1.7 m conservative for the synthetic clip)
+  instanthmr:
+    # Optional InstantHMR backend (2026-12-26 prototype, NOT default):
+    # MHR mesh-recovery regression from a person crop, ONNX Runtime CPU.
+    # Default weights medium-commercial (commercially usable images only;
+    # SAM License terms pass through for SAM 3D Body labels).  The plain
+    # medium weights are NON-COMMERCIAL and must never be the default.
+    # Person boxes: existing YOLOX-tiny.  See MODELS.md / DECISIONS.md.
+    model: models/instanthmr-medium-commercial.onnx
+    model_url: https://huggingface.co/momolesang/InstantHMR/resolve/main/instanthmr-medium-commercial.onnx
+    body_model: models/mhr-body.onnx
+    body_model_url: https://huggingface.co/momolesang/InstantHMR/resolve/main/mhr-body.onnx
+    det_model: models/yolox_tiny.onnx
+    det_input_size: [416, 416]
+    det_every: 10
+    focal_diag: 1.05         # assumed focal = this x image diagonal (upstream fallback)
   rtmw:
     # RTMW whole-body (COCO-WholeBody-133, SimCC 256x192) via the RTMPose
     # backend machinery: per-frame top-down detection (YOLOX box every
@@ -329,6 +344,19 @@ skeleton:
   # Derived joints are computed from source landmarks (see pose2d mapping).
   # Hand points are not estimated yet (M7); they are left weak in fitting.
   weak_joints: [hand_l, hand_r, head_top]
+  # Arm depth fusion (skeleton/depth_fusion.py): model z is compressed
+  # for an arm reaching at the camera; fuse the 2D-foreshortening
+  # magnitude sqrt(L^2-p^2) (L = calibration bone length when a profile
+  # is loaded, else clip p95) with sign from model z + hand apparent
+  # size, temporally resolved (no sign flips). Only elbow/wrist/hand z
+  # moves. Provisional, no ground truth (2026-12-26).
+  depth_fusion:
+    enabled: true
+    weight: 0.5             # max blend toward foreshortening dz
+    max_delta_m: 0.30       # cap on z correction per segment
+    switch_penalty: 1.0    # sign-DP switch cost (evidence units)
+    min_conf: 0.3
+    smooth_win: 7
   mediapipe_map:
     pelvis: [23, 24]        # midpoint(hips)
     r_hip: 24
@@ -524,6 +552,12 @@ root_motion:
   body_height_m: 1.7         # assumed real body height, fixes the absolute scale
   smooth_min_cutoff: 0.4     # Hz; heavy smoothing of the root path
   smooth_beta: 0.01
+  # backend model root (InstantHMR cam_trans) preferred over the 2D-scale
+  # approximation when present: the approximation wandered 1.7 m in depth
+  # on Annabelle (dress occludes the legs its scale estimator reads),
+  # an 11.7 m root path on a stage dance (2026-12-26, provisional).
+  use_model_root: false  # measured worse 2026-12-26 (cam_trans jumps with box changes: Annabelle root path 60 m); opt-in only
+  max_speed_ms: 3.0         # root steps faster than this are spikes, rejected
   camera_motion_warn: 0.12   # warn when the apparent body size drifts more than this fraction
   scale_min_valid_frac: 0.6  # span estimator trusted only if >= this fraction of joints valid;
                              # else median bone length (rescaled) estimates body size (DOOOOM f203-210)
@@ -588,6 +622,11 @@ m4:
     # smoothing window (seconds) for the crouch correction; too short
     # steps the root Y when the near-floor gate toggles
     crouch_smooth_s: 0.3
+    # final exported-floor shift: after the fit/refits the lowest-foot
+    # percentile can sit 1-3 cm below Y=0 (InstantHMR feet systematically
+    # lower than MediaPipe); shift the whole export up so that percentile
+    # is exactly 0, capped at this many metres.  0 = old behaviour.
+    final_shift_max_m: 0.05
   antiskate:
     enabled: true
     # a foot contact (heel or toe) is "planted" when it is on the ground with

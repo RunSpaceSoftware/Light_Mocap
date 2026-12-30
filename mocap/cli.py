@@ -62,10 +62,14 @@ def cmd_run(args) -> int:
         cfg.setdefault("tracking", {}).setdefault("hands", {})["enabled"] = bool(args.hands)
     if getattr(args, "fingers", None) is not None:
         cfg.setdefault("tracking", {}).setdefault("hands", {})["fingers"] = bool(args.fingers)
+    if getattr(args, "depth_fusion", None) is not None:
+        cfg.setdefault("skeleton", {}).setdefault("depth_fusion", {})["enabled"] = \
+            bool(args.depth_fusion)
     out = Path(args.out) if args.out else src.with_suffix(".bvh")
     t0 = time.perf_counter()
     progress = _make_progress(sys.stderr.isatty())
-    result = run_pipeline(src, cfg, progress=progress, person=person)
+    result = run_pipeline(src, cfg, progress=progress, person=person,
+                          backend_name=getattr(args, 'backend', None))
     if progress:
         sys.stderr.write("\n")
     export_bvh(result, cfg, out)
@@ -206,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gltf", action="store_true",
                      help="also write .glb (skeleton + face morph targets) and .retarget.json")
     run.add_argument("--config", help="config.yaml path")
+    run.add_argument("--backend", help="pose backend override: mediapipe | rtmpose | rtmw | instanthmr")
     run.add_argument("--calibration", help="calibration profile JSON (mocap calibrate); "
                                            "true height/bone lengths/finger size for this person")
     run.add_argument("--hands", action=argparse.BooleanOptionalAction, default=None,
@@ -213,6 +218,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--fingers", action=argparse.BooleanOptionalAction, default=None,
                      help="tracked fingers on/off (default off: relaxed fingers follow the palm; "
                           "tracked fingers need hands large in frame)")
+    run.add_argument("--depth-fusion", action=argparse.BooleanOptionalAction, default=None,
+                     help="arm depth fusion on/off (default: skeleton.depth_fusion.enabled; "
+                          "2D foreshortening fused into elbow/wrist depth)")
     run.set_defaults(func=cmd_run)
 
     ppl = sub.add_parser("people", help="list the people detected on one frame (x,y for --person)")

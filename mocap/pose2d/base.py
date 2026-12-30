@@ -20,12 +20,17 @@ class FramePose:
                  RTMPose).  Used by the M3 temporal lifter, which maps them
                  to H36M-17 itself.  None = not provided.
     raw_confidence: optional (K,) confidence of raw_keypoints2d.
+    root_cam: optional (3,) model-estimated root translation in camera
+              space (metres, x right / y down / z into scene), e.g.
+              InstantHMR cam_trans.  None = backend has no root estimate;
+              the approximate 2D root path is used instead.
     """
     keypoints2d: np.ndarray
     confidence: np.ndarray
     keypoints3d: np.ndarray | None = None
     raw_keypoints2d: np.ndarray | None = None
     raw_confidence: np.ndarray | None = None
+    root_cam: np.ndarray | None = None
 
     def detected(self, min_conf: float = 0.3) -> bool:
         return bool(self.confidence.size and self.confidence.max() >= min_conf)

@@ -88,7 +88,19 @@ def make_backend(cfg: dict, backend_name: str | None = None,
             person=person,
             person_cfg=pcfg,
         )
-    raise ValueError(f"unknown pose2d.backend '{backend}' (supported: mediapipe, rtmpose, rtmw)")
+    if backend == "instanthmr":
+        from .pose2d.instanthmr_backend import InstantHMRBackend
+
+        m = p.get("instanthmr", {})
+        det_rel = m.get("det_model") or p.get("rtmpose", {}).get("det_model", "")
+        return InstantHMRBackend(
+            resolve(cfg, m["model"]), resolve(cfg, m["body_model"]),
+            resolve(cfg, det_rel), joints=list(cfg["skeleton"]["joints"]),
+            det_input_size=tuple(m.get("det_input_size", (416, 416))),
+            det_every=m.get("det_every", 10),
+            threads=resolve_threads(cfg["bench"].get("threads", 4)),
+            focal_diag=m.get("focal_diag", 1.05), person=person, person_cfg=pcfg)
+    raise ValueError(f"unknown pose2d.backend '{backend}' (supported: mediapipe, rtmpose, rtmw, instanthmr)")
 
 
 def detect_people(cfg: dict, video: str | Path, frame: int = 0,
@@ -183,6 +195,7 @@ class RunResult:
     export_report: dict = field(default_factory=dict)   # write_export report (files, read-back)
     person_report: dict = field(default_factory=dict)   # person selection + identity continuity
     rotation_report: dict = field(default_factory=dict)  # exported-BVH rotation steps (flip check)
+    root_cam: np.ndarray | None = None  # (T, 3) model root translation, camera space, NaN = missing
 
 
 def run_pipeline(video: str | Path, cfg: dict, progress=None,
@@ -225,7 +238,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     need_full = hands_on or face_on
 
     def decode(backend: PoseBackend, times: StageTimes, trackers: dict | None = None):
-        kp2d, conf, pos3d, raw26, raw26c = [], [], [], [], []
+        kp2d, conf, pos3d, raw26, raw26c, root_cam = [], [], [], [], [], []
         raw_hands: list = []
         raw_face: list = []
         full_size = None
@@ -272,12 +285,19 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
                     raw_face.append(None)
                 kp2d.append(pose.keypoints2d)
                 conf.append(pose.confidence)
+                _rc = getattr(pose, "root_cam", None)
+                root_cam.append(np.full(3, np.nan, np.float32) if _rc is None
+                                else np.asarray(_rc, np.float32).reshape(3))
                 if getattr(pose, "raw_keypoints2d", None) is not None:
                     raw26.append(pose.raw_keypoints2d)
                     raw26c.append(pose.raw_confidence)
                 if pose.keypoints3d is not None:
-                    if had_3d is None:
-                        had_3d = True
+                    # any frame with native 3D makes this a 3D backend:
+                    # deciding on frame 0 alone discarded the model's 3D
+                    # for the whole clip when the person was missing in
+                    # the first frame (Annabelle: pinhole lift instead of
+                    # InstantHMR/MediaPipe 3D, 2026-12-26).
+                    had_3d = True
                     pos3d.append(pose.keypoints3d)
                 else:
                     if had_3d is None:
@@ -299,7 +319,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         raw_pack = None
         if raw26 and len(raw26) == len(kp2d):
             raw_pack = (np.stack(raw26).astype(np.float32), np.stack(raw26c).astype(np.float32))
-        return kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size
+        return kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size, root_cam
 
     # Probe before starting threads: models are loaded after the guard exists.
     times = StageTimes()
@@ -330,7 +350,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         trackers["face"] = FaceTracker(cfg, threads=resolve_threads(cfg["bench"].get("threads", 4)))
     times.model_load = time.perf_counter() - t_load
     backend_is_rtmpose = backend.name == "rtmpose"
-    kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size = decode(backend, times, trackers)
+    kp2d, conf, pos3d, had_3d, raw_pack, raw_hands, raw_face, full_size, root_cam = decode(backend, times, trackers)
     n_frames = len(conf)
     if n_frames == 0:
         raise NoPersonError(f"No frames decoded from '{video}'.")
@@ -351,11 +371,11 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
             t_load = time.perf_counter()
             backend_s = make_backend(cfg_s, backend_name="rtmpose", person=pt_ana)
             times_s.model_load = time.perf_counter() - t_load
-            k2_s, c_s, p_s, h_s, raw_s, rh_s, rf_s, fs_s = decode(backend_s, times_s, None)
+            k2_s, c_s, p_s, h_s, raw_s, rh_s, rf_s, fs_s, rc_s = decode(backend_s, times_s, None)
             if len(c_s) and int((np.max(c_s, axis=1) >= min_conf).sum()) >= int((np.max(conf, axis=1) >= min_conf).sum()):
                 backend = backend_s
                 kp2d, conf, pos3d, had_3d, raw_pack = k2_s, c_s, p_s, h_s, raw_s
-                raw_hands, raw_face, full_size = rh_s, rf_s, fs_s
+                raw_hands, raw_face, full_size, root_cam = rh_s, rf_s, fs_s, rc_s
                 times = StageTimes(
                     total=times.total + times_s.total,
                     decode_wait=times.decode_wait + times_s.decode_wait,
@@ -580,6 +600,21 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
         if a < 0:
             pos3d[:, :, k] *= -1.0
 
+    # ---- arm depth fusion (foreshortening + model z + hand size) -------
+    df_cfg = (cfg.get("skeleton") or {}).get("depth_fusion") or {}
+    if df_cfg.get("enabled", True):
+        from .skeleton.depth_fusion import fuse_arm_depth
+
+        pos3d, _df_rep = fuse_arm_depth(
+            pos3d, kp2d, conf_clean if conf_clean is not None else conf,
+            list(joints),
+            bone_lengths=(cfg.get("calibration") or {}).get("bone_lengths_m"),
+            weight=float(df_cfg.get("weight", 0.5)),
+            max_delta_m=float(df_cfg.get("max_delta_m", 0.30)),
+            switch_penalty=float(df_cfg.get("switch_penalty", 1.0)),
+            min_conf=float(df_cfg.get("min_conf", 0.3)),
+            smooth_win=int(df_cfg.get("smooth_win", 7)))
+
     # ---- optional hand / face tracking post-processing -------------------
     hand_tracks = None
     face_tracks = None
@@ -732,6 +767,7 @@ def run_pipeline(video: str | Path, cfg: dict, progress=None,
     res.face_tracks = face_tracks
     res.face_report = face_report
     res.person_report = person_report
+    res.root_cam = np.stack(root_cam).astype(np.float64) if root_cam else None
     return res
 
 
@@ -791,7 +827,21 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
     root_path = None
     rm_cfg = cfg.get("root_motion", {})
     rm_mode = rm_cfg.get("mode", "approx")
-    if rm_mode == "approx" and cfg.get("output", {}).get("root_motion", True):
+    if (rm_mode == "approx" and cfg.get("output", {}).get("root_motion", True)
+            and rm_cfg.get("use_model_root", True)
+            and getattr(result, "root_cam", None) is not None):
+        # Backend regressed the root translation itself (InstantHMR
+        # cam_trans): steadier than the 2D-scale approximation, which
+        # wandered metres in depth when legs were occluded (Annabelle).
+        from .rootmotion import model_root_path
+        _mr = model_root_path(
+            result.root_cam, result.fps,
+            world_axes=tuple(skel_cfg.get("world_axes", (0, -1, -2))),
+            max_speed_ms=float(rm_cfg.get("max_speed_ms", 3.0)))
+        if _mr is not None:
+            root_path = _mr.path
+            result.root_motion = _mr.report
+    if root_path is None and rm_mode == "approx" and cfg.get("output", {}).get("root_motion", True):
         # 2D hips + apparent body scale -> approximate root X/Z path
         joints = list(skel_cfg["joints"])
         idx = {n: i for i, n in enumerate(joints)}
@@ -907,6 +957,28 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         fit.stretch_ratio = first_stretch
         fit.cleanup = first_cleanup
         fit.smooth = first_smooth
+    # Final ground shift: the fit + rotation smoothing sink the exported
+    # feet 1-3 cm below the M4 floor (InstantHMR systematically lower
+    # than MediaPipe: DOOOOM floor p1 -2.1 vs -0.6 cm).  Shift the whole
+    # export up so the lowest-foot percentile sits exactly at Y = 0.
+    _gs_max = float((m4_cfg.get("ground") or {}).get("final_shift_max_m", 0.0)) \
+        if m4_cfg.get("enabled", True) else 0.0
+    if _gs_max > 0 and len(fit.positions):
+        _joints = list(skel_cfg["joints"])
+        _feet = [_joints.index(n) for n in ("l_heel", "l_toe", "r_heel", "r_toe")
+                 if n in _joints]
+        if _feet:
+            _pct = float((m4_cfg.get("ground") or {}).get("floor_percentile", 1.0))
+            _low = float(np.percentile(fit.positions[:, _feet, 1].min(axis=1), _pct))
+            _shift = float(np.clip(-_low, 0.0, _gs_max))
+            if _shift > 0:
+                fit.positions = fit.positions.copy()
+                fit.positions[:, :, 1] += _shift
+                if fit.root_translation is not None:
+                    fit.root_translation = fit.root_translation.copy()
+                    fit.root_translation[:, 1] += _shift
+                result.m4 = dict(result.m4 or {})
+                result.m4["final_ground_shift_m"] = _shift
     tr_cfg = cfg.get("tracking") or {}
     face_cfg = tr_cfg.get("face") or {}
     if result.face_tracks is not None and face_cfg.get("enabled", False):
@@ -955,6 +1027,9 @@ def export_bvh(result: RunResult, cfg: dict, out_path: str | Path, stage=None) -
         "max_step_deg": float(smooth_cfg.get("max_step_deg", 59.0)),
         "cluster_degenerate_frac": float(
             smooth_cfg.get("cluster_degenerate_frac", 0.35)),
+        "final_ground_shift_max_m": float(
+            (m4_cfg.get("ground") or {}).get("final_shift_max_m", 0.0))
+        if m4_cfg.get("enabled", True) else 0.0,
     }
     exp_cfg = cfg.get("export") or {}
     export_opts.update({k: v for k, v in exp_cfg.items()
@@ -1033,7 +1108,8 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
     opt = {"bvh": True, "glb": False, "retarget_map": True, "rest_pose": "tpose",
            "include_fingers": True, "root_motion": True, "scale": 1.0,
            "axis_convention": "Y-up", "base_name": None,
-           "max_step_deg": 59.0, "cluster_degenerate_frac": 0.35}
+           "max_step_deg": 59.0, "cluster_degenerate_frac": 0.35,
+           "final_ground_shift_max_m": 0.05}
     opt.update(opts or {})
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1110,6 +1186,20 @@ def write_export(result: RunResult, fit, names: list[str], parents: list[int],
         root_tr = np.zeros((T, 3)) if root_tr is not None else None
     p_internal = internal_positions(euler, offsets, parents2, root_tr, channels)
     p_std = fk_standard(w_offsets, w_euler, parents2, root_tr, channels)
+    # Final ground shift on the EXPORTED (standard-FK) positions: the
+    # standard conversion sinks feet 1-3 cm below the M4 floor even when
+    # fit positions are grounded (DOOOOM InstantHMR floor p1 -2.1 cm).
+    _gs = float(opt.get("final_ground_shift_max_m", 0.0) or 0.0)
+    if _gs > 0 and opt["root_motion"] and root_tr is not None and len(p_std):
+        _feet = [names2.index(n) for n in ("l_heel", "l_toe", "r_heel", "r_toe")
+                 if n in names2]
+        if _feet:
+            _low = float(np.percentile(p_std[:, _feet, 1].min(axis=1), 1.0))
+            _shift = float(np.clip(-_low, 0.0, _gs))
+            if _shift > 0:
+                root_tr = root_tr.copy(); root_tr[:, 1] += _shift
+                p_std = p_std.copy(); p_std[:, :, 1] += _shift
+                rest_rep["final_ground_shift_m"] = _shift
     if T > 0:
         dev = np.linalg.norm(p_std - p_internal, axis=2)
         rest_rep["standard_vs_fit_mean_m"] = float(dev.mean())

@@ -290,7 +290,9 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
                 parents: list[int], names: list[str], channels: str = "ZXY",
                 head_name: str | None = "head",
                 max_step_deg: float | None = 59.0,
-                cluster_degenerate_frac: float = 0.35) -> np.ndarray:
+                cluster_degenerate_frac: float = 0.35,
+                leaf_max_step_deg: float | None = 35.0,
+                cluster_max_step_deg: float | None = 35.0) -> np.ndarray:
     """Re-express internal ("own-rotation") local rotations as STANDARD BVH
     local rotations for the rest skeleton `rest_offsets` (parent-relative,
     same units as `offsets`).
@@ -375,7 +377,9 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
                 degenerate = _svd_ratio(D) < float(cluster_degenerate_frac) * rest_ratio
             else:
                 degenerate = np.zeros(T, dtype=bool)
-            Q[:, j] = _repair_cluster_sequence(Q[:, j], degenerate, max_step_deg)
+            Q[:, j] = _repair_cluster_sequence(
+                Q[:, j], degenerate,
+                cluster_max_step_deg if cluster_max_step_deg else max_step_deg)
         else:
             Q[:, j] = W[:, j] @ A[j]
     # remaining joints: head keeps the internal head orientation; a parent
@@ -402,6 +406,28 @@ def to_standard(euler: np.ndarray, offsets: np.ndarray, rest_offsets: np.ndarray
     for j in range(J):
         par = parents[j]
         Lp[:, j] = Q[:, j] if par < 0 else np.matmul(np.swapaxes(Q[:, par], -1, -2), Q[:, j])
+    if leaf_max_step_deg and leaf_max_step_deg > 0:
+        # Leaf joints (heel/toe/head_top/finger tips) carry no children, so
+        # their local rotation is pure orientation cosmetics -- and the
+        # heel/toe direction flips when the foot is occluded (moonwalk
+        # f193 l_heel hit the 59 deg cap).  Cap leaves tighter: 35 deg per
+        # frame at 30 fps is still >1000 deg/s, no real foot motion lost.
+        _has_kid = np.zeros(J, bool)
+        for _j, _par in enumerate(parents):
+            if _par >= 0:
+                _has_kid[_par] = True
+        _leaves = np.nonzero(~_has_kid)[0]
+        if len(_leaves):
+            Lp[:, _leaves] = _cap_rotation_steps(Lp[:, _leaves],
+                                                 float(leaf_max_step_deg))
+    if cluster_max_step_deg and cluster_max_step_deg > 0:
+        # Cluster joints (ankles/thorax/root) local steps too: the ankle
+        # Kabsch twist flip showed as a 59 deg l_ankle step (moonwalk
+        # f193) even with the world-rotation repair capped.
+        _cl = [j for j, kids in clusters.items() if kids]
+        if _cl:
+            Lp[:, _cl] = _cap_rotation_steps(Lp[:, _cl],
+                                             float(cluster_max_step_deg))
     if max_step_deg and max_step_deg > 0:
         # The standard local rotations are what the BVH/glTF actually carry;
         # cap their steps at the same budget the fitter applies internally,

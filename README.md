@@ -59,7 +59,13 @@ unsupported codec / memory limit, 2 for a missing input file.  Warnings
 (person missing in some frames, camera may be moving) go to stderr.
 
 Backend is chosen by `pose2d.backend` in `mocap/config.yaml` (`mediapipe` by
-default; `rtmpose` for RTMPose + temporal lifter).  Config is a single file:
+default; `rtmpose` for RTMPose + temporal lifter; optional `instanthmr`
+prototype, `--backend instanthmr`, models via
+`python scripts/download_models.py --only instanthmr`, see `MODELS.md`).
+Arm depth fusion is on by default (`skeleton.depth_fusion`,
+`--no-depth-fusion` to disable): 2D foreshortening fused into
+elbow/wrist depth so an arm reaching at the camera reads as forward
+(provisional, no ground truth; see `docs/DECISIONS.md`).  Config is a single file:
 `mocap/config.yaml`; every threshold lives there.  Paths resolve against the
 project root.
 

@@ -154,6 +154,9 @@ def estimate_root_motion(keypoints2d: np.ndarray, confidence: np.ndarray,
             col = path[:, k]
             finite = np.nonzero(np.isfinite(col))[0]
             path[:, k] = _fill(col, finite) if len(finite) else 0.0
+    # Jitter guard: spike rejection + median/Savitzky cleanup (real
+    # constant-velocity travel passes through; see clean_root_path).
+    path, _guard = clean_root_path(path, fps)
     # Camera-motion hint: TREND of the apparent body size over the clip
     # (median of the last decile vs the first decile, in time order).
     # The previous p95-p5 spread measured gait oscillation, not drift:
@@ -236,3 +239,87 @@ def _one_euro_vec(x: np.ndarray, fps: float, min_cutoff: float, beta: float) -> 
         a = _alpha(cutoff, 1.0, fps)
         out[t] = a * x[t] + (1.0 - a) * out[t - 1]
     return out
+
+
+def clean_root_path(path: np.ndarray, fps: float, *,
+                    max_speed_ms: float = 3.0,
+                    median_window: int = 5,
+                    smooth_window_s: float = 0.3) -> tuple[np.ndarray, dict]:
+    """Robust cleanup of a root path (T, 3) metres, world axes.
+
+    Frame-to-frame root steps above `max_speed_ms` are detector spikes,
+    not travel (a sprinting subject root moves < 3 m/s vertically
+    averaged; 0.1 m/frame at 30 fps): those samples are dropped and
+    interpolated.  A short median filter then a Savitzky-Golay pass
+    (window `smooth_window_s`) remove frame jitter while keeping real
+    travel -- a constant-velocity path passes through unchanged, which
+    the tests pin.  Y is left to the ground step (only spikes/median).
+    """
+    x = np.asarray(path, dtype=np.float64).copy()
+    T = len(x)
+    rep = {"spikes_rejected": 0}
+    if T < 3:
+        return x, rep
+    # Velocity clip: integrate the path with per-frame horizontal steps
+    # capped at max_speed_ms.  Rejecting spike samples fails when most
+    # steps are spikes (InstantHMR cam_trans on Annabelle: median step
+    # 0.148 m/frame); clipping bounds the path while keeping the travel
+    # direction, and a constant-velocity path below the cap is exact.
+    d = np.diff(x[:, [0, 2]], axis=0)
+    step = np.linalg.norm(d, axis=1)
+    lim = max_speed_ms / max(fps, 1.0)
+    over = step > lim
+    rep["spikes_rejected"] = int(over.sum())
+    if over.any():
+        d[over] *= (lim / step[over])[:, None]
+        x[1:, [0, 2]] = x[0, [0, 2]] + np.cumsum(d, axis=0)
+    k = int(median_window)
+    if k > 1:
+        k = k if k % 2 else k + 1
+        for c in (0, 2):
+            x[:, c] = _median_filter(x[:, c], k)
+    w = int(round(smooth_window_s * fps))
+    if w >= 5:
+        w = w if w % 2 else w + 1
+        w = min(w, T if T % 2 else T - 1)
+        if w >= 5:
+            from scipy.signal import savgol_filter
+            x[:, [0, 2]] = savgol_filter(x[:, [0, 2]], w, 2, axis=0, mode="interp")
+    return x, rep
+
+
+def model_root_path(root_cam: np.ndarray, fps: float, *,
+                    world_axes: tuple[int, int, int] = (0, -1, -2),
+                    max_speed_ms: float = 3.0,
+                    min_coverage: float = 0.8) -> RootMotionResult | None:
+    """Root path from a backend's model root translation (camera space).
+
+    InstantHMR regresses cam_trans (metres) directly; the approximate
+    2D-scale path instead wandered 1.7 m in depth on Annabelle (dress
+    occludes the legs the scale estimator reads), giving an 11.7 m root
+    path on a stage dance.  Returns None when coverage is too low so the
+    caller falls back to the approximate path.  Y is zeroed: the ground
+    step owns root height.  Path is centred on its median.
+    """
+    rc = np.asarray(root_cam, dtype=np.float64)
+    if rc.ndim != 2 or rc.shape[1] != 3 or len(rc) == 0:
+        return None
+    finite = np.isfinite(rc).all(axis=1)
+    if finite.mean() < min_coverage or finite.sum() < 3:
+        return None
+    filled = rc.copy()
+    good = np.nonzero(finite)[0]
+    for c in range(3):
+        filled[:, c] = _fill(np.where(finite, rc[:, c], np.nan), good)
+    wa = tuple(int(a) for a in world_axes)
+    path = np.empty_like(filled)
+    for k, a in enumerate(wa):
+        path[:, k] = filled[:, abs(a)] * (-1.0 if a < 0 else 1.0)
+    path[:, 1] = 0.0
+    path[:, [0, 2]] -= np.median(path[:, [0, 2]], axis=0)
+    path, rep = clean_root_path(path, fps, max_speed_ms=max_speed_ms)
+    rep.update({"source": "model_cam", "coverage": float(finite.mean()),
+                "depth_range_m": float(np.ptp(path[:, 2])),
+                "root_range_m": [float(v) for v in np.ptp(path, axis=0)],
+                "warning": None, "drift": 0.0})
+    return RootMotionResult(path, rep)

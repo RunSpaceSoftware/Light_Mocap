@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .config import load_config, resolve
 
-GROUPS = ("mediapipe", "rtmpose", "lifter", "hands", "face")
+GROUPS = ("mediapipe", "rtmpose", "lifter", "hands", "face", "instanthmr")
 
 
 def _download(url: str, dest: Path, log=print) -> None:
@@ -106,6 +106,12 @@ def model_entries(cfg: dict | None = None, only: str | None = None) -> list[dict
         add("rtmw-l", "rtmpose", rw.get("model", ""), rw.get("model_url", ""),
             zip_=True, optional=True,
             fallback_url=rw.get("model_fallback_url", ""))
+    ih = cfg["pose2d"].get("instanthmr", {})
+    if ih:
+        add("instanthmr-medium-commercial", "instanthmr", ih.get("model", ""),
+            ih.get("model_url", ""), optional=True)
+        add("mhr-body", "instanthmr", ih.get("body_model", ""),
+            ih.get("body_model_url", ""), optional=True)
     if lf:
         add("MotionBERT-Lite", "lifter", lf.get("model", ""), lf.get("model_url", ""),
             optional=True, check_only=True)

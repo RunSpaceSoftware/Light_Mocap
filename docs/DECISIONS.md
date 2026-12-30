@@ -2,6 +2,104 @@
 
 One entry per design decision or measurement, newest first.
 
+## Arm depth fusion (2026-12-26)
+
+Owner: arm coming forward must read as forward. Model z (MediaPipe /
+InstantHMR) is compressed for a limb pointing at the camera, so
+`skeleton/depth_fusion.py` fuses the 2D-foreshortening magnitude
+sqrt(L^2-p^2) into elbow/wrist z (L = calibration bone length when a
+profile is loaded -- owner's 60 cm arm on DOOOOM -- else clip p95;
+p = projected length via per-segment m/px from the most-extended
+decile). Sign from model z + hand apparent-size growth, resolved by a
+two-state DP (switch penalty 1.0, no flip-flopping); blend weight
+0.5 scaled by foreshortening strength, delta capped 0.30 m, smoothed
+7 frames. Only elbow/wrist/hand z moves: slide/floor/root unchanged
+by construction (verified identical). Default ON
+(`skeleton.depth_fusion.enabled`, `--no-depth-fusion` opts out),
+provisional, no ground truth, fit fidelity is not accuracy.
+
+Measured (fusion off -> on): DOOOOM+calibration MediaPipe wrist z
+rel. shoulder f180 L 0.409 -> 0.443 m, R 0.414 -> 0.441; f210
+0.473 -> 0.490 / 0.476 -> 0.484; max rot step 31.1 -> 30.5 deg.
+DOOOOM InstantHMR essentially unchanged (its z already places the
+forearm forward: f180 L 0.241 -> 0.239) -- fusion is a MediaPipe
+correction and an InstantHMR no-op, not a uniform boost. Weight 0.75
+was tried first and worsened MediaPipe max step to 39.3 deg; 0.5/7
+fixed that. Moonwalk/annabelle/synthetic (InstantHMR, weight 0.75
+runs): slide/floor/root identical, annabelle max step 47.3 -> 43.9
+deg but accel p99 38.7 -> 45.2, wrist z range L 0.535 -> 0.629 m.
+Synthetic unit test: forearm rotating to 80 deg at camera, model z
+compressed to 30%, fused wrist recovers >65% of true depth at
+weight 0.75. Still unverified: a true arm-reach clip (requested);
+sign when the arm reaches backward with a shrinking hand.
+
+## Root/floor/flip guard pass (2026-12-26)
+
+Owner asked how close single-camera CPU mocap can get to MetaHuman
+Animator body quality (multi-cam/TrueDepth parity is impossible;
+closing the measurable body gap). Fixes, all provisional (3 real clips
++ synthetic, no GT, fit fidelity is not accuracy):
+
+- had_3d bug: native-3D backend detection was decided by frame 0; a
+  missing person there discarded model 3D for the whole clip and
+  pinhole-lifted instead (Annabelle, both backends). Any native-3D
+  frame now counts.
+- Root-jitter guard on the approximate root path: velocity clip
+  3 m/s + median/Savitzky cleanup; constant-velocity travel passes
+  exact (unit test). Backend model root (InstantHMR cam_trans) plumbed
+  through FramePose.root_cam but measured WORSE (box jumps: Annabelle
+  root path 60 m vs 11.7 m approximate) -- opt-in only
+  (`root_motion.use_model_root: false`).
+- Final ground shift: exported standard-FK lowest-foot p1 shifted to
+  exactly Y=0 (cap 5 cm, `m4.ground.final_shift_max_m`). Floor p1:
+  DOOOOM IH -2.1 -> 0.0 cm, moonwalk -3.2 -> 0.0, Annabelle -2.8 -> 0.0,
+  synthetic -1.3 -> 0.0.
+- Leaf + cluster local rotation step caps 35 deg in to_standard
+  (heel/toe/ankle Kabsch twist flips): moonwalk worst step moved off
+  l_heel/l_ankle (59 deg cap) to l_shoulder; Annabelle max step
+  59 -> 47 deg.
+- Arm/toe splay investigated: MHR segment lengths realistic (forearm
+  25.5 cm, heel-toe 16.9 cm vs MediaPipe 18.8/5.8 cm); elbow splay at
+  palms-up is bend-plane/depth error, not a mapping bug. Not fixed.
+- Annabelle IH root path 11.69 -> 10.96 m, slide median/p90
+  1.46/2.26 -> 0.82/1.40 m/s; still severe low-frequency depth wander
+  (dress occludes the scale estimator's legs). Moonwalk travel
+  preserved (root path IH 6.02 m, MediaPipe 6.84 m, camera-pan clip);
+  DOOOOM/synthetic root and slide unchanged. IH still ~5x slower.
+  Recommendation unchanged: optional, strong default candidate after
+  speed pass + owner's calibrated clip. Not pushed; owner decides.
+
+## InstantHMR optional backend prototype (2026-12-26)
+
+Owner approved prototyping InstantHMR (Naturalpad-studio; code Apache-2.0,
+MHR rig Apache-2.0, weights SAM License) as an optional backend
+(`--backend instanthmr` / `pose2d.backend: instanthmr`), NOT the default.
+Default weights `medium-commercial` (129.3 MB) + `mhr-body.onnx` (12.7 MB),
+explicit download `--only instanthmr`; plain `medium` is non-commercial
+and is never downloaded/default. Person boxes reuse existing YOLOX-tiny
+(rtmlib) every 10 frames, predicted from keypoints between; preprocessing
+follows upstream (square 1.2x crop, ImageNet norm, CLIFF cond, focal
+1.05x diagonal). MHR70 mapped to the 24-joint skeleton (palm centre =
+index/pinky knuckle midpoint); MHR finger joints unused -- palm-default
+hand tracking stays authoritative. No new dependency; ONNX Runtime CPU.
+
+DOOOOM A/B vs MediaPipe default (real, provisional, 1 clip, no GT; fit
+fidelity is not accuracy): detection 230/230 both; fit fidelity 0.08 vs
+0.10 cm; planted slide median/p90 0.007/0.025 vs 0.015/0.104 m/s; floor
+min -2.1 vs -0.6 cm (worse); max rotation step 20.0 vs 31.8 deg; root
+path standing still 0.109 vs 0.240 m; head path 0.384 vs 0.699 m, head
+depth range 0.109 vs 0.316 m; pelvis height 0.877 vs 0.813 m, head y max
+1.595 vs 1.440 m; exported arm 53.4 vs 43.9 cm (owner tape: 60 cm), leg
+82.5 vs 79.8 cm (tape 90). Visual: proportions/gestures closer to source;
+elbows splay at palms-up frames, head_top (nose, weak) sits high, toes
+splay. Cost on this VM: pose stage ~483 ms/frame, full run 150 s vs 41 s
+(19.6x vs 5.4x realtime), peak RAM 672 vs 527 MB. Synthetic walk
+(synthetic only): detection 180/180. Moonwalk clip not available locally.
+Unverified: >1 real clip, Windows target speed, SAM License legal review,
+kinematic-fit graph variant. Recommendation: keep optional; do not
+default until 2+ more real clips and a speed pass (smaller variant /
+OpenVINO / fit graph). Owner decides.
+
 ## A-pose calibration photo support (2026-12-25)
 
 Owner suggestion, approved on Telegram: a photo instead of a calibration
